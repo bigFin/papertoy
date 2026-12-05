@@ -229,7 +229,7 @@ PanelWindow {
                     return (panel.count(b'\x31\x41\x59') > 1500 and dots > 5
                             and b'\xd9\x00\xd8' not in panel)
                 try:
-                    until('Quickshell draws Afterframe without the app theme on its search path', tray_drawn)
+                    until('Quickshell draws the PaperToy logo without the app icon theme', tray_drawn)
                 finally:
                     (d.logs / 'quickshell-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))

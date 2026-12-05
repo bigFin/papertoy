@@ -12,7 +12,7 @@ Only these exact shader bytes identify this still. If the example changes, gener
 
 ## PaperToy app and tray icon
 
-`papertoy.svg` is Afterframe: a white dot-matrix triangle with smaller dots
+`papertoy.svg` is the PaperToy logo: a white dot-matrix triangle with smaller dots
 trailing behind it. The desktop package installs the SVG with its black
 background for app menus and also ships a symbolic SVG without the tile.
 The tray sends the dots directly as a transparent white 24×24 pixmap, so
