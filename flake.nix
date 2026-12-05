@@ -72,7 +72,7 @@
 
       # Keep the audio tools' larger closure out of the default package.
       packages.audio = packages.default.override (_: {
-        zigWrapperArgs = optionals pkgs.stdenv.isLinux [
+        zigWrapperArgs = optionals pkgs.stdenv.hostPlatform.isLinux [
           "--suffix"
           "PATH"
           ":"

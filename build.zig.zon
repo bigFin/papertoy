@@ -21,6 +21,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "protocols",
         "src",
         "vendor/zgl",
     },

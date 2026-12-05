@@ -6,7 +6,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const scanner = Scanner.create(b, .{});
+    // The pinned Zig scanner cannot generate the new server error helpers
+    // from Wayland 1.26's XML. PaperToy uses the older client protocol subset.
+    const scanner = Scanner.create(b, .{ .wayland_xml = b.path("protocols/wayland.xml") });
     const wayland = b.createModule(.{ .root_source_file = scanner.result });
 
     scanner.addSystemProtocol("stable/xdg-shell/xdg-shell.xml");
