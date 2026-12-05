@@ -80,6 +80,15 @@
         ];
       });
 
+      # Desktop is opt-in: no Rune dependency in the renderer or portable bundle.
+      packages.${
+        if pkgs.stdenv.isLinux
+        then "desktop"
+        else null
+      } = pkgs.callPackage ./nix/desktop.nix {
+        renderer = packages.audio;
+      };
+
       # For bundling with nix bundle for running outside of nix
       # example: https://github.com/ralismark/nix-appimage
       apps.bundle = {

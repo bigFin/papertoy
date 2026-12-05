@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Install a built desktop output in a fresh Nix profile; start by desktop ID on private Sway.
+
+Example: python3 tests/desktop-package.py --package "$(nix build --no-link --print-out-paths .#desktop)" \
+  --renderer "$(nix build --no-link --print-out-paths .#audio)/bin/papertoy" --evidence NEW_DIR
+Use the native tools in desktop/companion/README.md plus gtk-launch. Optionally pass
+--egl-vendor and --vulkan-icd for software rendering, and --with-tray for Swaybar.
+"""
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+import tomllib
+
+S = runpy.run_path(str(Path(__file__).with_name('desktop-session.py')))
+A = runpy.run_path(str(Path(__file__).with_name('audio-privacy.py')))
+F = S['F']
+until, require, receipt, live = (F[k] for k in ('until', 'require', 'receipt', 'live'))
+APP = 'io.github.bigFin.PapertoyDesktop'
+
+
+def direct(pid):
+    return {int(n) for t in Path(f'/proc/{pid}/task').glob('*/children')
+            for n in t.read_text().split()}
+
+
+def descendants(pid):
+    children = direct(pid)
+    return children.union(*(descendants(c) for c in children))
+
+
+def reap():
+    # gtk-launch detaches its client. As Linux subreaper, own orphans from THIS
+    # fixture only, including a failed startup before a compositor reports a PID.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in descendants(os.getpid()):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, sig)
+        for _ in range(20):
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                return
+            time.sleep(.05)
+    require(not descendants(os.getpid()), 'orphaned fixture descendants')
+
+
+def test(d, stack, profile):
+    a = d.args
+    entry = Path('share/applications') / (APP + '.desktop')
+    cli = Path('bin/papertoy-desktop')
+    validator = Path('libexec/validate-glsl')
+    nix = shutil.which('nix')
+    def profile_cmd(*words):
+        cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]
+        return sp.run(cmd, check=True, text=True, capture_output=True, timeout=45).stdout
+    profile_cmd('add', a.package)
+    require(all((profile / path).resolve() == (a.package / path) for path in (entry, cli, validator)),
+            'profile did not install the candidate files')
+    require(os.access(profile / validator, os.X_OK), 'packaged shader validator is not executable')
+    files = sorted(p.relative_to(a.package) for p in a.package.rglob('*') if not p.is_dir())
+    require(files == sorted([entry, cli, validator]), f'unexpected package files, autostart or services: {files}')
+    def manifest():
+        return json.loads(profile_cmd('list', '--json'))
+    receipt(d, 'temp profile installed', manifest=manifest(), files=list(map(str, files)),
+            package=str(a.package), renderer=str(a.renderer), entry=(profile / entry).read_text())
+    d.env['XDG_DATA_DIRS'] = str(profile / 'share')
+    F['start'](d, stack)
+    conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
+    conf.parent.mkdir(parents=True)
+    conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
+    receipt(d, 'private audio graph', devices=A['private_audio'](d, stack))
+    bus = ['busctl', '--address='+d.env['DBUS_SESSION_BUS_ADDRESS'], '--json=short', '--auto-start=no']
+    watcher = 'org.kde.StatusNotifierWatcher'
+    def items():
+        out = d.run(*bus, 'get-property', watcher, '/StatusNotifierWatcher', watcher,
+                    'RegisteredStatusNotifierItems', check=False)
+        return json.loads(out)['data'] if out.strip() else None
+    for name in (watcher, 'org.freedesktop.StatusNotifierWatcher'):
+        require(json.loads(d.run(*bus, 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                'org.freedesktop.DBus', 'NameHasOwner', 's', name))['data'] == [False], 'unexpected watcher')
+    if a.with_tray:
+        stack.enter_context(d.process('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK']))
+        until('empty private tray', lambda: items() == [])
+    lib = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
+    lib.mkdir(parents=True)
+    shader = lib / 'Magenta.glsl'
+    shader.write_bytes((S['SPIKE'] / 'shaders/Magenta field.glsl').read_bytes())
+    saved = d.config / 'papertoy/launcher.toml'
+    require(not saved.exists(), 'fixture is not fresh')
+    empty = d.root / 'empty-bin'
+    empty.mkdir()
+    extra = {'PATH': str(empty), **F['renderer_env'](d)}
+    if a.vulkan_icd:
+        extra['VK_DRIVER_FILES'] = str(a.vulkan_icd)
+    def launch(label):
+        launched = stack.enter_context(d.process(label, shutil.which('gtk-launch'), APP, extra=extra, service=False))
+        require(launched.wait(timeout=8) == 0, 'gtk-launch failed')
+        # Keep the dispatch process context open through Quit: its cleanup
+        # kills its group, which can also contain the detached Settings app.
+        try:
+            n = F['window'](d)
+        except F['Failure']:
+            (d.logs / (label + '-tree.json')).write_bytes(d.run('swaymsg', '-r', '-t', 'get_tree'))
+            raise
+        pid = n['pid']
+        require(n['app_id'] == APP and pid in descendants(os.getpid()), 'wrong window/controller')
+        args = (Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0').split(b'\0'))
+        env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+        require(args[1:] == [b'--validator', os.fsencode(a.package / validator),
+                             b'--renderer', os.fsencode(a.renderer)] and b'PATH='+os.fsencode(empty) in env,
+                f'not the installed controller/empty PATH: {args}')
+        F['sway'](d, f'[con_id={n["id"]}]', 'resize', 'set', '900', '650')
+        F['sway'](d, f'[con_id={n["id"]}]', 'move', 'position', 'center')
+        receipt(d, label, controller=pid, executable=os.readlink(f'/proc/{pid}/exe'),
+                argv=list(map(os.fsdecode, args)), path=str(empty), app_id=APP)
+        return pid
+    def renderer(owner, mode):
+        exe = a.renderer.with_name('.papertoy-wrapped')
+        def sample():
+            matches = [p for p in direct(owner) if Path(f'/proc/{p}/exe').resolve() == exe]
+            require(len(matches) <= 1, 'duplicate renderers')
+            if matches:
+                p, = matches
+                args = list(map(os.fsdecode, Path(f'/proc/{p}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')))
+                require(args[1:-1] == [mode, '--output', F['PEER']], f'wrong renderer args: {args}')
+                recorder = None
+                if mode == '--audio-reactive':
+                    graph = {n['id']: n for n in json.loads(d.run('pw-dump'))}
+                    stream, = [n['info']['props'] for n in graph.values()
+                               if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
+                    recorder = int(graph[int(stream['client.id'])]['info']['props']['pipewire.sec.pid'])
+                    require(recorder in direct(p), 'record node was not opened by the packaged renderer')
+                receipt(d, 'owned renderer', controller=owner, pid=p, executable=str(exe), argv=args,
+                        recorder=recorder, recorder_exe=os.readlink(f'/proc/{recorder}/exe') if recorder else None)
+                return p
+        return until('packaged renderer', sample)
+    def quit(owner, child):
+        F['push'](d, 'quit-'+str(owner), 'Quit Papertoy Desktop')
+        until('controller and child stopped', lambda: not live(owner) and not live(child) and not F['toplevels'](d))
+    def confirm(rev, playback):
+        def sample():
+            if saved.is_file():
+                raw = saved.read_bytes()
+                data = tomllib.loads(raw.decode())
+                if data['revision'] == rev:
+                    want = dict(shader_path=str(shader), shader_source=shader.read_text(), selected_output=F['PEER'])
+                    if playback:
+                        want['audio'] = 'system-playback'
+                    require(data == dict(version=1, revision=rev, last_confirmed=want), f'wrong profile: {data}')
+                    (d.logs / f'profile-{rev}.toml').write_bytes(raw)
+                    return raw
+        return until(f'confirmed revision {rev}', sample)
+    pids = []
+    with A['watch'](d, 'fresh-off', silent=True):
+        owner = launch('fresh')
+        pids.append(owner)
+        S['status'](d, 'idle', 'Choose a shader')
+        require(not direct(owner), 'fresh launch started a child')
+        if a.with_tray:
+            until('one registered item', lambda: len(items() or []) == 1)
+        F['push'](d, 'target', F['PEER'])
+        F['push'](d, 'apply-off', 'Apply wallpaper')
+        F['pixels'](d, 'off-frame', F['PEER'], F['COLORS']['Magenta'])
+        confirm(1, False)
+        first = renderer(owner, '--no-audio')
+        pids.append(first)
+        F['push'](d, 'select-playback', 'System playback')
+    monitor = A['A'] + ':monitor'
+    with A['watch'](d, 'playback', [monitor]):
+        F['push'](d, 'apply-playback', 'Apply wallpaper')
+        A['linked'](d, monitor)
+        raw = confirm(2, True)
+        child = renderer(owner, '--audio-reactive')
+        pids.append(child)
+        require(not live(first), 'previous Off child survived')
+        F['pixels'](d, 'playback-frame', F['PEER'], F['COLORS']['Magenta'])
+        quit(owner, child)
+    with A['watch'](d, 'restore', [monitor]):
+        owner = launch('restored')
+        A['linked'](d, monitor)
+        child = renderer(owner, '--audio-reactive')
+        pids.extend([owner, child])
+        F['pixels'](d, 'restore-frame', F['PEER'], F['COLORS']['Magenta'])
+        require(saved.read_bytes() == raw, 'restore rewrote the profile')
+        quit(owner, child)
+    if a.with_tray:
+        until('item removed', lambda: items() == [])
+    require(not (d.config / 'autostart').exists(), 'unexpected autostart')
+    profile_cmd('remove', a.package)
+    require(not any((profile / path).exists() for path in (entry, cli, validator)) and not manifest()['elements'],
+            'profile removal left the package installed')
+    require(saved.read_bytes() == raw and shader.exists(), 'removal damaged user files')
+    receipt(d, 'temp profile removed', manifest=manifest(), shader=str(shader), profile_sha256=hashlib.sha256(raw).hexdigest())
+    return pids + [p.pid for p in d.children.values()]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for k in ('package', 'renderer', 'egl-vendor', 'vulkan-icd'):
+        p.add_argument('--'+k, type=lambda s: Path(s).resolve(strict=True), required=k in ('package', 'renderer'))
+    p.add_argument('--evidence', type=Path, required=True)
+    p.add_argument('--with-tray', action='store_true')
+    a = p.parse_args()
+    logs = a.evidence.resolve()
+    logs.mkdir(parents=True, exist_ok=False)
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot claim fixture descendants')
+    with tempfile.TemporaryDirectory(prefix='pp-') as tmp, contextlib.ExitStack() as stack:
+        stack.callback(reap)
+        d = F['Desktop'](Path(tmp), logs, a)
+        pids = test(d, stack, Path(tmp) / 'profile')
+    F['SHARED']['checkpoint']()
+    require(not any(map(live, pids)) and not Path(tmp).exists(), 'fixture teardown incomplete')
+    receipt(d, 'PASS: desktop package', tray=a.with_tray, stopped=pids, runtime_removed=True)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, F['SHARED']['interrupt'])
+    main()
