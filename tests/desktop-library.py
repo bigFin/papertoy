@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Native Library changes in an open picker on private Sway and AT-SPI."""
+import argparse
+import asyncio
+import contextlib
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+import tempfile
+import time
+import tomllib
+
+from dbus_next import MessageType, Variant
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+A = runpy.run_path(str(HERE / 'desktop-accessibility.py'))
+K = runpy.run_path(str(HERE / 'desktop-keyboard.py'))
+P, F = A['P'], A['F']
+require, until, receipt = (F[k] for k in ('require', 'until', 'receipt'))
+
+WAIT = 6.0
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(d, stack, args):
+    package = args.package
+    d.env.update(GSETTINGS_BACKEND='memory', XDG_DATA_DIRS=str(package / 'share'),
+                 VK_DRIVER_FILES=str(args.vulkan_icd), __EGL_VENDOR_LIBRARY_FILENAMES=str(args.egl_vendor))
+    F['start'](d, stack)
+    keys = K['Keys'](d, stack)
+    loop = asyncio.new_event_loop()
+    stack.callback(loop.close)
+    asyncio.set_event_loop(loop)
+
+    def connect(addr):
+        b = A['Bus'](loop, addr)
+        stack.callback(b.close)
+        return b
+
+    def start(label, *args, **kw):
+        return stack.enter_context(d.process(label, *args, **kw))
+
+    def owner(b, name):
+        return b.call(A['DBUS'], A['BPATH'], A['DBUS'], 'NameHasOwner', 's', name)[0]
+
+    sess = connect(d.env['DBUS_SESSION_BUS_ADDRESS'])
+    start('a11y', args.atspi_launcher, '--launch-immediately')
+    until('private accessibility bus', lambda: owner(sess, 'org.a11y.Bus'))
+    addr = sess.call('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress')[0]
+    require(str(d.runtime) in addr, 'AT-SPI bus is not private')
+    d.env['AT_SPI_BUS_ADDRESS'] = addr
+    bus = connect(addr)
+    sess.call('org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+              'org.a11y.Status', 'IsEnabled', Variant('b', True))
+    if not owner(bus, A['REG']):
+        start('registry', args.atspi_launcher.with_name('at-spi2-registryd'))
+    until('private registry', lambda: owner(bus, A['REG']))
+
+    def apps():
+        return bus.call(A['REG'], A['ROOT'], A['ACC'], 'GetChildren')[0]
+
+    require(not apps(), 'unexpected registered apps')
+    library = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
+    default = library
+    validating = args.case in ('validate', 'validate-stall')
+    if args.case == 'editor' or validating:
+        library = d.root / 'Configured shaders'
+    if args.case == 'editor-empty':
+        start('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK'])
+        until('private tray host', lambda: owner(sess, 'org.kde.StatusNotifierWatcher'))
+    else:
+        library.mkdir(parents=True)
+        for name in ('Magenta', 'Cyan'):
+            (library / (name + '.glsl')).write_bytes((P['S']['SPIKE'] / 'shaders' / (name + ' field.glsl')).read_bytes())
+    profile = d.config / 'papertoy/launcher.toml'
+    launch = package / 'bin/papertoy-desktop'
+    require(not profile.exists(), 'expected no confirmed wallpaper')
+    options = ['--shader-dir', library] if args.case == 'editor' or validating else []
+    if args.case == 'validate-stall':
+        # First stall both a writer and reader. Subsequent checks hold an
+        # actual compiler verdict until the test changes or discards its input.
+        helper = d.root/'held-validator'
+        helper.write_text(f'#!{sys.executable}\nimport os,sys,time,subprocess\nfrom pathlib import Path\n'
+            f'root=Path({str(d.root)!r}); real={str(package/"libexec/validate-glsl")!r}\n'
+            'assert sys.argv[1:]==["--validate-glsl"]\n'
+            'if not (root/"helper.pid").exists():\n'
+            ' (root/"helper.pid").write_text(str(os.getpid())); os.write(1,b"o"*131072); os.write(2,b"e"*131072); time.sleep(60); sys.exit(3)\n'
+            'r=subprocess.run([real,"--validate-glsl"],input=sys.stdin.buffer.read(),capture_output=True,timeout=2)\n'
+            '(root/"held.log").write_bytes(r.stderr); (root/"held").write_text(f"{os.getpid()} {r.returncode}")\n'
+            'while not (root/"release").exists(): time.sleep(.005)\n'
+            'os.write(2,r.stderr); sys.exit(r.returncode)\n')
+        helper.chmod(0o755)
+        # Exercise worker timing on a direct build with one fixture helper.
+        # The ordinary validate case uses the launcher and its fixed helper.
+        launch = args.companion
+        options += ['--renderer', args.renderer, '--validator', helper]
+    app = start('settings', launch, *options, service=False)
+    window = F['window'](d, app.pid)
+    require(window['app_id'] == P['APP'], 'wrong window')
+    ref = until('registered packaged app', lambda: next((r for r in apps() if bus.pid(r[0]) == app.pid), None))
+    exe = Path(f'/proc/{app.pid}/exe').resolve(strict=True)
+    receipt(d, 'package', package=str(package), launcher_sha256=digest(launch.read_bytes()), app_pid=app.pid,
+            window_id=window['id'], exe=str(exe), exe_sha256=digest(exe.read_bytes()), atspi=addr)
+
+    def tree():
+        def snapshot():
+            try:
+                return A['dump'](bus, ref)
+            except RuntimeError as e:
+                if 'UnknownObject' not in str(e):
+                    raise
+        return until('stable native Settings tree', snapshot)
+
+    def buttons(rows):
+        return {r['name']: r for r in rows if 'button' in r['role']}
+
+    def selected(rows, name):
+        r = buttons(rows)[name]
+        return any(r[k] for k in ('pressed', 'checked', 'selected'))
+
+    def press(name):
+        row = buttons(tree())[name]
+        require(bus.call(ref[0], row['path'], 'org.a11y.atspi.Action', 'DoAction', 'i', 0)[0], 'rejected: ' + name)
+
+    until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'editor-empty':
+        press('New Shader')
+        until('name focus',lambda:any(r['focused'] and r['name']=='File name' for r in tree()))
+        d.run('wtype','-s','250','--','First shader')
+        keys.tap('Tab'); until('source focus before editing',lambda:any(r['focused'] and r['name']=='Shader source' for r in tree()))
+        d.run('wtype','-s','250','-M','ctrl','-k','End','-m','ctrl','--','// retained')
+        expected = (HERE.parent/'desktop/companion/src/new-shader.glsl').read_bytes()+b'// retained'
+        def edited():
+            rows = tree()
+            return rows if any(r['focused'] and r.get('text','').encode()==expected for r in rows) else None
+        rows = until('keyboard edit received before close',edited)
+        (d.logs/'before-hide.json').write_text(json.dumps(rows,indent=2))
+        require(not profile.exists() and not library.exists() and not P['direct'](app.pid),'editing an empty library caused side effects')
+        d.run('wtype','-M','alt','-k','F4','-m','alt')
+        until('WM close hides editor',lambda:not F['toplevels'](d))
+        # Ask the actual exported SNI menu to Quit while the editor is hidden.
+        watcher = 'org.kde.StatusNotifierWatcher'
+        props = 'org.freedesktop.DBus.Properties'
+        item, = sess.call(watcher,'/StatusNotifierWatcher',props,'Get','ss',watcher,'RegisteredStatusNotifierItems')[0].value
+        service, _, obj = item.partition('/')
+        menu = sess.call(service,'/'+obj,props,'Get','ss','org.kde.StatusNotifierItem','Menu')[0].value
+        iface = 'com.canonical.dbusmenu'
+        layout = sess.call(service,menu,iface,'GetLayout','iias',0,1,['label'])[1]
+        q, = [c.value[0] for c in layout[2] if c.value[1].get('label',Variant('s','')).value=='Quit Papertoy Desktop']
+        sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+        window = F['window'](d,app.pid)
+        ref = until('reopened app tree',lambda:next((r for r in apps() if bus.pid(r[0])==app.pid),None))
+        rows = until('unsaved quit asks confirmation',lambda:r if 'Discard and quit' in buttons(r:=tree()) else None)
+        (d.logs/'reopened-confirm.json').write_text(json.dumps(rows,indent=2))
+        until('safe quit default',lambda:buttons(tree()).get('Keep editing',{}).get('focused'))
+        keys.tap('Return')
+        rows = until('editor restored',lambda:r if 'Save' in buttons(r:=tree()) else None)
+        (d.logs/'reopened-editor.json').write_text(json.dumps(rows,indent=2))
+        until('source retained after hide and quit request',edited)
+        keys.tap('Tab'); keys.tap('Return')
+        rows = until('first file remains unselected',lambda:r if 'First shader' in buttons(r:=tree()) and not selected(r,'First shader') else None)
+        require(not buttons(rows)['Apply wallpaper']['states'][0] & (1<<8),'unexpected Apply with no selected file')
+        require((library/'First shader.glsl').read_bytes()==expected and not profile.exists() and not P['direct'](app.pid),'empty-library save affected renderer or profile')
+        (d.logs/'empty-saved-tree.json').write_text(json.dumps(rows,indent=2))
+        receipt(d,'saved first document', renderer_children=0,confirmed_profile=False, selected=False, source_sha256=digest(expected), tray_quit_cancelled=True)
+        d.run('wtype','-M','alt','-k','F4','-m','alt'); until('clean hidden window',lambda:not F['toplevels'](d))
+        sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+        require(app.wait(timeout=6)==0,'tray Quit did not quit clean hidden app')
+        return True
+    press('Magenta')
+    until('Magenta selected', lambda: selected(tree(), 'Magenta'))
+    press(F['PEER'])   # Press Apply in HEADLESS-1; HEADLESS-2 stays completely unobstructed.
+    until('peer selected', lambda: selected(tree(), F['PEER']))
+    press('Apply wallpaper')
+    saved = until('confirmed profile', lambda: profile.exists() and profile.read_bytes())
+    doc = tomllib.loads(saved.decode())
+    magenta = library / 'Magenta.glsl'
+    require(doc['revision'] == 1 and doc['last_confirmed'] == dict(shader_path=str(magenta),
+            shader_source=magenta.read_text(), selected_output=F['PEER']), f'wrong confirmed state: {doc}')
+    (d.logs / 'confirmed.toml').write_bytes(saved)
+    pid, = P['direct'](app.pid)
+    renderer_exe = Path(f'/proc/{pid}/exe').resolve(strict=True)
+    argv = Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+    require(argv[1:-1] == [b'--no-audio', b'--output', F['PEER'].encode()], str(argv))
+    receipt(d, 'applied Magenta', renderer_pid=pid, renderer_exe=str(renderer_exe),
+            renderer_sha256=digest(renderer_exe.read_bytes()), argv=list(map(os.fsdecode, argv)))
+
+    def unchanged(stage, rows):
+        require(F['window'](d, app.pid)['id'] == window['id'], 'Settings window replaced')
+        require(P['direct'](app.pid) == {pid} and F['live'](pid), 'renderer changed')
+        raw = profile.read_bytes()
+        require(raw == saved, 'confirmed profile bytes changed')
+        w, h, pixels, _ = F['frame'](d, F['PEER'])
+        require(pixels == bytes(F['COLORS']['Magenta']) * (w*h), 'peer not solid Magenta')
+        Image.frombytes('RGB', (w,h), pixels).save(d.logs / (stage + '-wallpaper.png'))
+        (d.logs / (stage + '-settings.png')).write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
+        (d.logs / (stage + '-tree.json')).write_text(json.dumps(rows, indent=2) + '\n')
+        receipt(d, stage, window_id=window['id'], renderer_pid=pid, profile_sha256=digest(raw),
+                output=F['PEER'], size=[w,h], rgb=[255,0,255], pixels_sha256=digest(pixels),
+                selected=[n for n in buttons(rows) if (n in ('Amber','Cyan','Magenta') or n.startswith('Cyan (')) and selected(rows,n)])
+
+    unchanged('confirmed', tree())
+    if validating:
+        watch = runpy.run_path(str(HERE/'desktop-session.py'))['no_writes']
+        watches = [watch(p,stack) for p in (library,profile.parent)]
+        press('Cyan'); until('distinct Cyan draft', lambda:selected(tree(),'Cyan'))
+        press('New Shader'); until('new editor',lambda:'Save' in buttons(tree()))
+        if 'Validate' not in buttons(tree()):
+            unchanged('missing-validate',tree()); return False
+        validate_editor(d, tree, buttons, keys, unchanged, args.case=='validate-stall')
+        for check in watches: check()
+        require(selected(tree(),'Cyan') and not default.exists(), 'validation changed library or draft')
+        receipt(d,'validation isolation', library_mutations=0, profile_mutations=0, retained='Cyan')
+        press('Quit Papertoy Desktop'); require(app.wait(timeout=8)==0 and not F['live'](pid),'unclean quit')
+        return True
+    if args.case == 'editor':
+        check_profile = runpy.run_path(str(HERE/'desktop-session.py'))['no_writes'](profile.parent, stack)
+        press('Cyan')
+        rows = until('previous draft', lambda: r if selected(r := tree(), 'Cyan') else None)
+        unchanged('draft', rows)
+        if 'New Shader' not in buttons(rows):
+            receipt(d, 'New Shader absent', controls=list(buttons(rows)))
+            return False
+        editor(d, tree, buttons, selected, keys, library, unchanged)
+        check_profile()
+        receipt(d, 'profile directory unchanged', inotify_mutations=0)
+        require(not default.exists(), 'saved outside the configured shader root')
+        press('Quit Papertoy Desktop')
+        require(app.wait(timeout=8) == 0 and not F['live'](pid), 'unclean Quit')
+        # Exercise the unedited template separately, after the no-Apply proof.
+        with d.process('template-render', package/'bin/papertoy', '--no-audio', '--output', F['PEER'], library/'Template.glsl', extra=F['renderer_env'](d)):
+            def amber():
+                w,h,pixels,_ = F['frame'](d, F['PEER'])
+                return pixels == bytes([255,153,51]) * (w*h)
+            until('untouched template rendered amber', amber)
+            receipt(d, 'standalone template', rgb=[255,153,51], silent_launch=True)
+        return True
+    if args.case in ('folders', 'portal'):
+        extra = (library if args.case == 'portal' else d.runtime.parent) / 'Guest shaders'
+        extra.mkdir()
+        other = extra / 'Cyan.glsl'
+        other.write_bytes(magenta.read_bytes())
+        def focus(label):
+            for _ in range(45):
+                if any(r['focused'] and r['name'] == label for r in tree()):
+                    return
+                keys.tap('Tab')
+            raise AssertionError(f'{label!r} not keyboard reachable')
+        def activate(label):
+            focus(label)
+            keys.tap('Return')
+        if 'Manage folders' not in buttons(tree()):
+            receipt(d, 'cannot add root', expected=str(extra), available=list(buttons(tree())))
+            return False
+        activate('Manage folders')
+        prefs = profile.with_name('library.toml')
+        until('chooser receives page focus',lambda:buttons(tree())['Choose folder…']['focused'])
+        def enter_folder():
+            focus('Absolute folder path')
+            d.run('wtype', '-s','250','--', str(extra))
+            activate('Add folder')
+        if args.case == 'portal':
+            # No scripted dialog. These are the real front end and GTK backend
+            # on our non-activating bus, running ONLY inside this private desktop.
+            front, gtk = args.portal, args.portal_gtk
+            cfg = d.config / 'xdg-desktop-portal/portals.conf'
+            cfg.parent.mkdir(exist_ok=True)
+            cfg.write_text('[preferred]\ndefault=gtk\n')
+            env = dict(XDG_CURRENT_DESKTOP='sway', GDK_BACKEND='wayland',
+                       XDG_DATA_DIRS=':'.join(str(p.parent.parent/'share') for p in [gtk,front]),
+                       XDG_DESKTOP_PORTAL_DIR=str(gtk.parent.parent/'share/xdg-desktop-portal/portals'))
+            backend = start('gtk-portal', gtk, '--verbose', extra=env)
+            until('private GTK backend',lambda:owner(sess,'org.freedesktop.impl.portal.desktop.gtk'))
+            frontend = start('desktop-portal', front, '--verbose', extra=env)
+            until('private desktop portal',lambda:owner(sess,'org.freedesktop.portal.Desktop'))
+            start('portal-monitor','dbus-monitor','--address',d.env['DBUS_SESSION_BUS_ADDRESS'], "interface='org.freedesktop.portal.Request'", "interface='org.freedesktop.impl.portal.FileChooser'", "interface='org.freedesktop.portal.FileChooser'", "type='method_return'")
+            version = sess.call('org.freedesktop.portal.Desktop','/org/freedesktop/portal/desktop',
+                                'org.freedesktop.DBus.Properties','Get','ss','org.freedesktop.portal.FileChooser','version')[0].value
+            require(version >= 3,'portal lacks directory mode')
+            activate('Choose folder…')
+            until('GTK chooser to cancel',lambda:any(n['pid']==backend.pid and n['focused'] and n['name']=='Add shader folder' for n in F['toplevels'](d)))
+            gtkref = until('GTK accessibility owner',lambda:next((r for r in apps() if bus.pid(r[0])==backend.pid),None))
+            cancel = next(r for r in A['dump'](bus,gtkref) if r['name']=='Cancel' and 'button' in r['role'])
+            require(bus.call(gtkref[0],cancel['path'],'org.a11y.atspi.Action','DoAction','i',0)[0],'GTK rejected Cancel')
+            until('cancel returns to Settings',lambda: len(ws:=F['toplevels'](d))==1 and ws[0]['pid']==app.pid and ws[0]['focused'])
+            require(not prefs.exists(),'cancel wrote preferences')
+            unchanged('chooser-cancelled',tree())
+            activate('Choose folder…')
+            dialog = until('focused GTK portal chooser',lambda:next((n for n in F['toplevels'](d) if n['pid']==backend.pid and n['focused'] and n['visible']),None))
+            require(dialog['name'] == 'Add shader folder' and dialog['focused'],str(dialog))
+            receipt(d,'real folder chooser',front=frontend.pid,gtk=backend.pid,version=version,window=dialog['id'],title=dialog['name'])
+            (d.logs/'chooser.png').write_bytes(d.run('grim','-o',F['TARGET'],'-t','png','-'))
+            gtkrows = A['dump'](bus,gtkref)
+            (d.logs/'chooser-tree.json').write_text(json.dumps(gtkrows,indent=2))
+            # The dialog starts in the pinned root. Use its real folder row and Open control.
+            target = next(r for r in gtkrows if r['name']=='Guest shaders')
+            # GTK's window-relative coordinates include client-side shadows and
+            # needn't line up with Sway's visible rectangle. Locate actual ink.
+            import csv, io
+            words = list(csv.DictReader(io.StringIO(d.run('tesseract',d.logs/'chooser.png','stdout','--psm','11','tsv').decode()),delimiter='\t'))
+            word, = [w for w in words if w['text']=='Guest']
+            F['click'](d,int(word['left'])+int(word['width'])//2,int(word['top'])+int(word['height'])//2)
+            gtkrows = A['dump'](bus,gtkref)
+            require(any(r['name']==target['name'] and r['selected'] for r in gtkrows),'GTK folder row not selected')
+            accept = next(r for r in gtkrows if r['name'] in ('Open','Select') and 'button' in r['role'])
+            require(bus.call(gtkref[0],accept['path'],'org.a11y.atspi.Action','DoAction','i',0)[0],'GTK rejected Open')
+            time.sleep(.4)
+            receipt(d,'chooser result',windows=[(n['name'],n['id'],n['focused']) for n in F['toplevels'](d)], prefs=prefs.read_text() if prefs.exists() else None, names=[r['name'] for r in tree()])
+            (d.logs/'chooser-result.png').write_bytes(d.run('grim','-o',F['TARGET'],'-t','png','-'))
+        else:
+            # With no portal service, the same app must give an actionable fall-back.
+            require(not owner(sess,'org.freedesktop.portal.Desktop'),'unexpected portal')
+            activate('Choose folder…')
+            until('unavailable chooser explained',lambda:any('chooser is unavailable' in r['name'] for r in tree()))
+            rows = tree()
+            require(any(r['name']=='Absolute folder path' and r['focused'] for r in rows),'fallback field not focused')
+            unchanged('fallback-focused',rows)
+            enter_folder()
+        until('extra root saved separately', lambda: prefs.exists() and tomllib.loads(prefs.read_text()) == {'version': 1, 'roots': [str(extra)]})
+        unchanged('added', tree())
+        activate('Back to library')
+        until('Back returns focus to Manage folders',lambda:buttons(tree())['Manage folders']['focused'])
+        def both_cyans():
+            rows = tree()
+            return rows if len([n for n in buttons(rows) if n.startswith('Cyan')]) == 2 else None
+        rows = until('both Cyan paths exposed', both_cyans)
+        require(any('Guest shaders' in n for n in buttons(rows)) and any('shaders' in n and 'Guest' not in n for n in buttons(rows) if n.startswith('Cyan')), 'unqualified duplicates')
+        unchanged('duplicates', rows)
+        if args.case == 'portal':
+            return True
+        label, = [n for n in buttons(rows) if n.startswith('Cyan') and 'Guest' in n]
+        activate(label)
+        until('guest draft',lambda:selected(tree(),label))
+        def missing_guest():
+            rows = tree()
+            if label in buttons(rows) or buttons(rows)['Apply wallpaper']['states'][0] & (1<<8): return None
+            if selected(rows,'Cyan') or not any(str(other) in r['name'] and 'Restore' in r['name'] for r in rows): return None
+            return rows
+        away = extra.with_name('Disconnected')
+        extra.rename(away)
+        unchanged('root-offline',until('missing exact guest path',missing_guest))
+        activate('Manage folders')
+        until('explicit unavailable root',lambda:any('Unavailable' in r['name'] for r in tree()))
+        extra.mkdir()
+        other.write_bytes(magenta.read_bytes())
+        until('folder reappeared',lambda:any(r['name']=='Added folder · Watching' for r in tree()))
+        activate('Back to library')
+        until('draft restored automatically',lambda:label in buttons(r:=tree()) and selected(r,label) and buttons(r)['Apply wallpaper']['states'][0] & (1<<8))
+        unchanged('root-restored',tree())
+        activate('Manage folders')
+        require(not any(n.startswith('Remove') and str(library) in n for n in buttons(tree())), 'pinned root removable')
+        before = other.read_bytes()
+        activate('Remove folder: '+str(extra))
+        require(tomllib.loads(prefs.read_text()) == dict(version=1,roots=[]) and other.read_bytes()==before,'Remove altered files or failed to persist')
+        activate('Back to library')
+        unchanged('removed',until('removed folder retains missing draft',missing_guest))
+        activate('Manage folders')
+        enter_folder()
+        activate('Back to library')
+        until('re-added root restores exact draft',lambda:label in buttons(r:=tree()) and selected(r,label))
+        unchanged('re-added',tree())
+        old_app,old_pid = app.pid,pid
+        saved_prefs = prefs.read_bytes()
+        activate('Quit Papertoy Desktop')
+        require(app.wait(timeout=6)==0,'unclean Quit')
+        until('renderer stopped after quit',lambda:not F['live'](old_pid))
+        app = start('relaunched',launch,service=False)
+        window = F['window'](d,app.pid)
+        ref = until('relaunched AT-SPI owner',lambda:next((r for r in apps() if bus.pid(r[0])==app.pid),None))
+        until('persisted duplicate roots',both_cyans)
+        until('normal startup restores Magenta',lambda:any('Wallpaper running'==r['name'] for r in tree()))
+        pid, = P['direct'](app.pid)
+        require(app.pid!=old_app and pid!=old_pid and prefs.read_bytes()==saved_prefs,'did not relaunch from persisted preferences')
+        unchanged('relaunched',tree())
+        (d.logs/'library.toml').write_bytes(saved_prefs)
+        return True
+    keys.tap('Tab')
+    until('Cyan has keyboard focus', lambda: buttons(tree())['Cyan']['focused'])
+    keys.tap('Space')
+    draft = until('Cyan draft selected', lambda: r if selected(r := tree(), 'Cyan') and not selected(r, 'Magenta') else None)
+    require('Amber' not in buttons(draft), 'new item already present')
+    unchanged('draft', draft)
+    def enabled(rows):
+        return bool(buttons(rows)['Apply wallpaper']['states'][0] & (1 << 8))  # ATSPI_STATE_ENABLED
+
+    require(enabled(draft), 'Apply is unavailable for the initial Cyan path')
+    if args.case == 'delete':
+        path = library / 'Cyan.glsl'
+        original = path.read_bytes()
+        path.unlink()
+        stop = time.monotonic() + WAIT
+        while True:
+            d.check()
+            rows = tree()
+            missing = ('Cyan' not in buttons(rows) and not enabled(rows) and
+                       any('Cyan' in r['name'] and 'restore' in r['name'].lower() for r in rows))
+            if missing or time.monotonic() >= stop:
+                break
+            time.sleep(.15)
+        unchanged('after-delete', rows)
+        receipt(d, 'delete result', visible='Cyan' in buttons(rows), apply_enabled=enabled(rows), missing=missing)
+        if not missing:
+            return False
+        require(not selected(rows, 'Magenta'), 'deletion substituted Magenta')
+        path.write_bytes(original)
+        rows = until('returned Cyan selected and applicable', lambda: r if 'Cyan' in buttons(r := tree())
+                     and selected(r, 'Cyan') and enabled(r) else None)
+        unchanged('after-return', rows)
+        return True
+    obj = 'org.a11y.atspi.Event.Object'
+    bus.call(A['DBUS'], A['BPATH'], A['DBUS'], 'AddMatch', 's',
+             f"type='signal',interface='{obj}',sender='{ref[0]}'")
+    signals = []
+
+    def event(m):
+        if m.message_type == MessageType.SIGNAL and m.interface == obj and m.sender == ref[0]:
+            signals.append((m.member, m.path, str(m.body[:3])))
+
+    bus.conn.add_message_handler(event)
+    new = library / 'Amber.glsl'
+    with new.open('x') as file:
+        file.write('void mainImage(out vec4 c,in vec2 p){c=vec4(1.,.65,0.,1.);}\n')
+    receipt(d, 'created', path=str(new), shader_sha256=digest(new.read_bytes()), active_draft=str(library/'Cyan.glsl'))
+    start_time = time.monotonic()
+    samples = 0
+    while True:
+        d.check()
+        rows = tree()
+        samples += 1
+        if 'Amber' in buttons(rows) or time.monotonic() - start_time >= WAIT:
+            break
+        time.sleep(.15)
+    elapsed = time.monotonic() - start_time
+    unchanged('after-create', rows)
+    require(selected(rows, 'Cyan') and not selected(rows, 'Magenta'), 'create changed the selected draft')
+    shown = 'Amber' in buttons(rows)
+    if shown:
+        require(buttons(rows)['Cyan']['focused'], 'create displaced keyboard focus from Cyan')
+        require(any(e[0] == 'ChildrenChanged' for e in signals), 'observer did not hear the actual insertion')
+        loop.run_until_complete(asyncio.sleep(.2))
+        checkpoint = len(signals)
+        (library / 'ignored.txt').touch()
+        loop.run_until_complete(asyncio.sleep(1.7))  # several open-window scan intervals
+        rows = tree()
+        quiet = signals[checkpoint:]
+        receipt(d, 'unchanged listing', events=quiet, focused=buttons(rows)['Cyan']['focused'])
+        require(not quiet and buttons(rows)['Cyan']['focused'], 'unchanged scan disturbed Settings')
+        keys.tap('Space')
+        require(selected(tree(), 'Cyan'), 'Space no longer activates the focused Cyan path')
+    observed = [n for n in buttons(rows) if n in ('Amber','Cyan','Magenta')]
+    receipt(d, 'create result', visible=shown, observed=observed, seconds=round(elapsed,3), samples=samples)
+    return shown
+
+
+def validate_editor(d, tree, buttons, keys, unchanged, stall):
+    def focus(name):
+        for _ in range(48):
+            if any(r['focused'] and r['name']==name for r in tree()): return
+            keys.tap('Tab')
+        raise AssertionError('unreachable: '+name)
+    def activate(name):
+        focus(name); keys.tap('Return')
+    def message(value):
+        def match():
+            rows = tree()
+            return rows if any(value in v['name'] for v in rows) else None
+        return until(value, match)
+    def change(value):
+        focus('Shader source'); d.run('wtype','-s','120','-M','ctrl','-k','a','-m','ctrl','--',value)
+        until('actual keyboard buffer',lambda:any(r['name']=='Shader source' and r.get('text')==value for r in tree()))
+    def back():
+        activate('Back to library'); activate('Discard and return'); until('library',lambda:'New Shader' in buttons(tree()))
+    if stall:
+        change('// stalled'); start=time.monotonic(); activate('Validate'); message('Validating')
+        pid=int(until('dummy started',lambda:(d.root/'helper.pid').exists() and (d.root/'helper.pid').read_text()))
+        rows=message('timed out'); elapsed=time.monotonic()-start
+        require(elapsed<10 and not Path(f'/proc/{pid}').exists(),'unbounded stall or helper not reaped')
+        unchanged('timed-out',rows)
+        hold,release=d.root/'held',d.root/'release'
+        for stage,source,expected in [('stale-edited','void mainImage(out vec4 c,in vec2 p){c=vec4(1.);}//',0),('stale-reopened','#error obsolete',2)]:
+            change(source); activate('Validate'); message('Validating')
+            pid,code=map(int,until('real verdict held',lambda:hold.exists() and hold.read_text()).split())
+            raw=(d.root/'held.log').read_bytes(); require(code==expected and b'llvmpipe' in raw,'wrong held verdict')
+            (d.logs/(stage+'-compiler.log')).write_bytes(raw)
+            if expected==0:
+                change('// different'); change(source)  # Same bytes, different edit revision.
+            else:
+                back(); activate('New Shader'); focus('File name')
+            require(Path(f'/proc/{pid}').exists(), 'helper was not held through document change')
+            release.touch(); until('old helper reaped',lambda:not Path(f'/proc/{pid}').exists())
+            rows=tree(); require(not any(any(v in r['name'] for v in ('timed out','Validating','Valid GLSL on','Invalid GLSL.','obsolete')) for r in rows),'stale result applied')
+            unchanged(stage,rows); release.unlink(); hold.unlink()
+        activate('Back to library'); receipt(d,'deadline',seconds=elapsed)
+    else:
+        # No file name: Validate must operate on bytes in memory only.
+        template=(HERE.parent/'desktop/companion/src/new-shader.glsl').read_text()
+        for stage,suffix,phrase in [('good','// unsaved','Valid GLSL'),('bad','#error keyboard_bad','Editor line 5.'),('corrected','// corrected','Valid GLSL')]:
+            source=template+suffix
+            focus('Shader source')
+            d.run('wtype','-s','200','-M','ctrl','-k','End','-m','ctrl','-M','shift','-k','Home','-m','shift','--',suffix)
+            until('last line edited by keyboard',lambda:any(v['name']=='Shader source' and v.get('text')==source for v in tree()))
+            require(not any('Valid GLSL on' in v['name'] or 'Invalid GLSL.' in v['name'] for v in tree()),'editing retained a previous verdict')
+            activate('Validate'); rows=message(phrase)
+            if stage=='bad': require(any('1:5' in v['name'] and 'keyboard_bad' in v['name'] for v in rows),'missing raw diagnostic')
+            require(any(r['name']=='Shader source' and r.get('text')==source for r in rows),'lost source')
+            unchanged(stage,rows)
+        back()
+    until('library restored',lambda:'New Shader' in buttons(tree()))
+
+
+def editor(d, tree, buttons, selected, keys, root, unchanged):
+    def focused(name):
+        return next((r for r in tree() if r['focused'] and r['name'] == name), None)
+    def seek(name):
+        for _ in range(45):
+            if focused(name): return
+            keys.tap('Tab')
+        raise AssertionError('unreachable: '+name)
+    def activate(name):
+        seek(name)
+        keys.tap('Return')
+    def message(contains):
+        def match():
+            rows = tree()
+            return rows if any(contains in r['name'] for r in rows) else None
+        rows = until(contains, match)
+        require(any(r['name']=='Shader source' and r.get('text','').encode()==expected for r in rows),'save error lost source text')
+        return rows
+    def change_name(value):
+        seek('File name')
+        d.run('wtype','-s','250','-M','ctrl','-k','a','-m','ctrl','--',value)
+    def open_editor():
+        activate('New Shader')
+        until('entry focus',lambda:focused('File name'))
+    def back():
+        activate('Back to library')
+        until('safe default focus',lambda:focused('Keep editing'))
+    initial = {p.name:p.read_bytes() for p in root.iterdir()}
+    template = (HERE.parent/'desktop/companion/src/new-shader.glsl').read_bytes()
+    open_editor()
+    rows = tree()
+    require({'File name','Shader source'} <= {r['name'] for r in rows if r['role']=='label'},'missing visible label')
+    require({'File name','Shader source'} <= {r['name'] for r in rows if r['role']=='entry'},'missing named entry')
+    unchanged('opened',rows)
+    change_name('Cyan')
+    keys.tap('Tab'); until('source focus',lambda:focused('Shader source'))
+    # Edit the working template, without overwriting it with fixture code.
+    d.run('wtype','-s','250','-M','ctrl','-k','End','-m','ctrl','--','// edited by keyboard')
+    expected = template + b'// edited by keyboard'
+    keys.tap('Tab'); until('Tab exits the code editor',lambda:focused('Save'))
+    keys.tap('Shift+Tab'); until('reverse tab into source',lambda:focused('Shader source'))
+    rows = tree()
+    require({'File name','Shader source'} <= {r['name'] for r in rows if 'org.a11y.atspi.EditableText' in r['interfaces']},'missing editable text interface on populated field')
+    unchanged('edited',rows)
+    back()
+    unchanged('dirty-warning',tree())
+    keys.tap('Return'); until('retained editor focus',lambda:focused('Shader source'))
+    activate('Save'); unchanged('collision',message('Cyan.glsl already exists'))
+    require((root/'Cyan.glsl').read_bytes()==initial['Cyan.glsl'],'collision replaced a file')
+    external = root.parent/'outside.glsl'; external.write_bytes(b'outside')
+    link = root/'Link.glsl'; link.symlink_to(external)
+    change_name('Link'); activate('Save'); unchanged('symlink',message('Link.glsl already exists'))
+    require(link.is_symlink() and external.read_bytes()==b'outside','symlink target changed')
+    change_name('../outside'); activate('Save'); unchanged('bad-name',message('Invalid file name.'))
+    change_name('Amber'); root.chmod(0o555)
+    try:
+        activate('Save'); unchanged('read-only',message('Could not save in'))
+        require(not (root/'Amber.glsl').exists(), 'failed write published a file')
+    finally: root.chmod(0o755)
+    activate('Save')
+    until('returned focus',lambda:focused('New Shader'))
+    rows = until('catalog discovered saved file', lambda: r if 'Amber' in buttons(r := tree()) else None)
+    require(selected(rows,'Cyan') and not selected(rows,'Amber'), 'save selected new path')
+    actual = (root/'Amber.glsl').read_bytes()
+    require(actual == expected, f'wrong authored bytes: {actual!r}')
+    require({p.name for p in root.iterdir()} == set(initial)|{'Amber.glsl','Link.glsl'}, 'unexpected file(s)')
+    unchanged('saved',rows); (d.logs/'Amber.glsl').write_bytes(actual)
+    open_editor(); change_name('Not saved'); back(); activate('Discard and return')
+    until('returned after explicit discard',lambda:focused('New Shader'))
+    require(not (root/'Not saved.glsl').exists(),'discard wrote a file')
+    open_editor(); change_name('Template'); activate('Save')
+    until('template row',lambda:'Template' in buttons(tree()))
+    require((root/'Template.glsl').read_bytes() == template,'discard failed to reset template')
+    require(selected(tree(),'Cyan') and not selected(tree(),'Template'),'template stole picker selection')
+    unchanged('template-saved',tree())
+    receipt(d,'exact saved bytes', edited_sha256=digest(actual), template_sha256=digest(template), retained='Cyan')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
+        p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
+    p.add_argument('--evidence', required=True, type=Path)
+    p.add_argument('--case', choices=('create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    for name in ('portal','portal-gtk'):
+        p.add_argument('--'+name,type=Path)
+    for name in ('companion', 'renderer'):
+        p.add_argument('--'+name, type=lambda v: Path(v).resolve(strict=True),
+                       help='Direct build used only by the validate-stall fixture')
+    a = p.parse_args()
+    if a.case == 'validate-stall' and not (a.companion and a.renderer):
+        p.error('validate-stall requires --companion and --renderer')
+    a.evidence.mkdir(parents=True, exist_ok=False)
+    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case != 'portal'
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot own fixture descendants')
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, F['SHARED']['interrupt'])
+    with tempfile.TemporaryDirectory(prefix='l-') as root:
+        d = F['Desktop'](Path(root), a.evidence.resolve(), a)
+        with contextlib.ExitStack() as stack:
+            stack.callback(P['reap'])
+            shown = run(d, stack, a)
+    F['SHARED']['checkpoint']()
+    require(not Path(root).exists() and not P['descendants'](os.getpid()), 'fixture survived teardown')
+    receipt(d, 'teardown', runtime_removed=True, fixture_descendants=0)
+    if not shown:
+        print('FAIL: open Library did not reflect ' + a.case, file=sys.stderr)
+        return 2
+    print('PASS: ' + a.case + ' preserved the draft identity and confirmed wallpaper')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

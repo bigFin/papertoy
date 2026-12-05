@@ -185,7 +185,7 @@ const Uniforms = struct {
 
     /// Bind and update the uniforms for rendering.
     pub fn bind(self: *Uniforms) void {
-        self.ubo.bind(.uniform_buffer);
+        gl.bindBufferBase(.uniform_buffer, 0, self.ubo);
         gl.bufferSubData(.uniform_buffer, 0, UniformData, &.{self.data});
     }
 };
@@ -265,32 +265,34 @@ pub const Shader = struct {
         ProgramFailedToLink,
     };
 
-    /// Create the shader program with the given source code and parameters.
-    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation) Error!*Shader {
+    /// Link the same stages without creating render buffers or drawing. Only the
+    /// validator requests logical source numbers; existing wallpapers keep their
+    /// historical __LINE__/__FILE__ values.
+    pub fn buildProgram(source: []const u8, comptime mode: enum { render, validate, mapped_diagnostic }) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
+        var log: [8192]u8 = undefined;
+        var used: i32 = 0;
         const vert = gl.Shader.create(.vertex);
         defer vert.delete();
         vert.source(1, &.{VERTEX_SHADER_SOURCE[0..]});
         vert.compile();
+        if (vert.get(.compile_status) != gl.binding.TRUE) {
+            gl.binding.getShaderInfoLog(@intFromEnum(vert), log.len, &used, &log);
+            std.log.err("vertex compile: {s}", .{log[0..@intCast(used)]});
+            return error.VertexFailedToCompile;
+        }
 
         const frag = gl.Shader.create(.fragment);
         defer frag.delete();
         {
-            frag.source(3, &.{ SHADERTOY_PREAMBLE[0..], source, SHADERTOY_POSTAMBLE[0..] });
+            const prefix = if (mode == .mapped_diagnostic) SHADERTOY_PREAMBLE ++ "\n#line 1 1\n" else SHADERTOY_PREAMBLE;
+            const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ SHADERTOY_POSTAMBLE else SHADERTOY_POSTAMBLE;
+            frag.source(3, &.{ prefix[0..], source, suffix[0..] });
             frag.compile();
 
             const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
             if (!frag_compiled) {
-                const log = try frag.getCompileLog(allocator);
-                defer allocator.free(log);
-
-                std.log.err(
-                    \\failed to compile shader!
-                    \\This might mean the shader is broken, or that it uses features of GLSL
-                    \\that are beyond 3.30 core.
-                    \\
-                    \\Shader log:
-                    \\{s}
-                , .{log});
+                gl.binding.getShaderInfoLog(@intFromEnum(frag), log.len, &used, &log);
+                std.log.err(if (mode == .render) "failed to compile shader!\nThis might mean the shader is broken, or that it uses features of GLSL\nthat are beyond 3.30 core.\n\nShader log:\n{s}" else "fragment compile: {s}", .{log[0..@intCast(used)]});
                 return error.ShaderFailedToCompile;
             }
         }
@@ -303,18 +305,20 @@ pub const Shader = struct {
         program.link();
         const program_linked = program.get(.link_status) == gl.binding.TRUE;
         if (!program_linked) {
-            const log = try program.getCompileLog(allocator);
-            defer allocator.free(log);
-
-            std.log.err(
-                \\failed to link shader program!
-                \\
-                \\Program log:
-                \\{s}
-            , .{log});
+            gl.binding.getProgramInfoLog(@intFromEnum(program), log.len, &used, &log);
+            std.log.err(if (mode == .render) "failed to link shader program!\n\nProgram log:\n{s}" else "program link: {s}", .{log[0..@intCast(used)]});
             return error.ProgramFailedToLink;
         }
+        return program;
+    }
 
+    /// Create the shader program with the given source code and parameters.
+    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation) Error!*Shader {
+        const program = buildProgram(source, .render) catch |err| switch (err) {
+            error.VertexFailedToCompile => return error.ShaderFailedToCompile,
+            else => |e| return e,
+        };
+        errdefer program.delete();
         const self = try allocator.create(Shader);
         errdefer allocator.destroy(self);
 

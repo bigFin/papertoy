@@ -27,21 +27,21 @@ const Layout = struct {
     bars: [bar_count]Bar,
 };
 
-pub fn renderAudioOverlay(snapshot: audio.Snapshot, resolution: shader.Resolution) void {
+pub fn renderAudioOverlay(snapshot: audio.Snapshot, resolution: shader.Resolution, gain: f32) void {
     const layout = computeLayout(snapshot, resolution);
 
     glb.enable(glb.SCISSOR_TEST);
     defer glb.disable(glb.SCISSOR_TEST);
 
-    clearRect(layout.panel, .{ 0.02, 0.025, 0.03, 0.86 });
-    clearRect(layout.active, if (snapshot.active > 0.0)
+    clearRect(gain, layout.panel, .{ 0.02, 0.025, 0.03, 0.86 });
+    clearRect(gain, layout.active, if (snapshot.active > 0.0)
         .{ 0.35, 0.95, 0.68, 1.0 }
     else
         .{ 0.17, 0.20, 0.23, 1.0 });
 
     for (layout.bars, 0..) |bar, i| {
-        clearRect(bar.frame, .{ 0.10, 0.115, 0.13, 1.0 });
-        clearRect(bar.fill, barColor(i, bar.value));
+        clearRect(gain, bar.frame, .{ 0.10, 0.115, 0.13, 1.0 });
+        clearRect(gain, bar.fill, barColor(i, bar.value));
     }
 }
 
@@ -91,11 +91,11 @@ fn computeLayout(snapshot: audio.Snapshot, resolution: shader.Resolution) Layout
     };
 }
 
-fn clearRect(rect: Rect, color: [4]f32) void {
+fn clearRect(gain: f32, rect: Rect, color: [4]f32) void {
     if (rect.width <= 0 or rect.height <= 0) return;
 
     glb.scissor(rect.x, rect.y, rect.width, rect.height);
-    glb.clearColor(color[0], color[1], color[2], color[3]);
+    glb.clearColor(color[0] * gain, color[1] * gain, color[2] * gain, color[3]);
     glb.clear(glb.COLOR_BUFFER_BIT);
 }
 

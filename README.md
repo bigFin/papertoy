@@ -7,6 +7,12 @@ running a wlroots-compatible Wayland compositor.
 
 ## Showcase
 
+![Papertoy Settings in Osaka Jade Transparent, with the Pipes wallpaper visible through the window](docs/images/papertoy-desktop.png)
+
+**Papertoy Desktop:** the optional Wayland settings app and tray. Browse your
+shader library, validate GLSL, and choose what runs on each display. The
+screenshot shows the bundled **Pipes** wallpaper running behind Settings.
+
 https://github.com/user-attachments/assets/8d6ae569-8fed-4ae5-aa11-4a3db6d13167
 
 Shader: Balatro main menu background shader *(not publicly available)*
@@ -28,6 +34,8 @@ You'll most likely have these installed if you have a Wayland compositor anyway.
 
 ## Install
 
+For **Papertoy Settings** and the tray, see the [optional desktop package](desktop/companion/README.md). It was tested on `x86_64-linux` in isolated Wayland sessions. The release download and CLI instructions below are for the standalone renderer; neither Settings nor login restore is required.
+
 Either [download the latest release](https://github.com/sin-ack/papertoy/releases/latest) or follow the [build instructions below](#build).
 
 Place `papertoy` somewhere in your `PATH` (e.g. `.local/bin`).
@@ -35,6 +43,8 @@ Place `papertoy` somewhere in your `PATH` (e.g. `.local/bin`).
 Once I'm happy with the stability I'll probably go for system packages.
 
 ## Usage
+
+Use `papertoy --brightness 50 shader.glsl` to halve the wallpaper's final RGB values, including post-processing. The default is `100`; `0` makes the wallpaper black without changing its alpha. This does not adjust monitor brightness.
 
 Try **Tidelines**, the audio-reactive wallpaper bundled in the binary:
 

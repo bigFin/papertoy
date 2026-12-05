@@ -9,6 +9,8 @@ const Allocator = std.mem.Allocator;
 const gl = @import("zgl");
 const wayland = @import("wayland");
 const zig_args = @import("zig-args");
+const managed = @import("managed.zig");
+const Shader = @import("shader.zig").Shader;
 
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
 const CaptureMode = @import("audio.zig").CaptureMode;
@@ -73,6 +75,7 @@ const Output = struct {
     /// Try at most once per global, even if the compositor closes its layer.
     wallpaper_attempted: bool = false,
     invalid_metadata: bool = false,
+    invalid_done: bool = false,
     invalid_geometry: bool = true, // Wait for the first valid mode.
     invalid_scale: bool = false,
     /// The name of the output. Set by the `name` event.
@@ -189,6 +192,7 @@ const Output = struct {
                     std.log.err("output global {} did not report a name", .{self.global_name});
                 }
                 self.ready = !self.isInvalid();
+                self.invalid_done = !self.ready;
             },
             .geometry => |geometry| {
                 self.ready = false;
@@ -210,6 +214,7 @@ const RegistryListener = struct {
 
     /// The outputs currently available.
     outputs: std.ArrayListUnmanaged(*Output),
+    missed_output: bool = false,
 
     /// The listener callback. This should be passed to `wl.Registry.setListener`.
     pub fn listener(registry: *wl.Registry, event: wl.Registry.Event, self: *RegistryListener) void {
@@ -245,8 +250,12 @@ const RegistryListener = struct {
 
                 // Outputs
                 if (std.mem.orderZ(u8, global.interface, wl.Output.interface.name) == .eq) {
-                    const output = registry.bind(global.name, wl.Output, 4) catch return;
+                    const output = registry.bind(global.name, wl.Output, 4) catch {
+                        self.missed_output = true;
+                        return;
+                    };
                     self.addOutput(global.name, output) catch |err| {
+                        self.missed_output = true;
                         std.log.warn("failed to add output global {}: {}", .{ global.name, err });
                     };
                 }
@@ -916,14 +925,41 @@ const OutputConfigCLI = struct {
     }
 };
 
+// A render override is not an output selector. Split only the two numeric
+// fields: the remaining bytes are the exact connector name, never an alias.
+var render_overrides = std.ArrayListUnmanaged(OutputConfig){};
+const RenderOverrideCLI = struct {
+    pub fn parse(str: []const u8) !RenderOverrideCLI {
+        const size_end = std.mem.indexOfScalar(u8, str, ':') orelse return error.InvalidRenderOverride;
+        const cap_end = std.mem.indexOfScalarPos(u8, str, size_end + 1, ':') orelse return error.InvalidRenderOverride;
+        const size = str[0..size_end];
+        const cap = str[size_end + 1 .. cap_end];
+        const name = str[cap_end + 1 ..];
+        if (name.len == 0 or (size.len == 0 and cap.len == 0)) return error.InvalidRenderOverride;
+        const fps = if (cap.len != 0) try std.fmt.parseInt(u32, cap, 10) else null;
+        if (fps == 0) return error.FrameRateMustBePositive;
+        const resolution = if (size.len != 0) try parseResolution(size) else null;
+        const a = std.heap.c_allocator;
+        const id = try a.dupe(u8, name);
+        errdefer a.free(id);
+        try render_overrides.append(a, .{ .id = id, .resolution = resolution, .frame_rate = fps });
+        return .{};
+    }
+};
+
 const Options = struct {
     demo: bool = false,
     pipeline: ?[]const u8 = null,
     output: OutputConfigCLI = .{}, // Dummy field to trigger parsing
+    @"all-displays": bool = false, // Explicit only on the private managed interface.
+    @"audio-recipe": ?[]const u8 = null, // Private, fixed rendering intent; never a file.
+    @"render-override": RenderOverrideCLI = .{},
     @"frame-rate": ?u32 = null,
     resolution: ?[]const u8 = null,
     opacity: ?f32 = null,
+    brightness: ?[]const u8 = null,
     @"audio-reactive": bool = false,
+    @"no-audio": bool = false,
     @"audio-target": ?[]const u8 = null,
     @"audio-capture": ?[]const u8 = null,
     @"audio-time-reactive": bool = false,
@@ -1050,10 +1086,19 @@ fn findDuplicateOutputConfig(configs: []const OutputConfig) ?[]const u8 {
 const OutputPolicy = struct {
     /// Empty means *all* outputs, not a snapshot of the startup names.
     explicit: []const OutputConfig,
+    overrides: []const OutputConfig = &.{},
     defaults: OutputConfig,
 
     fn configFor(self: OutputPolicy, name: []const u8) ?OutputConfig {
-        if (self.explicit.len == 0) return self.defaults;
+        if (self.explicit.len == 0) {
+            for (self.overrides) |sparse| {
+                if (!std.mem.eql(u8, sparse.id.?, name)) continue;
+                var config = sparse;
+                applyOutputConfigDefaults(&config, self.defaults.resolution, self.defaults.frame_rate);
+                return config;
+            }
+            return self.defaults;
+        }
         for (self.explicit) |config| {
             if (std.mem.eql(u8, config.id.?, name)) return config;
         }
@@ -1155,6 +1200,7 @@ pub fn printUsage() !void {
 
     try stderr.writeAll(
         \\Usage: papertoy [options] SHADER_FILE
+        \\   or: papertoy --validate-glsl < SHADER_FILE (surfaceless; no playback)
         \\   or: papertoy [options] --pipeline PIPELINE_FILE
         \\   or: papertoy [options] --demo
         \\
@@ -1175,8 +1221,10 @@ pub fn printUsage() !void {
         \\                     If not specified, renders on all available outputs.
         \\  --frame-rate <fps> Set a default frame rate for selected outputs (default: native)
         \\  --opacity <f>       Multiply final shader alpha by this value (0.0-1.0, default: 1.0)
+        \\  --brightness <n>    Final wallpaper RGB percentage (0-100, default: 100); alpha unchanged
         \\  --resolution <WxH> Set a default render size in pixels; the result fills the output
         \\  --audio-reactive   Enable audio-reactive shader inputs from PipeWire
+        \\  --no-audio         Never open audio capture (overrides demo, pipeline and audio flags)
         \\
         \\  --audio-capture <mode> Capture mode: sink (default) or source
         \\  --audio-target <n> Set the PipeWire capture target node name or serial
@@ -1308,6 +1356,8 @@ const Paper = struct {
     surface: *WlrSurface,
     /// The shader pipeline being rendered.
     pipeline: PipelineRunner,
+    /// Context-local candidate during preparation; previous shader after activation.
+    spare: ?*Shader = null,
     /// Global shader attributes (e.g. time, resolution).
     global_attributes: GlobalAttributes,
     /// Whether a new frame should be rendered. True when a frame callback is received (vsync).
@@ -1333,6 +1383,7 @@ const Paper = struct {
 
         self.allocator = allocator;
 
+        self.spare = null;
         self.surface = try WlrSurface.createEgl(
             allocator,
             gl_display,
@@ -1360,7 +1411,7 @@ const Paper = struct {
             settings.time_modulation,
             settings.visual_modulation,
             settings.passes,
-        ), settings.opacity);
+        ), settings.opacity, settings.gain);
 
         errdefer self.pipeline.destroy(allocator);
 
@@ -1384,6 +1435,7 @@ const Paper = struct {
         // Each paper owns an unshared context. Let EGL release all of its GL
         // objects; a retired window may not bind, and a peer may be current.
         self.pipeline.freeStorage(self.allocator);
+        if (self.spare) |spare| self.allocator.destroy(spare);
         self.surface.deinit();
         self.allocator.destroy(self);
     }
@@ -1414,7 +1466,7 @@ const Paper = struct {
         self.global_attributes.bind();
         try self.pipeline.render(snapshot);
         if (show_overlay) {
-            overlay.renderAudioOverlay(snapshot, .{ .width = self.surface.width, .height = self.surface.height });
+            overlay.renderAudioOverlay(snapshot, .{ .width = self.surface.width, .height = self.surface.height }, self.pipeline.gain);
         }
 
         // Keep a valid callback for destroy() even if allocating its successor fails.
@@ -1425,8 +1477,124 @@ const Paper = struct {
         try self.surface.swapBuffers();
     }
 
+    fn prepare(self: *Paper, source: []const u8) !void {
+        try self.surface.makeCurrent();
+        const old = self.pipeline.base_pass;
+        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation);
+    }
+
+    fn exchange(self: *Paper) void {
+        const old = self.pipeline.base_pass;
+        self.pipeline.base_pass = self.spare.?;
+        self.pipeline.base_pass.resolution = old.resolution;
+        self.spare = old;
+    }
+
+    fn discardSpare(self: *Paper) !void {
+        const discard = self.spare orelse return;
+        try self.surface.makeCurrent();
+        discard.deinit();
+        self.allocator.destroy(discard);
+        self.spare = null;
+    }
+
     pub fn shouldStop(self: *const Paper) bool {
         return self.surface.closed or self.surface.output.removed;
+    }
+};
+
+/// One decision for the renderer, not one trial per surface. Snapshots retain
+/// actual registry records (not reusable connector names/proxy IDs). Check them
+/// before pruning. While frozen, no newcomer can acquire a layer or a shader.
+const ManagedSet = struct {
+    allocator: Allocator,
+    named: ?*Output = null,
+    targets: std.ArrayListUnmanaged(*Output) = .empty,
+    ready: bool = false,
+    last_id: u64 = 0,
+    trial: ?struct { id: u64, source: []u8 } = null,
+    confirmed: ?[]u8 = null,
+
+    fn deinit(self: *ManagedSet) void {
+        self.targets.deinit(self.allocator);
+        if (self.trial) |t| self.allocator.free(t.source);
+        if (self.confirmed) |s| self.allocator.free(s);
+    }
+
+    fn includes(self: *const ManagedSet, out: *Output) bool {
+        if (self.targets.items.len != 0) return std.mem.indexOfScalar(*Output, self.targets.items, out) != null;
+        return self.named == null or self.named == out;
+    }
+
+    fn lost(self: *const ManagedSet, registry: *const RegistryListener) bool {
+        if (self.named) |out| return out.removed;
+        for (self.targets.items) |out| if (out.removed) return true;
+        for (registry.outputs.items) |out| if (!out.removed) return false;
+        return true;
+    }
+
+    // A configure and a successful first swap are required for each global,
+    // including a newly announced wl_output still waiting for its metadata.
+    fn allStarted(self: *const ManagedSet, registry: *const RegistryListener, papers: []const *Paper) bool {
+        var count: usize = 0;
+        for (registry.outputs.items) |out| {
+            if (!out.removed and self.includes(out)) count += 1;
+        }
+        if (count == 0 or count != papers.len) return false;
+        for (papers) |paper| if (paper.shouldStop() or paper.pipeline.frame() == 0) return false;
+        return true;
+    }
+
+    fn control(self: *ManagedSet, req: managed.Request, papers: []const *Paper, snapshot: @import("audio.zig").Snapshot) !managed.Status {
+        if (req.op == .apply) {
+            if (req.id <= self.last_id) return .stale_or_no_trial;
+            self.last_id = req.id;
+            if (self.trial != null) return .busy;
+            if (std.mem.indexOfScalar(u8, req.source, 0) != null) return .invalid_source;
+            std.debug.assert(papers.len > 0 and self.targets.items.len == 0);
+            try self.targets.ensureTotalCapacity(self.allocator, papers.len);
+            for (papers) |p| self.targets.appendAssumeCapacity(p.surface.output);
+            for (papers) |p| {
+                p.prepare(req.source) catch |err| {
+                    const status: managed.Status = switch (err) {
+                        error.ShaderFailedToCompile => .compile_error,
+                        error.ProgramFailedToLink => .link_error,
+                        else => return err,
+                    };
+                    // No candidate has been drawn. Only delete in its own context.
+                    for (papers) |prepared| try prepared.discardSpare();
+                    self.targets.clearRetainingCapacity();
+                    return status;
+                };
+            }
+            self.trial = .{ .id = req.id, .source = try self.allocator.dupe(u8, req.source) };
+            for (papers) |p| {
+                p.exchange();
+                try p.drawFrame(snapshot, false);
+            }
+            return .swapped;
+        }
+        const trial = self.trial orelse return .stale_or_no_trial;
+        if (req.id != trial.id) return .stale_or_no_trial;
+        if (req.op == .finalize) return .finalized;
+        for (papers) |p| {
+            p.exchange();
+            try p.drawFrame(snapshot, false);
+        }
+        return .rolled_back;
+    }
+
+    // Only after the decision fence. No more fallible rendering is allowed
+    // between adopting source bytes and replying to the controller.
+    fn finish(self: *ManagedSet, papers: []const *Paper, finalized: bool) !void {
+        for (papers) |p| try p.discardSpare();
+        const source = self.trial.?.source;
+        if (finalized) {
+            if (self.confirmed) |s| self.allocator.free(s);
+            self.confirmed = source;
+        } else self.allocator.free(source);
+        self.trial = null;
+        self.targets.clearRetainingCapacity();
     }
 };
 
@@ -1454,6 +1622,7 @@ fn pruneStoppedPapers(papers: *std.ArrayListUnmanaged(*Paper)) void {
 /// Shared startup resources outlive every paper, including replacements.
 const WallpaperSettings = struct {
     opacity: f32,
+    gain: f32,
     source: []const u8,
     time_modulation: TimeModulation,
     visual_modulation: VisualModulation,
@@ -1484,6 +1653,9 @@ test "a list allocation failure consumes only this output global's attempt" {
 
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
+    // A separate, exact invocation, before managed pipes, audio or Wayland.
+    if (std.os.argv.len == 2 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), "--validate-glsl"))
+        return @import("validator.zig").run();
 
     const options = zig_args.parseForCurrentProcess(Options, allocator, .{ .forward = handleArgsError }) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),
@@ -1516,6 +1688,44 @@ pub fn main() !u8 {
         return 1;
     };
 
+    const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    const all_displays = options.options.@"all-displays";
+    // No flag preserves both standalone behavior and every pre-recipe managed argv.
+    const recipe_passes: []const PostProcessConfig = if (options.options.@"audio-recipe") |id| blk: {
+        if (!is_managed or input != .shader or !std.mem.eql(u8, id, "soft-glow") or
+            !options.options.@"audio-reactive" or options.options.@"no-audio")
+        {
+            std.log.err("--audio-recipe requires managed playback, a plain shader and the built-in ID soft-glow", .{});
+            return 1;
+        }
+        break :blk &.{.{ .effect = .glow_grade, .strength = 0.70 }};
+    } else &.{};
+    defer {
+        for (render_overrides.items) |config| allocator.free(config.id.?);
+        render_overrides.deinit(allocator);
+    }
+    if (render_overrides.items.len != 0 and !(is_managed and all_displays)) {
+        std.log.err("--render-override requires managed --all-displays", .{});
+        return 1;
+    }
+    if (findDuplicateOutputConfig(render_overrides.items)) |id| {
+        std.log.err("duplicate --render-override for {s}", .{id});
+        return 1;
+    }
+    if (all_displays and !is_managed) {
+        std.log.err("--all-displays requires managed mode (standalone already selects all outputs by default)", .{});
+        return 1;
+    }
+    if (is_managed) {
+        const opts = options.options;
+        const valid_selection = global_output_configs.items.len == @intFromBool(!all_displays);
+        if (input != .shader or !valid_selection or opts.@"audio-time-reactive" or opts.@"audio-visual-reactive" or opts.@"audio-overlay" or opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-time-strength" != null or opts.@"audio-visual-strength" != null or opts.@"audio-visual-style" != null) {
+            std.log.err("managed mode requires a plain shader and either --all-displays or one named --output; only --no-audio and playback-only --audio-reactive are supported audio options", .{});
+            return 1;
+        }
+        try managed.validatePipes();
+    }
+
     if (input == .pipeline) {
         if (options.options.@"audio-reactive" or
             options.options.@"audio-target" != null or
@@ -1547,6 +1757,10 @@ pub fn main() !u8 {
         break :frame_rate frame_rate;
     } else null;
     const opacity = options.options.opacity orelse 1.0;
+    const brightness = parseBrightness(options.options.brightness orelse "100") catch {
+        std.log.err("brightness must be a whole percentage from 0 to 100", .{});
+        return 1;
+    };
     if (!isValidOpacity(opacity)) {
         std.log.err("opacity must be a finite value between 0 and 1, got {d}", .{opacity});
         return 1;
@@ -1692,10 +1906,10 @@ pub fn main() !u8 {
     }
 
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
-        .enabled = if (pipeline_file_config) |config|
+        .enabled = !options.options.@"no-audio" and (if (pipeline_file_config) |config|
             config.audio_enabled or config.time_modulation.enabled or config.visual_modulation.enabled or options.options.@"audio-overlay"
         else
-            input == .demo or options.options.@"audio-reactive" or options.options.@"audio-time-reactive" or options.options.@"audio-visual-reactive" or options.options.@"audio-overlay",
+            input == .demo or options.options.@"audio-reactive" or options.options.@"audio-time-reactive" or options.options.@"audio-visual-reactive" or options.options.@"audio-overlay"),
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
         .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else cli_capture_mode,
     });
@@ -1704,13 +1918,14 @@ pub fn main() !u8 {
     const effective_postprocess_passes: []const PostProcessConfig = if (pipeline_file_config) |*config|
         config.activePostprocessPasses()
     else
-        &.{};
+        recipe_passes;
 
     for (global_output_configs.items) |*config| {
         applyOutputConfigDefaults(config, default_resolution, default_frame_rate);
     }
     const policy = OutputPolicy{
         .explicit = global_output_configs.items,
+        .overrides = render_overrides.items,
         .defaults = .{ .resolution = default_resolution, .frame_rate = default_frame_rate },
     };
     if (findDuplicateOutputConfig(policy.explicit)) |id| {
@@ -1727,12 +1942,21 @@ pub fn main() !u8 {
         papers.deinit(allocator);
     }
 
+    var group = ManagedSet{ .allocator = allocator };
+    defer group.deinit();
     for (policy.explicit) |output_config| {
         const output_id = output_config.id.?;
         for (registry_listener.outputs.items) |output| {
-            if (!output.removed and output.ready and std.mem.eql(u8, output.name.?, output_id)) break;
+            if (!output.removed and output.ready and std.mem.eql(u8, output.name.?, output_id)) {
+                if (is_managed) group.named = output;
+                break;
+            }
         } else {
             std.log.err("output with name '{s}' not found", .{output_id});
+            if (is_managed) {
+                try managed.reply(0, .waiting_for_output);
+                return 3;
+            }
             std.log.info("available outputs:", .{});
             for (registry_listener.outputs.items) |out| {
                 if (out.removed or !out.ready) continue;
@@ -1747,8 +1971,19 @@ pub fn main() !u8 {
         }
     }
 
-    const settings = WallpaperSettings{
+    if (is_managed) {
+        if (all_displays and registry_listener.missed_output) return error.ManagedOutputBindFailed;
+        for (registry_listener.outputs.items) |out| {
+            if (!out.removed and (group.named == null or group.named == out)) try group.targets.append(allocator, out);
+        }
+        if (group.targets.items.len == 0) {
+            try managed.reply(0, .waiting_for_output);
+            return 3;
+        }
+    }
+    var settings = WallpaperSettings{
         .opacity = opacity,
+        .gain = @as(f32, @floatFromInt(brightness)) / 100.0,
         .source = shader_source,
         .time_modulation = effective_time_modulation,
         .visual_modulation = effective_visual_modulation,
@@ -1758,16 +1993,35 @@ pub fn main() !u8 {
     var shader_validated = false;
 
     var next_audio_debug_ns: u64 = 0;
+    var reader = managed.Reader{};
+    defer reader.reset(allocator);
 
     while (true) {
         // Always dispatch pending events first.
         const dispatched = display.dispatchPending();
         if (dispatched != .SUCCESS) return error.DispatchFailed;
 
+        if (is_managed) {
+            if (all_displays and registry_listener.missed_output) return error.ManagedOutputBindFailed;
+            if (group.lost(&registry_listener)) return managed.lostOutput();
+            for (papers.items) |p| {
+                if (p.surface.closed and !p.surface.output.removed) {
+                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                    break;
+                }
+            }
+            settings.source = group.confirmed orelse shader_source;
+        }
         pruneStoppedPapers(&papers);
         registry_listener.pruneRemovedOutputs();
         for (registry_listener.outputs.items) |output| {
+            if (is_managed and !group.includes(output)) continue;
+            if (all_displays and output.invalid_done) return error.ManagedInvalidOutputMetadata;
             Paper.startIfSelected(&papers, allocator, &gl_display, &registry_listener, output, policy, settings) catch |err| {
+                if (is_managed) {
+                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                    return err;
+                }
                 if (startup or isDisplayFailure(err)) return err;
                 // No output at launch can defer validation of the shared source.
                 if (!shader_validated and (err == error.ShaderFailedToCompile or err == error.ProgramFailedToLink)) return err;
@@ -1794,6 +2048,15 @@ pub fn main() !u8 {
             const paper = papers.items[i];
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
                 paper.drawFrame(audio_snapshot, options.options.@"audio-overlay") catch |err| {
+                    if (is_managed) {
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                        if (paper.surface.output.removed) {
+                            _ = papers.orderedRemove(i);
+                            paper.destroy();
+                            continue;
+                        }
+                        return err;
+                    }
                     if (isDisplayFailure(err)) return err;
                     std.log.err("stopping wallpaper on {s}: {}", .{ paper.surface.output.name.?, err });
                     _ = papers.orderedRemove(i);
@@ -1805,7 +2068,35 @@ pub fn main() !u8 {
             i += 1;
         }
 
-        if (!rendered) {
+        if (is_managed) {
+            if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
+                if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                try managed.reply(0, .ready);
+                group.ready = true;
+                group.targets.clearRetainingCapacity();
+            }
+            const timeout: i32 = if (rendered) 0 else if (smallest_frame_cap_sleep_time) |ns| @intCast(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable) else -1;
+            const accept = !group.ready or group.trial != null or group.allStarted(&registry_listener, papers.items);
+            if (try waitManaged(display, timeout, accept)) switch (try reader.read(allocator)) {
+                .eof => return 0,
+                .partial => {},
+                .request => |req| {
+                    defer reader.reset(allocator);
+                    // HUP can wake poll even with readable-data interest off.
+                    // Never admit queued bytes on an incompletely joined set.
+                    if (!group.ready or !accept) return error.ManagedOutputNotReady;
+                    const status = group.control(req, papers.items, audio_snapshot) catch |err| {
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                        return err;
+                    };
+                    if (status == .swapped or status == .rolled_back or status == .finalized) {
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                        if (status != .swapped) try group.finish(papers.items, status == .finalized);
+                    }
+                    try managed.reply(req.id, status);
+                },
+            };
+        } else if (!rendered) {
             // If nothing was rendered, wait for events or the next capped frame time.
             if (smallest_frame_cap_sleep_time) |sleep_time| {
                 var fds = [_]std.posix.pollfd{.{
@@ -1824,6 +2115,47 @@ pub fn main() !u8 {
     return 0;
 }
 
+/// Order an admission decision after the swap on this connection. The sync
+/// dispatches earlier registry/layer events; it is not presentation feedback
+/// and cannot predict a removal after this boundary. Never fence ordinary frames.
+fn lostAtFence(display: *wl.Display, group: *const ManagedSet, registry: *const RegistryListener, papers: []const *Paper) !bool {
+    if (display.roundtrip() != .SUCCESS) return error.RoundtripFailed;
+    if (group.named == null and registry.missed_output) return error.ManagedOutputBindFailed;
+    if (group.lost(registry)) return true;
+    for (papers) |p| {
+        if (p.surface.output.removed) continue;
+        if (p.surface.closed) return error.ManagedLayerClosed;
+        if (group.named == null and p.surface.output.invalid_done) return error.ManagedInvalidOutputMetadata;
+    }
+    return false;
+}
+
+/// Flush requests and wait on both sources without ever blocking in a Wayland
+/// dispatch while the only pending work is on the control pipe.
+fn waitManaged(display: *wl.Display, timeout: i32, accept: bool) !bool {
+    if (!display.prepareRead()) return false;
+    var prepared = true;
+    defer if (prepared) display.cancelRead();
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = display.getFd(), .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = std.posix.STDIN_FILENO, .events = if (accept) std.posix.POLL.IN else 0, .revents = 0 },
+    };
+    switch (display.flush()) {
+        .SUCCESS => {},
+        .AGAIN => fds[0].events |= std.posix.POLL.OUT,
+        else => return error.DisplayFlushFailed,
+    }
+    _ = try std.posix.poll(&fds, timeout);
+    if (fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL) != 0) return error.DispatchFailed;
+    if (fds[0].revents & std.posix.POLL.IN != 0) {
+        prepared = false;
+        if (display.readEvents() != .SUCCESS) return error.DispatchFailed;
+        // Process a possible output loss/configure before handling control.
+        return false;
+    }
+    return fds[1].revents != 0;
+}
+
 fn setRenderFrame(callback: *wl.Callback, event: wl.Callback.Event, render_frame: *bool) void {
     _ = callback;
     switch (event) {
@@ -1836,6 +2168,21 @@ fn setRenderFrame(callback: *wl.Callback, event: wl.Callback.Event, render_frame
 fn isNonNegativeFinite(value: f32) bool {
     return std.math.isFinite(value) and value >= 0.0;
 }
+fn parseBrightness(text: []const u8) !u8 {
+    if (text.len == 0) return error.InvalidBrightness;
+    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidBrightness;
+    const value = try std.fmt.parseInt(u8, text, 10);
+    if (value > 100) return error.InvalidBrightness;
+    return value;
+}
+
+test "brightness accepts only whole decimal percentages" {
+    for ([_][]const u8{ "0", "50", "100" }, [_]u8{ 0, 50, 100 }) |text, n| try std.testing.expectEqual(n, try parseBrightness(text));
+    for ([_][]const u8{ "", "-1", "+1", "0x10", "1_0", "0.5", "101", "256" }) |text| {
+        if (parseBrightness(text)) |_| return error.ExpectedInvalidBrightness else |_| {}
+    }
+}
+
 fn isValidOpacity(value: f32) bool {
     return std.math.isFinite(value) and value >= 0.0 and value <= 1.0;
 }

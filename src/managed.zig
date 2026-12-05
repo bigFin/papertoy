@@ -1,0 +1,78 @@
+//! Private parent/child pipe protocol. Wire contract: tests/managed-apply.py.
+const std = @import("std");
+const posix = std.posix;
+const Allocator = std.mem.Allocator;
+
+pub const max_source = 1024 * 1024;
+pub const Operation = enum(u8) { apply = 1, finalize = 2, rollback = 3 };
+pub const Status = enum(u8) {
+    ready = 0x80,
+    swapped,
+    finalized,
+    rolled_back,
+    compile_error = 0x90,
+    link_error,
+    busy,
+    stale_or_no_trial,
+    invalid_source,
+    waiting_for_output,
+    output_lost,
+};
+
+pub fn lostOutput() !u8 {
+    try reply(0, .output_lost);
+    return 3;
+}
+
+pub fn validatePipes() !void {
+    for ([_]posix.fd_t{ posix.STDIN_FILENO, posix.STDOUT_FILENO }) |fd| {
+        if (!posix.S.ISFIFO((try posix.fstat(fd)).mode)) return error.ExpectedControlPipes;
+    }
+    // A parent that stops reading cannot freeze the Wayland loop. Each reply
+    // fits within PIPE_BUF, so write it atomically or fail the session.
+    const flags = try posix.fcntl(posix.STDOUT_FILENO, posix.F.GETFL, 0);
+    _ = try posix.fcntl(posix.STDOUT_FILENO, posix.F.SETFL, flags | (@as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK")));
+}
+
+pub fn reply(id: u64, status: Status) !void {
+    var h = [_]u8{0} ** 16;
+    h[0..3].* = "PT\x01".*;
+    h[3] = @intFromEnum(status);
+    std.mem.writeInt(u64, h[4..12], id, .big);
+    if (try posix.write(posix.STDOUT_FILENO, &h) != h.len) return error.ShortControlWrite;
+}
+
+pub const Request = struct { op: Operation, id: u64, source: []const u8 };
+pub const Input = union(enum) { partial, eof, request: Request };
+
+pub const Reader = struct {
+    header: [16]u8 = undefined,
+    used: usize = 0,
+    payload: []u8 = &.{},
+    payload_used: usize = 0,
+
+    pub fn reset(self: *Reader, allocator: Allocator) void {
+        allocator.free(self.payload);
+        self.* = .{};
+    }
+
+    /// Exactly one read per poll notification: neither a partial header nor a
+    /// partially written shader can block a frame. Request borrows until reset.
+    pub fn read(self: *Reader, allocator: Allocator) !Input {
+        const dst = if (self.used < self.header.len) self.header[self.used..] else self.payload[self.payload_used..];
+        const n = try posix.read(posix.STDIN_FILENO, dst);
+        if (n == 0) return if (self.used == 0) .eof else error.TruncatedControlRecord;
+        if (self.used < self.header.len) {
+            self.used += n;
+            if (self.used != self.header.len) return .partial;
+            if (!std.mem.eql(u8, self.header[0..3], "PT\x01")) return error.InvalidControlHeader;
+            const op = std.enums.fromInt(Operation, self.header[3]) orelse return error.InvalidControlOperation;
+            if (std.mem.readInt(u64, self.header[4..12], .big) == 0) return error.InvalidTransactionId;
+            const len = std.mem.readInt(u32, self.header[12..16], .big);
+            if (len > max_source or (op != .apply and len != 0) or (op == .apply and len == 0)) return error.InvalidControlLength;
+            self.payload = try allocator.alloc(u8, len);
+        } else self.payload_used += n;
+        if (self.payload_used < self.payload.len) return .partial;
+        return .{ .request = .{ .op = @enumFromInt(self.header[3]), .id = std.mem.readInt(u64, self.header[4..12], .big), .source = self.payload } };
+    }
+};

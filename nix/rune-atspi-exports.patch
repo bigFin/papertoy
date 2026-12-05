@@ -1,0 +1,410 @@
+--- a/accesskit_atspi_common-0.21.1/src/adapter.rs
++++ b/accesskit_atspi_common-0.21.1/src/adapter.rs
+@@ -16,48 +16,77 @@
+     util::WindowBounds,
+ };
+ use accesskit::{ActionHandler, Role, TreeUpdate};
+-use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
++use accesskit_consumer::{FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
+ use atspi_common::{InterfaceSet, Politeness, State};
+ use std::fmt::{Debug, Formatter};
+ use std::{
+-    collections::HashSet,
++    collections::{BTreeMap, HashSet},
+     sync::{
+         Arc, RwLock,
+         atomic::{AtomicUsize, Ordering},
+     },
+ };
+ 
++// This is the platform view, not the set of nodes in the last TreeUpdate.
++// An ancestor transform or adjacent sibling can change common_filter for
++// nodes that accesskit_consumer will never deliver to node_updated.
++struct Export {
++    interfaces: InterfaceSet,
++    children: Vec<FullNodeId>,
++}
++type Exports = BTreeMap<FullNodeId, Export>;
++
++fn projected_exports(state: &TreeState) -> Exports {
++    fn visit(node: NodeRef<'_>, out: &mut Exports) {
++        let mut children = Vec::new();
++        for child in node.filtered_children(&filter) {
++            children.push(child.id());
++            visit(child, out);
++        }
++        out.insert(
++            node.id(),
++            Export {
++                interfaces: NodeWrapper(&node).interfaces(),
++                children,
++            },
++        );
++    }
++    let mut out = Exports::new();
++    visit(state.root(), &mut out);
++    // The consumer's focus exception can include a node under a clipped ancestor.
++    if let Some(focus) = state.focus() {
++        if !out.contains_key(&focus.id()) {
++            visit(focus, &mut out);
++        }
++    }
++    out
++}
++
+ struct AdapterChangeHandler<'a> {
+-    adapter: &'a Adapter,
++    adapter: &'a mut Adapter,
+     added_nodes: HashSet<FullNodeId>,
+-    removed_nodes: HashSet<FullNodeId>,
++    retire: Vec<(FullNodeId, InterfaceSet)>,
+     checked_text_change: HashSet<FullNodeId>,
+     selection_changed: HashSet<FullNodeId>,
+ }
+ 
+ impl<'a> AdapterChangeHandler<'a> {
+-    fn new(adapter: &'a Adapter) -> Self {
++    fn new(adapter: &'a mut Adapter) -> Self {
+         Self {
+             adapter,
+             added_nodes: HashSet::new(),
+-            removed_nodes: HashSet::new(),
++            retire: Vec::new(),
+             checked_text_change: HashSet::new(),
+             selection_changed: HashSet::new(),
+         }
+     }
+ 
+     fn add_node(&mut self, node: &NodeRef) {
+-        let id = node.id();
+-        if self.added_nodes.contains(&id) {
+-            return;
+-        }
+-        self.added_nodes.insert(id);
+-
++        self.added_nodes.insert(node.id());
+         let role = node.role();
+         let is_root = node.is_root();
+         let wrapper = NodeWrapper(node);
+-        let interfaces = wrapper.interfaces();
+-        self.adapter.register_interfaces(node.id(), interfaces);
++
+         self.adapter.emit_cache_added(node.id());
+         if is_root && role == Role::Window {
+             let adapter_index = self
+@@ -81,43 +110,21 @@
+         }
+     }
+ 
+-    fn add_subtree(&mut self, node: &NodeRef) {
+-        self.add_node(node);
+-        for child in node.filtered_children(&filter) {
+-            self.add_subtree(&child);
+-        }
+-    }
+-
+     fn remove_node(&mut self, node: &NodeRef) {
+-        let id = node.id();
+-        if self.removed_nodes.contains(&id) {
+-            return;
+-        }
+-        self.removed_nodes.insert(id);
+-
+         let role = node.role();
+         let is_root = node.is_root();
+-        let wrapper = NodeWrapper(node);
+         if is_root && role == Role::Window {
+             self.adapter.window_destroyed(node.id());
+         }
+         self.adapter
+             .emit_object_event(node.id(), ObjectEvent::StateChanged(State::Defunct, true));
+         self.adapter.emit_cache_removed(node.id());
+-        self.adapter
+-            .unregister_interfaces(node.id(), wrapper.interfaces());
++
+         if let Some(true) = node.is_selected() {
+             self.enqueue_selection_changed_if_needed(node);
+         }
+     }
+ 
+-    fn remove_subtree(&mut self, node: &NodeRef) {
+-        for child in node.filtered_children(&filter) {
+-            self.remove_subtree(&child);
+-        }
+-        self.remove_node(node);
+-    }
+-
+     fn emit_text_change_if_needed_parent(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+         if !new_node.supports_text_ranges() || !old_node.supports_text_ranges() {
+             return;
+@@ -266,9 +273,13 @@
+         }
+     }
+ 
+-    fn emit_selection_changed(&mut self) {
++    fn finish(self) {
++        // Child-removed and focus-lost notices may still refer to these IDs.
++        for (id, interfaces) in self.retire {
++            self.adapter.unregister_interfaces(id, interfaces);
++        }
+         for id in self.selection_changed.iter() {
+-            if self.removed_nodes.contains(id) {
++            if !self.adapter.exports.contains_key(id) {
+                 continue;
+             }
+             self.adapter
+@@ -278,40 +289,61 @@
+ }
+ 
+ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+-    fn node_added(&mut self, node: &NodeRef) {
+-        if filter(node) == FilterResult::Include {
+-            self.add_node(node);
++    fn before_changes(&mut self, old: &TreeState, new: &TreeState) {
++        let next = projected_exports(new);
++        let previous = std::mem::replace(&mut self.adapter.exports, next);
++        // The Unix bus task processes these registrations and events FIFO.
++        // Register *all* additions before publishing any reference to them.
++        let mut added = Vec::new();
++        for (&id, export) in &self.adapter.exports {
++            let want = export.interfaces;
++            if let Some(old) = previous.get(&id) {
++                let had = old.interfaces;
++                if had != want {
++                    let kept = had & want;
++                    self.adapter.unregister_interfaces(id, had ^ kept);
++                    self.adapter.register_interfaces(id, want ^ kept);
++                }
++            } else {
++                self.adapter.register_interfaces(id, want);
++                added.push(id);
++            }
++        }
++        for (id, had) in &previous {
++            if !self.adapter.exports.contains_key(id) {
++                self.remove_node(&old.node_by_id(*id).unwrap());
++                self.retire.push((*id, had.interfaces));
++            }
++        }
++
++        for id in added {
++            self.add_node(&new.node_by_id(id).unwrap());
++        }
++        // A retained parent's filtered children may change without an update
++        // to that parent. Match the very same list used by GetChildren.
++        for (&id, export) in &self.adapter.exports {
++            if let Some(old) = previous.get(&id) {
++                if old.children != export.children {
++                    NodeWrapper(&new.node_by_id(id).unwrap()).notify_children_changes(
++                        self.adapter,
++                        &old.children,
++                        &export.children,
++                    );
++                }
++            }
+         }
+     }
+ 
++    fn node_added(&mut self, _: &NodeRef) {}
++
+     fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+         self.emit_text_change_if_needed(old_node, new_node);
+-        let filter_old = filter(old_node);
+-        let filter_new = filter(new_node);
+-        if filter_new != filter_old {
+-            if filter_new == FilterResult::Include {
+-                if filter_old == FilterResult::ExcludeSubtree {
+-                    self.add_subtree(new_node);
+-                } else {
+-                    self.add_node(new_node);
+-                }
+-            } else if filter_old == FilterResult::Include {
+-                if filter_new == FilterResult::ExcludeSubtree {
+-                    self.remove_subtree(old_node);
+-                } else {
+-                    self.remove_node(old_node);
+-                }
+-            }
+-        } else if filter_new == FilterResult::Include {
++        if self.adapter.exports.contains_key(&new_node.id())
++            && !self.added_nodes.contains(&new_node.id())
++        {
+             let old_wrapper = NodeWrapper(old_node);
+             let new_wrapper = NodeWrapper(new_node);
+-            let old_interfaces = old_wrapper.interfaces();
+-            let new_interfaces = new_wrapper.interfaces();
+-            let kept_interfaces = old_interfaces & new_interfaces;
+-            self.adapter
+-                .unregister_interfaces(new_wrapper.id(), old_interfaces ^ kept_interfaces);
+-            self.adapter
+-                .register_interfaces(new_node.id(), new_interfaces ^ kept_interfaces);
++
+             let bounds = *self.adapter.context.read_root_window_bounds();
+             new_wrapper.notify_changes(&bounds, self.adapter, &old_wrapper);
+             self.emit_text_selection_change(Some(old_node), new_node);
+@@ -342,11 +374,7 @@
+         }
+     }
+ 
+-    fn node_removed(&mut self, node: &NodeRef) {
+-        if filter(node) == FilterResult::Include {
+-            self.remove_node(node);
+-        }
+-    }
++    fn node_removed(&mut self, _: &NodeRef) {}
+ }
+ 
+ static NEXT_ADAPTER_ID: AtomicUsize = AtomicUsize::new(0);
+@@ -358,6 +386,7 @@
+ }
+ 
+ pub struct Adapter {
++    exports: Exports,
+     id: usize,
+     callback: Box<dyn AdapterCallback + Send + Sync>,
+     context: Arc<Context>,
+@@ -429,7 +458,8 @@
+         let focus_id = tree.state().focus().map(|node| node.id());
+         let context = Context::new(app_context, tree, action_handler, root_window_bounds);
+         context.write_app_context().push_adapter(id, &context);
+-        let adapter = Self {
++        let mut adapter = Self {
++            exports: Exports::new(),
+             id,
+             callback: Box::new(callback),
+             context,
+@@ -441,19 +471,7 @@
+         adapter
+     }
+ 
+-    fn register_tree(&self) {
+-        fn add_children(node: NodeRef<'_>, to_add: &mut Vec<(FullNodeId, InterfaceSet)>) {
+-            for child in node.filtered_children(&filter) {
+-                let child_id = child.id();
+-                let wrapper = NodeWrapper(&child);
+-                let interfaces = wrapper.interfaces();
+-                to_add.push((child_id, interfaces));
+-                add_children(child, to_add);
+-            }
+-        }
+-
+-        let mut objects_to_add = Vec::new();
+-
++    fn register_tree(&mut self) {
+         let (adapter_index, root_id) = {
+             let tree = self.context.read_tree();
+             let tree_state = tree.state();
+@@ -461,20 +479,14 @@
+             app_context.toolkit_name = Some(tree_state.toolkit_name().to_string());
+             app_context.toolkit_version = tree_state.toolkit_version().map(|s| s.to_string());
+             let adapter_index = app_context.adapter_index(self.id).unwrap();
+-            let root = tree_state.root();
+-            let root_id = root.id();
+-            let wrapper = NodeWrapper(&root);
+-            objects_to_add.push((root_id, wrapper.interfaces()));
+-            add_children(root, &mut objects_to_add);
+-            (adapter_index, root_id)
++            self.exports = projected_exports(tree_state);
++            (adapter_index, tree_state.root_id())
+         };
+ 
+-        for (id, interfaces) in objects_to_add {
+-            self.register_interfaces(id, interfaces);
+-            if id == root_id {
+-                self.window_created(adapter_index, id);
+-            }
++        for (&id, export) in &self.exports {
++            self.register_interfaces(id, export.interfaces);
+         }
++        self.window_created(adapter_index, root_id);
+     }
+ 
+     pub fn platform_node(&self, id: FullNodeId) -> PlatformNode {
+@@ -531,17 +543,21 @@
+     }
+ 
+     pub fn update(&mut self, update: TreeUpdate) {
++        let context = Arc::clone(&self.context);
+         let mut handler = AdapterChangeHandler::new(self);
+-        let mut tree = self.context.tree.write().unwrap();
++        let mut tree = context.tree.write().unwrap();
+         tree.update_and_process_changes(update, &mut handler);
+         drop(tree);
+-        handler.emit_selection_changed();
++        handler.finish();
+     }
+ 
+     pub fn update_window_focus_state(&mut self, is_focused: bool) {
++        let context = Arc::clone(&self.context);
+         let mut handler = AdapterChangeHandler::new(self);
+-        let mut tree = self.context.tree.write().unwrap();
++        let mut tree = context.tree.write().unwrap();
+         tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
++        drop(tree);
++        handler.finish();
+     }
+ 
+     fn window_created(&self, adapter_index: usize, window: FullNodeId) {
+--- a/accesskit_atspi_common-0.21.1/src/node.rs
++++ b/accesskit_atspi_common-0.21.1/src/node.rs
+@@ -87,10 +87,6 @@
+         }
+     }
+ 
+-    fn filtered_child_ids(&self) -> impl DoubleEndedIterator<Item = FullNodeId> {
+-        self.0.filtered_children(&filter).map(|child| child.id())
+-    }
+-
+     pub(crate) fn role(&self) -> AtspiRole {
+         if self.0.has_role_description() {
+             return AtspiRole::Extended;
+@@ -651,7 +647,6 @@
+         self.notify_state_changes(adapter, old);
+         self.notify_property_changes(adapter, old);
+         self.notify_bounds_changes(window_bounds, adapter, old);
+-        self.notify_children_changes(adapter, old);
+         self.notify_document_changes(adapter, old);
+     }
+ 
+@@ -741,15 +736,18 @@
+         }
+     }
+ 
+-    fn notify_children_changes(&self, adapter: &Adapter, old: &NodeWrapper<'_>) {
+-        let old_filtered_children = old.filtered_child_ids().collect::<Vec<FullNodeId>>();
+-        let new_filtered_children = self.filtered_child_ids().collect::<Vec<FullNodeId>>();
++    pub(crate) fn notify_children_changes(
++        &self,
++        adapter: &Adapter,
++        old_filtered_children: &[FullNodeId],
++        new_filtered_children: &[FullNodeId],
++    ) {
+         for (index, child) in new_filtered_children.iter().enumerate() {
+             if !old_filtered_children.contains(child) {
+                 adapter.emit_object_event(self.id(), ObjectEvent::ChildAdded(index, *child));
+             }
+         }
+-        for child in old_filtered_children.into_iter() {
++        for &child in old_filtered_children {
+             if !new_filtered_children.contains(&child) {
+                 adapter.emit_object_event(self.id(), ObjectEvent::ChildRemoved(child));
+             }
+--- a/accesskit_consumer-0.39.2/src/tree.rs
++++ b/accesskit_consumer-0.39.2/src/tree.rs
+@@ -576,6 +576,8 @@
+ }
+ 
+ pub trait ChangeHandler {
++    /// Reconcile platform objects derived from the whole tree before notifying clients.
++    fn before_changes(&mut self, _old: &TreeState, _new: &TreeState) {}
+     fn node_added(&mut self, node: &NodeRef);
+     fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef);
+     fn focus_moved(&mut self, old_node: Option<&NodeRef>, new_node: Option<&NodeRef>);
+@@ -638,6 +640,7 @@
+     }
+ 
+     fn process_changes(&mut self, changes: InternalChanges, handler: &mut impl ChangeHandler) {
++        handler.before_changes(&self.state, &self.next_state);
+         for id in &changes.added_node_ids {
+             let node = self.next_state.node_by_id(*id).unwrap();
+             handler.node_added(&node);

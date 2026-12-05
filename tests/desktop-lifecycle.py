@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Pause and optional login restore on private Sway, D-Bus and PipeWire only."""
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+S = runpy.run_path(str(Path(__file__).with_name("desktop-session.py")))
+A = runpy.run_path(str(Path(__file__).with_name("audio-privacy.py")))
+F, until, require, receipt, live = (S[k] for k in ("F", "until", "require", "receipt", "live"))
+APP = "io.github.bigFin.PapertoyDesktop"
+
+
+def run(d, stack, case):
+    s = S["Session"](d, stack)
+    (s.library / "Cyan.glsl").write_bytes(s.cyan)
+    entry_name = APP + ".desktop"
+    # Model an installed package's immutable entry and a stable profile symlink.
+    # The same gate accepts an actual packaged wrapper/entry via --package.
+    package = d.args.package or d.root / "test-package"
+    if not d.args.package:
+        (package / "bin").mkdir(parents=True)
+        launcher = package / "bin/papertoy-desktop"
+        launcher.write_text(
+            f'#!{sys.executable}\nimport os,sys\nos.execv({str(d.args.companion)!r}, [{str(d.args.companion)!r}, "--renderer", {str(d.args.renderer)!r}, *sys.argv[1:]])\n'
+        )
+        launcher.chmod(0o700)
+        (package / "share/applications").mkdir(parents=True)
+        (package / "share/applications" / entry_name).write_text(
+            "[Desktop Entry]\nType=Application\nName=Papertoy Settings\nExec=" + str(launcher) + "\n"
+        )
+    profile = d.root / "installed profile"
+    if d.args.package:
+        # Install only into this disposable, explicitly named profile.
+        sp.run(
+            ["nix", "profile", "add", "--offline", "--profile", str(profile), str(package)], check=True, timeout=40
+        )
+    else:
+        profile.symlink_to(package, target_is_directory=True)
+    launcher = profile / "bin/papertoy-desktop"
+    require(launcher.resolve() == (package / "bin/papertoy-desktop").resolve(), "wrong installed launcher")
+    d.env["XDG_DATA_DIRS"] = str(profile / "share")
+    d.env.update(F["renderer_env"](d))
+    if case == "login":
+        for wrong, why in [(None, "no WAYLAND_DISPLAY"), ("not-a-socket", "Wayland session socket")]:
+            env = dict(d.env)
+            if wrong is None:
+                del env["WAYLAND_DISPLAY"]
+            else:
+                env["WAYLAND_DISPLAY"] = wrong
+            ret = sp.run(
+                [launcher, "--background"], env=env, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=5
+            )
+            require(ret.returncode != 0 and why in ret.stderr, "invalid graphical session was not refused")
+            receipt(d, "invalid session refused", display=wrong, code=ret.returncode, reason=ret.stderr.strip())
+    conf = d.config / "pipewire/pipewire.conf.d/99-synthetic.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }")
+    A["private_audio"](d, stack)
+    auto = d.config / "autostart/io.github.bigFin.PapertoyDesktop.desktop"
+    require(not auto.parent.exists(), "autostart not initially empty")
+    target = S["PEER"]
+    bare = F["pixels"](d, "bare", target)
+    sentinel = stack.enter_context(
+        d.process(
+            "manual",
+            d.args.renderer,
+            "--output",
+            S["DISPLAY"],
+            "--no-audio",
+            "--frame-rate",
+            "8",
+            F["shader"](d, "sentinel"),
+        )
+    )
+    F["pixels"](d, "manual-before", S["DISPLAY"], F["COLORS"]["sentinel"])
+
+    def launch(label, *args):
+        return stack.enter_context(
+            d.process(label, launcher, *args, extra={"WAYLAND_DEBUG": "client"}, service=False)
+        )
+
+    def children(pid):
+        return {int(p) for t in Path(f"/proc/{pid}/task").glob("*/children") for p in t.read_text().split()}
+
+    def verify_identity(owner, child, rec):
+        def exe(p):
+            return str(Path(f"/proc/{p}/exe").resolve(strict=True))
+
+        args = Path(f"/proc/{owner}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if d.args.package:
+            require(
+                exe(owner) == str(d.args.companion)
+                and os.fsdecode(args[args.index(b"--renderer") + 1]) == str(d.args.renderer)
+                and exe(child) == str(d.args.renderer.with_name(".papertoy-wrapped")),
+                "wrong package closure",
+            )
+        receipt(
+            d,
+            "owned processes",
+            controller=owner,
+            companion=exe(owner),
+            renderer=child,
+            renderer_exe=exe(child),
+            recorder=rec,
+            recorder_exe=exe(rec),
+        )
+
+    def recorder(owner):
+        A["linked"](d, A["A"] + ":monitor")
+        graph = {n["id"]: n for n in json.loads(d.run("pw-dump"))}
+        (stream,) = [
+            p
+            for n in graph.values()
+            if (p := n.get("info", {}).get("props", {})).get("media.class") == "Stream/Input/Audio"
+        ]
+        pid = int(graph[int(stream["client.id"])]["info"]["props"]["pipewire.sec.pid"])
+        (child,) = children(owner.pid)
+        require(pid in children(child), "recorder not owned")
+        verify_identity(owner.pid, child, pid)
+        return child, pid
+
+    def quit(label, app):
+        s.press(label, "Quit Papertoy Desktop")
+        until("Quit", lambda: app.poll() == 0 and not F["toplevels"](d))
+
+    def still_manual(label):
+        require(sentinel.poll() is None, "manual renderer exited")
+        F["pixels"](d, label, S["DISPLAY"], F["COLORS"]["sentinel"], corners_only=True)
+
+    saved = (
+        "# preserve this comment and exact bytes\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = "
+        + json.dumps(str(s.source))
+        + "\nshader_source = "
+        + json.dumps(s.original.decode())
+        + "\nselected_output = "
+        + json.dumps(target)
+        + '\naudio = "system-playback"\n'
+    ).encode()
+    s.profile.write_bytes(saved)
+    s.source.write_bytes(b"broken origin; restore must use snapshot")
+    check = S["no_writes"](s.dir, stack)
+    bar = stack.enter_context(contextlib.ExitStack())
+    bus = ("busctl", "--address=" + d.env["DBUS_SESSION_BUS_ADDRESS"], "--auto-start=no", "--json=short")
+    watcher = "org.kde.StatusNotifierWatcher"
+
+    def items():
+        raw = d.run(
+            *bus,
+            "get-property",
+            watcher,
+            "/StatusNotifierWatcher",
+            watcher,
+            "RegisteredStatusNotifierItems",
+            check=False,
+        )
+        return json.loads(raw)["data"] if raw.strip() else None
+
+    if case in ("tray", "services"):
+        bar.enter_context(d.process("swaybar", "swaybar", "-b", "smoke", "-s", d.env["SWAYSOCK"]))
+        until("private tray host", lambda: items() == [])
+    else:
+        for name in (watcher, "org.freedesktop.StatusNotifierWatcher"):
+            require(
+                json.loads(
+                    d.run(
+                        *bus,
+                        "call",
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "NameHasOwner",
+                        "s",
+                        name,
+                    )
+                )["data"]
+                == [False],
+                "unexpected tray host",
+            )
+    app = launch("foreground")
+    s.window(app.pid)
+    S["status"](d, "initial-status", "Restored Magenta")
+    F["pixels"](d, "seed", target, F["COLORS"]["Magenta"])
+    first = recorder(app)
+    require(not auto.parent.exists(), "ordinary opening enabled autostart")
+    if case == "pause":
+        s.press("draft-shader", "Cyan")
+        s.press("draft-display", S["DISPLAY"])
+        s.press("pause", "Pause wallpaper")
+        S["status"](d, "paused", "Paused")
+        until(
+            "renderer, recorder and stream gone",
+            lambda: not any(map(live, first))
+            and not children(app.pid)
+            and not any(
+                n["info"]["props"].get("media.class") == "Stream/Input/Audio"
+                for n in json.loads(d.run("pw-dump", "Node"))
+            ),
+        )
+        F["pixels"](d, "released", target, bare)
+        still_manual("manual-after-pause")
+        with A["watch"](d, "paused-audio", silent=True):
+            S["press_hide"](d)
+            until("paused hidden", lambda: not F["toplevels"](d))
+            d.run(launcher, "--background")
+            require(not F["toplevels"](d) and not children(app.pid), "login resumed or raised paused controller")
+            d.run("gio", "launch", profile / "share/applications" / entry_name)
+            s.window(app.pid)
+            S["status"](d, "still-paused", "Paused")
+            require(not children(app.pid), "launcher implicitly resumed wallpaper")
+        s.press("resume", "Resume wallpaper")
+        S["status"](d, "resumed", "Restored Magenta")
+        S["status"](d, "draft-preserved", "Draft: Cyan Display: " + S["DISPLAY"])
+        F["pixels"](d, "resumed-snapshot", target, F["COLORS"]["Magenta"])
+        second = recorder(app)
+        require(set(first).isdisjoint(second), "resume retained previous processes")
+        still_manual("manual-after-resume")
+        quit("quit", app)
+        require(not any(map(live, second)), "Quit left child or recorder")
+        receipt(d, "pause and resume ownership", prior=first, resumed=second, untouched=sentinel.pid)
+    elif case == "services":
+        until("registered tray item", items)
+        d.run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")
+        until("hidden before watcher exits", lambda: not F["toplevels"](d))
+        bar.close()
+        until("watcher gone", lambda: items() is None)
+        d.run("gio", "launch", profile / "share/applications" / entry_name)
+        s.window(app.pid)
+        S["status"](d, "after-watcher", "Restored Magenta")
+        require(recorder(app) == first, "watcher teardown or activation replaced the wallpaper")
+        d.run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")
+        until("hidden before bus exits", lambda: not F["toplevels"](d))
+        # These are *only* the private fixture's non-activating session services.
+        private_bus = d.children.pop("bus")
+        private_bus.terminate()
+        private_bus.wait(timeout=5)
+        d.run(launcher)  # The session Unix endpoint works without D-Bus activation.
+        s.window(app.pid)
+        S["status"](d, "after-bus", "Restored Magenta")
+        require(
+            children(app.pid) == {first[0]} and first[1] in children(first[0]), "bus loss replaced owned processes"
+        )
+        F["pixels"](d, "service-loss-wallpaper", target, F["COLORS"]["Magenta"])
+        quit("quit-without-bus", app)
+        require(not any(map(live, first)), "Quit after bus loss left the renderer or recorder")
+        receipt(d, "watcher then session bus torn down", bus=private_bus.pid, renderer=first[0], recorder=first[1])
+    elif case == "tray":
+        d.run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")
+        until("Settings hidden", lambda: not F["toplevels"](d))
+        (item,) = until("registered tray item", items)
+        service, _, obj = item.partition("/")
+        menu = json.loads(d.run(*bus, "get-property", service, "/" + obj, "org.kde.StatusNotifierItem", "Menu"))[
+            "data"
+        ]
+
+        def action(label):
+            def entry():
+                layout = json.loads(
+                    d.run(
+                        *bus,
+                        "call",
+                        service,
+                        menu,
+                        "com.canonical.dbusmenu",
+                        "GetLayout",
+                        "iias",
+                        "0",
+                        "1",
+                        "1",
+                        "label",
+                    )
+                )
+                return next(
+                    (
+                        i
+                        for c in layout["data"][1][2]
+                        for i, props, _ in [c["data"]]
+                        if props.get("label", {}).get("data") == label
+                    ),
+                    None,
+                )
+
+            i = until("exported " + label, entry)
+            d.run(
+                *bus,
+                "--expect-reply=no",
+                "call",
+                service,
+                menu,
+                "com.canonical.dbusmenu",
+                "Event",
+                "isvu",
+                str(i),
+                "clicked",
+                "i",
+                "0",
+                "0",
+            )
+            receipt(d, "exported menu action", label=label, id=i, service=service)
+
+        action("Pause wallpaper")
+        until("tray stopped capture and rendering", lambda: not children(app.pid) and not any(map(live, first)))
+        F["pixels"](d, "paused-by-tray", target, bare)
+        action("Resume wallpaper")
+        F["pixels"](d, "resumed-by-tray", target, F["COLORS"]["Magenta"])
+        second = recorder(app)
+        require(
+            set(first).isdisjoint(second) and not F["toplevels"](d),
+            "tray action raised Settings or retained previous capture",
+        )
+        action("Quit Papertoy Desktop")
+        until("tray Quit", lambda: app.poll() == 0 and not any(map(live, second)) and items() == [])
+        bar.close()
+    else:
+        s.press("explicit-opt-in", "Enable login restore")
+        require(
+            auto.is_file() and str(launcher) in auto.read_text() and "--background" in auto.read_text(),
+            "opt-in did not retain stable package wrapper path",
+        )
+        (d.logs / "enabled.desktop").write_bytes(auto.read_bytes())
+        quit("quit-first", app)
+        require(not any(map(live, first)), "first Quit left a renderer or recorder")
+        focus = stack.enter_context(
+            d.process(
+                "focus-sentinel", "foot", "-c", "/dev/null", "-a", "fixture.Focus", "sleep", "300", service=False
+            )
+        )
+        until(
+            "focused unrelated toplevel",
+            lambda: any(n["app_id"] == "fixture.Focus" and n["focused"] for n in F["toplevels"](d)),
+        )
+
+        def focused():
+            nodes = F["toplevels"](d)
+            require(
+                len(nodes) == 1 and nodes[0]["app_id"] == "fixture.Focus" and nodes[0]["focused"],
+                "login mapped a window or stole focus",
+            )
+            receipt(
+                d,
+                "unrelated window still focused",
+                window=nodes[0]["id"],
+                pid=nodes[0]["pid"],
+                app=nodes[0]["app_id"],
+            )
+
+        # GIO parses the real enabled .desktop entry; its TRACE records even a transient Settings toplevel.
+        dispatch = stack.enter_context(
+            d.process("login-entry", "gio", "launch", auto, extra={"WAYLAND_DEBUG": "client"}, service=False)
+        )
+        require(dispatch.wait(timeout=5) == 0, "login entry refused")
+        F["pixels"](d, "background-snapshot", target, F["COLORS"]["Magenta"])
+        focused()
+        A["linked"](d, A["A"] + ":monitor")
+        graph = {n["id"]: n for n in json.loads(d.run("pw-dump"))}
+        (stream,) = [
+            p
+            for n in graph.values()
+            if (p := n.get("info", {}).get("props", {})).get("media.class") == "Stream/Input/Audio"
+        ]
+        rec = int(graph[int(stream["client.id"])]["info"]["props"]["pipewire.sec.pid"])
+
+        def parent(pid):
+            return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+        child = parent(rec)
+        owner = parent(child)
+        verify_identity(owner, child, rec)
+        d.run(launcher, "--background")
+        focused()
+        before_open = (d.logs / "login-entry.log").read_bytes()
+        (d.logs / "before-activation.trace").write_bytes(before_open)
+        require(
+            b"wl_registry" in before_open and b"get_toplevel(" not in before_open,
+            "missing trace or transient Settings toplevel",
+        )
+        d.run("gio", "launch", profile / "share/applications" / entry_name)
+        explicit = until(
+            "explicit launcher raised existing controller over sentinel",
+            lambda: next(
+                (n for n in F["toplevels"](d) if n["app_id"] == APP and n["pid"] == owner and n["focused"]), None
+            ),
+        )
+        receipt(d, "explicit launcher focused Settings", window=explicit["id"], pid=owner)
+        focus.terminate()
+        focus.wait(3)
+        s.window(owner)
+        S["status"](d, "opened-background", "Restored Magenta")
+        end = time.monotonic() + 1.25
+        while time.monotonic() < end:
+            require(
+                children(owner) == {child} and rec in children(child),
+                "activation replaced the background wallpaper",
+            )
+            time.sleep(0.05)
+        still_manual("manual-after-login")
+        s.press("disable", "Disable login restore")
+        require(not auto.exists(), "disable left login entry")
+        s.press("quit-login", "Quit Papertoy Desktop")
+        until("background controller and descendants stopped", lambda: not any(map(live, (owner, child, rec))))
+        receipt(
+            d,
+            "focus-free entry and same child on launcher open",
+            owner=owner,
+            child=child,
+            recorder=rec,
+            untouched=sentinel.pid,
+        )
+    check()
+    require(s.profile.read_bytes() == saved, "profile bytes changed")
+    (d.logs / "untouched-confirmed.toml").write_bytes(saved)
+    receipt(d, "no profile directory mutations", sha256=S["digest"](saved))
+    still_manual("manual-after-quit")
+    if case == "login":
+        for label, bad, message in [
+            ("missing", None, "No saved wallpaper"),
+            ("invalid", b"version = [\n", "Recovery needed"),
+        ]:
+            if bad is None:
+                s.profile.unlink()
+            else:
+                s.profile.write_bytes(bad)
+            unchanged = S["no_writes"](s.dir, stack)
+            idle = launch(label, "--background")
+            until("windowless reason in log", lambda: message in (d.logs / (label + ".log")).read_text())
+            require(not children(idle.pid) and not F["toplevels"](d), "bad profile mapped or rendered")
+            d.run("gio", "launch", profile / "share/applications" / entry_name)
+            s.window(idle.pid)
+            S["status"](d, label + "-visible", message)
+            quit(label + "-quit", idle)
+            unchanged()
+            require(
+                s.profile.read_bytes() == bad if bad is not None else not s.profile.exists(),
+                "bad restore mutated profile",
+            )
+    if d.args.package:
+        sp.run(
+            ["nix", "profile", "remove", "--offline", "--profile", str(profile), str(package)],
+            check=True,
+            timeout=40,
+        )
+        require(not launcher.exists() and not auto.exists(), "package removal or autostart cleanup failed")
+        receipt(d, "temporary package removed", package=str(package))
+    return [sentinel.pid, *first]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("renderer", "companion", "egl-vendor", "vulkan-icd", "package"):
+        p.add_argument(
+            "--" + key, type=lambda s: Path(s).resolve(strict=True), required=key in ("renderer", "companion")
+        )
+    p.add_argument("--case", choices=["pause", "login", "tray", "services"], required=True)
+    p.add_argument("--evidence", type=Path, required=True)
+    args = p.parse_args()
+    args.with_tray = args.case in ("tray", "services")
+    logs = args.evidence.resolve()
+    logs.mkdir(parents=True, exist_ok=False)
+    P = runpy.run_path(str(Path(__file__).with_name("desktop-package.py")))
+    import ctypes
+
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot claim GIO children")
+    with tempfile.TemporaryDirectory(prefix="pt-") as tmp, contextlib.ExitStack() as stack:
+        stack.callback(P["reap"])
+        d = F["Desktop"](Path(tmp), logs, args)
+        receipt(
+            d,
+            "inputs",
+            runtime=tmp,
+            inputs={
+                k: {"path": str(v), "sha256": S["digest"](v.read_bytes())}
+                for k, v in vars(args).items()
+                if isinstance(v, Path) and v.is_file()
+            },
+        )
+        F["start"](d, stack)
+        pids = run(d, stack, args.case) + [p.pid for p in d.children.values()]
+    F["SHARED"]["checkpoint"]()
+    require(not any(map(live, pids)) and not Path(tmp).exists(), "fixture survived cleanup")
+    receipt(d, "PASS", case=args.case, runtime_removed=True)
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, F["SHARED"]["interrupt"])
+    main()
