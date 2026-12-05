@@ -69,3 +69,17 @@ for mode in ("--preview-live-glsl", "--preview-live-auto-glsl"):
             live.terminate()
             live.wait(timeout=5)
     print(f"PASS: {mode} advances time and frame with silent audio")
+
+unformatted = b"void mainImage(out vec4 c,in vec2 p){c=vec4(1);}\n"
+formatted = subprocess.run(
+    [helper, "--format-glsl"], input=unformatted, capture_output=True, timeout=4,
+)
+assert formatted.returncode == 0, formatted.stderr
+assert b"\n    c = vec4(1);\n" in formatted.stdout, formatted.stdout
+assert render(formatted.stdout).returncode == 0
+broken = subprocess.run(
+    [helper, "--format-glsl"], input=b"void mainImage() { vec4( ; }\n",
+    capture_output=True, timeout=4,
+)
+assert broken.returncode != 0 and not broken.stdout and broken.stderr
+print("PASS: sandboxed GLSL formatter accepts valid input and rejects broken syntax")

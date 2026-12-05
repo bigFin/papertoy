@@ -296,7 +296,11 @@ def run(d, stack, args):
         require(shown(F['COLORS']['Cyan']), 'a bad edit displaced the last good preview')
         replace_source('void mainImage(out vec4 c,in vec2 p){c=vec4(1,1,0,1);}')
         until('valid unsaved draft rendered', lambda: shown((255, 255, 0)))
-        require((library / 'Cyan.glsl').read_text() == original, 'preview wrote the original shader')
+        press('Format GLSL')
+        until('GLSL formatted in editor', lambda: any(
+            'Formatted the draft' in r['name'] for r in tree()))
+        until('formatted draft rendered', lambda: shown((255, 255, 0)))
+        require((library / 'Cyan.glsl').read_text() == original, 'preview or formatting wrote the original shader')
         press('Apply wallpaper')
         until('unsaved draft cannot apply', lambda: any(
             'discard your edits before applying' in r['name'] for r in tree()))

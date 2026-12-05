@@ -32,6 +32,11 @@ Choose **New Shader** to start with a working amber template. Enter a file name 
 
 Edits stay in memory until you save or explicitly discard them. **Validate** checks the current GLSL without a file name, Save or Apply. It reports the compiler backend, keeps driver diagnostics, and distinguishes invalid GLSL from a missing or stalled compiler. Editing the source clears the old result. A successful compile and link does not promise the same result on your wallpaper driver. If Save fails, change the name or fix the folder permissions and try again. Editing existing files is not supported.
 
+**Format GLSL** runs `glsl_analyzer` and updates only the editor draft. It does
+not save or apply anything, and it leaves the draft alone if formatting fails
+or you edit the source while it runs. Use **Validate** for compatibility
+diagnostics; formatting does not fix unsupported GLSL.
+
 The validation worker gives each compile four seconds from when it starts the helper, not from the button press. A request can wait behind a previous compile. The packaged helper uses Bubblewrap namespaces with no session sockets, sound devices, or user files mounted. Validation and still preview use pinned Mesa software rendering, without access to GPU devices. Hardware live preview gives its separate helper access to one render node and that GPU's device metadata. Namespace or EGL failures do not fall back to Wayland. From an unpackaged build, `--validator PATH` selects a helper. Supplying `--validator` twice is an error. Without that option the companion invokes its renderer with `--validate-glsl`. That direct invocation is **not** a sandbox. The CLI reads up to 1 MiB from stdin; exits are 0 (valid), 2 (fragment compile or program link error), 3 (unavailable), and 4 (oversized input).
 
 ## Building the companion from source

@@ -54,7 +54,7 @@ python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" ./preview-
 ```
 
 The first check verifies the packaged helper's exact still frame, fixed time,
-and silent audio uniforms. The second uses `strace` to verify
+silent audio uniforms, and GLSL formatter. The second uses `strace` to verify
 that still preview and validation do not connect to desktop services or open
 audio or GPU devices.
 The private desktop fixture `desktop-library.py --case preview` additionally

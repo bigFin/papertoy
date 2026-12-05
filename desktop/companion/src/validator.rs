@@ -22,6 +22,7 @@ const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 
 pub enum Request {
     Validate(std::sync::Arc<str>),
     Preview(std::sync::Arc<std::path::PathBuf>),
+    Format(std::sync::Arc<str>),
 }
 
 // Never label a preamble (0), postamble (2), or linker message as an
@@ -263,6 +264,21 @@ pub fn validate(helper: &Path, source: &str) -> String {
     run(helper, source, TIMEOUT, "--validate-glsl", 0)
         .map(|r| verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded))
         .unwrap_or_else(|e| format!("Validation unavailable: {e}."))
+}
+
+pub fn format(helper: &Path, source: &str) -> Result<String, String> {
+    if source.len() > MAX_SOURCE {
+        return Err("Source exceeds the 1 MiB formatting limit.".into());
+    }
+    let reply = run(helper, source, TIMEOUT, "--format-glsl", MAX_SOURCE)
+        .map_err(|e| format!("Formatting unavailable: {e}."))?;
+    if !reply.full_input || !reply.status.success() {
+        let log = String::from_utf8_lossy(&reply.diagnostics);
+        let first = log.lines().next().unwrap_or_default();
+        let first = first.strip_prefix("/proc/self/fd/0:").unwrap_or(first);
+        return Err(format!("Could not format GLSL. {first}").trim_end().into());
+    }
+    String::from_utf8(reply.stdout).map_err(|_| "Formatter returned invalid text.".into())
 }
 
 fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {

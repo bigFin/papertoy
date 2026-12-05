@@ -245,6 +245,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .and_then(|helper| validator::preview(helper, path.as_ref()));
                         updates.update(move |s, _| s.preview_finished(path, result));
                     }
+                    Ok(validator::Request::Format(source)) => {
+                        let result = preview_helper
+                            .as_ref()
+                            .ok_or_else(|| "Formatting needs the packaged sandbox.".into())
+                            .and_then(|helper| validator::format(helper, &source));
+                        updates.update(move |s, _| {
+                            if s.editor.formatted(source, result) {
+                                s.sync_live_preview();
+                            } else {
+                                s.sync_still_preview();
+                            }
+                        });
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
                 }

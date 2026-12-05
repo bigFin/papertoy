@@ -7,6 +7,7 @@
   mesa,
   bubblewrap,
   coreutils,
+  glsl_analyzer,
   renderer,
 }: let
   # Rune uses if-let guards, unavailable in the renderer's Rust 1.91 pin.
@@ -97,6 +98,7 @@ in
       --replace-fail '@shell@' '${stdenv.shell}' \
       --replace-fail '@bwrap@' '${lib.getExe bubblewrap}' \
       --replace-fail '@readlink@' '${coreutils}/bin/readlink' \
+      --replace-fail '@formatter@' '${lib.getExe glsl_analyzer}' \
       --replace-fail '@mesaVendor@' '${mesa}/share/glvnd/egl_vendor.d/50_mesa.json' \
       --replace-fail '@renderer@' '${renderer}/bin/papertoy'
     chmod +x "$out/libexec/validate-glsl"

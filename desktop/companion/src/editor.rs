@@ -103,6 +103,36 @@ impl Editor {
             self.validation = result;
         }
     }
+    pub fn formatted(&mut self, source: Arc<str>, result: Result<String, String>) -> bool {
+        if !self.open
+            || !self
+                .request
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &source))
+            || self.source.text != &*source
+        {
+            return false;
+        }
+        self.request = None;
+        match result {
+            Ok(text) if self.source.text != text => {
+                self.source.undo_group(|edit| {
+                    edit.set_selection(0, edit.text.len());
+                    edit.insert(&text);
+                });
+                self.validation = "Formatted the draft. Nothing saved or applied.".into();
+                true
+            }
+            Ok(_) => {
+                self.validation = "This draft is already formatted.".into();
+                false
+            }
+            Err(message) => {
+                self.validation = message;
+                false
+            }
+        }
+    }
     pub fn dirty(&self) -> bool {
         !self.name.text.is_empty()
             || self.source.text != self.copy_source.as_deref().unwrap_or(TEMPLATE)
@@ -239,6 +269,26 @@ fn validate(s: &mut Settings, _: &mut Tx) {
         s.editor.validation = "Validation unavailable. Try again shortly.".into();
     }
 }
+fn format(s: &mut Settings, _: &mut Tx) {
+    if s.editor.request.is_some() {
+        return;
+    }
+    if s.editor.source.text.len() > crate::validator::MAX_SOURCE {
+        s.editor.validation = "Source exceeds the 1 MiB formatting limit.".into();
+        return;
+    }
+    let snapshot: Arc<str> = Arc::from(s.editor.source.text.as_str());
+    if s.validator.as_ref().is_some_and(|worker| {
+        worker
+            .try_send(crate::validator::Request::Format(snapshot.clone()))
+            .is_ok()
+    }) {
+        s.editor.request = Some(snapshot);
+        s.editor.validation = "Formatting unsaved source…".into();
+    } else {
+        s.editor.validation = "Formatting unavailable. Try again shortly.".into();
+    }
+}
 fn save(s: &mut Settings, tx: &mut Tx) {
     let stem = &s.editor.name.text;
     match create(&s.library, stem, &s.editor.source.text) {
@@ -369,6 +419,10 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                         save,
                     ))
                     .child(action(k, "Validate", "validate-shader", false, validate))
+                    .children(
+                        s.preview_enabled
+                            .then(|| action(k, "Format GLSL", "format-shader", false, format)),
+                    )
                     .child(action(
                         k,
                         "Back to library",
@@ -399,6 +453,25 @@ pub fn view(s: &Settings, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_is_undoable_and_only_replaces_the_requested_draft() {
+        let snapshot: Arc<str> = Arc::from("void f(){}");
+        let mut editor = Editor {
+            open: true,
+            source: TextEdit::new(&*snapshot),
+            request: Some(snapshot.clone()),
+            ..Editor::default()
+        };
+        let stale: Arc<str> = Arc::from(&*snapshot);
+        assert!(!editor.formatted(stale, Ok("stale".into())));
+        assert_eq!(editor.source.text, &*snapshot);
+        assert!(editor.formatted(snapshot.clone(), Ok("void f() {}\n".into())));
+        assert_eq!(editor.source.text, "void f() {}\n");
+        editor.source.undo();
+        assert_eq!(editor.source.text, &*snapshot);
+        assert!(!editor.formatted(snapshot, Ok("late".into())));
+    }
 
     #[test]
     fn live_edit_error_keeps_last_good_frame_and_late_results_cannot_replace_it() {

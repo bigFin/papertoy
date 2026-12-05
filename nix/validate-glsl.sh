@@ -5,7 +5,7 @@ set -eu
 [ "$#" = 1 ] || exit 3
 mode=$1
 case "$mode" in
-  --validate-glsl|--preview-glsl|--preview-live-glsl|--preview-live-auto-glsl) ;;
+  --validate-glsl|--preview-glsl|--preview-live-glsl|--preview-live-auto-glsl|--format-glsl) ;;
   *) exit 3 ;;
 esac
 device=
@@ -40,9 +40,13 @@ fi
 if [ "$mode" != --preview-live-gpu-glsl ]; then
   set -- --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe
 fi
+command=(@renderer@ "$mode")
+if [ "$mode" = --format-glsl ]; then
+  command=(@formatter@ --format /proc/self/fd/0)
+fi
 exec @bwrap@ --die-with-parent --new-session --unshare-all --clearenv \
   --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --dir /run \
   --chdir / --setenv HOME /tmp --setenv TMPDIR /tmp \
   --setenv __EGL_VENDOR_LIBRARY_FILENAMES @mesaVendor@ \
   --setenv MESA_SHADER_CACHE_DISABLE true --setenv LP_NUM_THREADS 1 \
-  "$@" -- @renderer@ "$mode"
+  "$@" -- "${command[@]}"
