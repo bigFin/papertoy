@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import signal
 import sys
@@ -36,6 +37,9 @@ def run(d, stack, args):
     d.env.update(GSETTINGS_BACKEND='memory', XDG_DATA_DIRS=str(package / 'share'),
                  VK_DRIVER_FILES=str(args.vulkan_icd), __EGL_VENDOR_LIBRARY_FILENAMES=str(args.egl_vendor))
     F['start'](d, stack)
+    if args.case == 'gallery':
+        F['sway'](d, 'output', F['PEER'], 'pos', '1440', '0')
+        F['sway'](d, 'output', F['TARGET'], 'mode', '1440x1000')
     keys = K['Keys'](d, stack)
     loop = asyncio.new_event_loop()
     stack.callback(loop.close)
@@ -79,9 +83,24 @@ def run(d, stack, args):
         until('private tray host', lambda: owner(sess, 'org.kde.StatusNotifierWatcher'))
     else:
         library.mkdir(parents=True)
-        for name in ('Magenta', 'Cyan'):
+        for name in (() if args.case == 'gallery' else ('Magenta', 'Cyan')):
             (library / (name + '.glsl')).write_bytes((P['S']['SPIKE'] / 'shaders' / (name + ' field.glsl')).read_bytes())
+        if args.case == 'live':
+            (library / 'Alternating.glsl').write_text(
+                'void mainImage(out vec4 c, in vec2 p) {'
+                ' c = iAudioActive != 0.0 ? vec4(1,0,0,1) :'
+                ' mod(float(iFrame), 2.0) < 1.0 ? vec4(0,1,0,1) : vec4(0,0,1,1); }\n')
+        if args.case == 'pace':
+            pipes = HERE.parent / 'desktop/companion/examples/Pipes.glsl'
+            (library / pipes.name).write_bytes(pipes.read_bytes())
     profile = d.config / 'papertoy/launcher.toml'
+    if args.case == 'copy':
+        watched = d.root / 'Watched shaders'
+        watched.mkdir()
+        (library / 'Magenta.glsl').rename(watched / 'Magenta.glsl')
+        profile.parent.mkdir(mode=0o700)
+        prefs = profile.with_name('library.toml')
+        prefs.write_text(f'version = 1\nroots = [{json.dumps(str(watched))}]\n')
     launch = package / 'bin/papertoy-desktop'
     require(not profile.exists(), 'expected no confirmed wallpaper')
     options = ['--shader-dir', library] if args.case == 'editor' or validating else []
@@ -103,7 +122,8 @@ def run(d, stack, args):
         # The ordinary validate case uses the launcher and its fixed helper.
         launch = args.companion
         options += ['--renderer', args.renderer, '--validator', helper]
-    app = start('settings', launch, *options, service=False)
+    app_trace = {'WAYLAND_DEBUG': 'client'} if args.case == 'pace' else None
+    app = start('settings', launch, *options, service=False, extra=app_trace)
     window = F['window'](d, app.pid)
     require(window['app_id'] == P['APP'], 'wrong window')
     ref = until('registered packaged app', lambda: next((r for r in apps() if bus.pid(r[0]) == app.pid), None))
@@ -131,7 +151,290 @@ def run(d, stack, args):
         row = buttons(tree())[name]
         require(bus.call(ref[0], row['path'], 'org.a11y.atspi.Action', 'DoAction', 'i', 0)[0], 'rejected: ' + name)
 
+    def tab(name):
+        rows = tree()
+        matches = [r for r in rows if r['name'] == name and 'tab' in r['role'].lower()]
+        require(len(matches) == 1,
+                f'expected one accessible tab {name}: {[(r["name"], r["role"]) for r in rows]}')
+        require(bus.call(ref[0], matches[0]['path'], 'org.a11y.atspi.Action', 'DoAction', 'i', 0)[0],
+                'tab activation rejected: ' + name)
+
+    def capture(label):
+        (d.logs / (label + '.png')).write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
+
+    def scroll_library_top():
+        rect = F['window'](d, app.pid)['rect']
+        F['sway'](d, 'seat', 'seat0', 'cursor', 'set',
+                  str(rect['x'] + 3 * rect['width'] // 4), str(rect['y'] + rect['height'] // 3))
+        F['wire'](d, 5, 3, int(time.monotonic() * 1000) & 0xffffffff, 0, (-800 * 256) & 0xffffffff)
+        F['wire'](d, 5, 4)
+
     until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'pace':
+        press('Pipes')
+        until('live Pipes', lambda: any(r['name'].startswith('Live preview ·') for r in tree()))
+        until('editor loaded', lambda: any(r['name'] == 'Shader source' for r in tree()))
+        press('Edit a copy')
+        until('editor focused', lambda: any(r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        trace = d.logs / 'settings.log'
+        surface = re.search(
+            r'get_xdg_surface\([^,]+, (wl_surface#\d+)\)', trace.read_text(errors='replace'),
+        )
+        require(surface is not None, 'could not identify the Settings surface')
+        commits = re.compile(r'\[\s*((?:\d{2}:\d{2}:)?\d+\.\d+)\].*'
+                             + re.escape(surface[1]) + r'\.commit\(\)')
+
+        def milliseconds(stamp):
+            parts = stamp.split(':')
+            if len(parts) == 1:  # Older libwayland logs monotonic milliseconds.
+                return float(stamp)
+            h, m, s = map(float, parts)
+            return (3600 * h + 60 * m + s) * 1000
+
+        def rate(label):
+            time.sleep(.5)  # Exclude focus motion and the first frame or still.
+            start = trace.stat().st_size
+            time.sleep(3)
+            with trace.open('rb') as f:
+                f.seek(start)
+                stamps = list(map(milliseconds, commits.findall(f.read().decode(errors='replace'))))
+            gaps = sorted((b - a) % 86_400_000 for a, b in zip(stamps, stamps[1:]))
+            receipt(d, 'preview cadence', mode=label, commits=len(stamps), per_second=round(len(stamps) / 3, 1),
+                    p95_gap_ms=round(gaps[int(.95 * len(gaps))], 1) if gaps else None)
+            return len(stamps)
+
+        live = rate('animated, editor focused')
+        tab('Settings')
+        until('preview stopped', lambda: not P['direct'](app.pid))
+        tab('Library')
+        until('back at Library tab', lambda: any(
+            r['name'] == 'Library' and (r['selected'] or r['checked'])
+            for r in tree() if 'tab' in r['role'].lower()))
+        scroll_library_top()
+        until('back at Library', lambda: 'Live preview' in buttons(tree()))
+        press('Live preview')
+        until('still rendered', lambda: any('Preview ready. Silent still' in r['name'] for r in tree()))
+        still = rate('still')
+        require(live > still + 3, 'no sustained frame submissions from the live preview')
+        require(not profile.exists(), 'the benchmark changed the wallpaper profile')
+        return True
+    if args.case == 'gallery':
+        con = f'[con_id={window["id"]}]'
+        sway = lambda *args: F['sway'](d, *args)
+        sway('client.focused', '#24423a', '#24423a', '#d1eadf', '#5ba88c', '#24423a')
+        sway(con, 'resize', 'set', '850', '850')
+        sway(con, 'move', 'position', '40', '75')
+        press('Manage folders')
+        until('bundled action', lambda: 'Add bundled shaders' in buttons(tree()))
+        press('Add bundled shaders')
+        press('Back to library')
+        pipes = 'Pipes (bundled example)'
+        until('bundled Pipes listed', lambda: pipes in buttons(tree()))
+        # Both helpers use software GL in this fixture. Render the still before
+        # starting a full-size animated wallpaper so they don't compete for CPU.
+        press('Live preview')
+        press(pipes)
+        def preview_verdict():
+            return next((r['name'] for r in tree() if r['name'].startswith((
+                'Preview ready.', 'Preview unavailable:', 'Preview could not', 'Cannot read the shader',
+            ))), None)
+        verdict = until('Pipes preview finished', preview_verdict)
+        require(verdict.startswith('Preview ready.'), verdict)
+        tab('Settings')
+        until('Settings displayed', lambda: 'Wallpaper brightness' in buttons(tree()))
+        press(F['TARGET'])
+        press('Apply wallpaper')
+        until('Pipes wallpaper ready', lambda: any('Confirmed Pipes on' in r['name'] for r in tree()))
+        time.sleep(.35)
+        capture('settings-pipes')
+        tab('Library')
+        until('Library displayed with preview', lambda: (preview_verdict() or '').startswith('Preview ready.'))
+        time.sleep(.35)
+        capture('library-pipes')
+        press('Edit a copy')
+        until('Pipes source focused', lambda: any(r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        keys.tap('Tab')
+        until('Save a copy focused', lambda: buttons(tree()).get('Save a copy', {}).get('focused'))
+        time.sleep(.35)
+        capture('editor-pipes')
+        return True
+    if args.case == 'live':
+        press('Magenta')
+        tab('Settings')
+        press('Apply wallpaper')
+        until('confirmed profile', profile.is_file)
+        saved = profile.read_bytes()
+        until('only wallpaper runs outside Library', lambda: len(P['direct'](app.pid)) == 1)
+        renderer, = P['direct'](app.pid)
+        tab('Library')
+        until('live preview is on by default', lambda: selected(tree(), 'Live preview'))
+        press('Alternating')
+        until('live frame displayed', lambda: any(r['name'].startswith('Live preview ·') for r in tree()))
+        def shown(rgb):
+            _, _, image, _ = F['frame'](d, F['TARGET'])
+            return image[:3] == bytes(F['COLORS']['Magenta']) and image.count(bytes(rgb)) > 1000
+        until('green animation frame', lambda: shown((0, 255, 0)))
+        until('blue animation frame', lambda: shown((0, 0, 255)))
+        old, = P['direct'](app.pid) - {renderer}
+        old_tree = P['descendants'](old) | {old}
+        press('Cyan')
+        until('preview follows selection', lambda: shown(F['COLORS']['Cyan']))
+        until('previous preview sandbox stopped', lambda: all(not F['live'](pid) for pid in old_tree))
+        original = (library / 'Cyan.glsl').read_text()
+        until('selected source appears without stealing focus', lambda: any(
+            r['name'] == 'Shader source' and r.get('text') == original and not r['focused'] for r in tree()))
+        press('Edit a copy')
+        until('source focused', lambda: any(r['name'] == 'Shader source' and r['focused'] for r in tree()))
+
+        def replace_source(code):
+            d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '--', code)
+            until('draft text updated', lambda: any(r.get('text') == code for r in tree()))
+
+        replace_source('void mainImage(')
+        until('broken draft reported', lambda: any(
+            'Could not render a live preview' in r['name'] for r in tree()))
+        require(shown(F['COLORS']['Cyan']), 'a bad edit displaced the last good preview')
+        replace_source('void mainImage(out vec4 c,in vec2 p){c=vec4(1,1,0,1);}')
+        until('valid unsaved draft rendered', lambda: shown((255, 255, 0)))
+        require((library / 'Cyan.glsl').read_text() == original, 'preview wrote the original shader')
+        press('Apply wallpaper')
+        until('unsaved draft cannot apply', lambda: any(
+            'discard your edits before applying' in r['name'] for r in tree()))
+        require(profile.read_bytes() == saved and renderer in P['direct'](app.pid),
+                'Apply changed the wallpaper with unsaved edits')
+        # The editor scrolled into view. Return to the shader list as a
+        # person would; clipped controls can be absent from the AT-SPI tree.
+        scroll_library_top()
+        until('shader list visible again', lambda: 'Alternating' in buttons(tree()))
+        press('Alternating')
+        until('dirty selection is guarded', lambda: 'Discard and switch' in buttons(tree()))
+        require(any(r['name'].startswith('Draft: Cyan') for r in tree()),
+                'attempting to switch silently changed the selection')
+        press('Discard and switch')
+        until('confirmed selection change', lambda: selected(tree(), 'Alternating'))
+        tab('Settings')
+        until('leaving Library stops the helper', lambda: P['direct'](app.pid) == {renderer})
+        require(profile.read_bytes() == saved, 'live preview changed the wallpaper profile')
+        return True
+    if args.case == 'preview':
+        press('Magenta')
+        tab('Settings')
+        press('Apply wallpaper')
+        until('confirmed profile', profile.is_file)
+        saved = profile.read_bytes()
+        until('only wallpaper runs outside Library', lambda: len(P['direct'](app.pid)) == 1)
+        renderer, = P['direct'](app.pid)
+        tab('Library')
+        until('animation starts automatically', lambda: any(r['name'].startswith('Live preview ·') for r in tree()))
+        press('Live preview')
+        until('still appears when live is turned off', lambda: any('Preview ready. Silent still' in r['name'] for r in tree()))
+        press('Cyan')
+        until('silent preview ready', lambda: any('Preview ready. Silent still' in r['name'] for r in tree()))
+        require(not selected(tree(), 'Live preview'), 'selection turned live preview back on')
+        def image():
+            w, h, rgb, _ = F['frame'](d, F['TARGET'])
+            cyan = bytes(F['COLORS']['Cyan'])
+            magenta = bytes(F['COLORS']['Magenta'])
+            return K['png'](w, h, rgb) if rgb[:3] == magenta and rgb.count(cyan) > 1000 else None
+        (d.logs / 'cyan-preview-over-magenta.png').write_bytes(until('visible cyan preview over magenta wallpaper', image))
+        require(P['direct'](app.pid) == {renderer} and profile.read_bytes() == saved,
+                'preview replaced the wallpaper renderer or changed the profile')
+        press('Live preview')
+        until('animation restarts when live is turned back on', lambda: any(
+            r['name'].startswith('Live preview ·') for r in tree()))
+        return True
+    if args.case == 'copy':
+        source = watched / 'Magenta.glsl'
+        original = source.read_text()
+        original_prefs = prefs.read_bytes()
+        until('watched shader listed', lambda: 'Magenta' in buttons(tree()))
+        press('Magenta')
+        press('Edit a copy')
+        until('original loaded into editor', lambda: any(
+            r['focused'] and r['name'] == 'Shader source' and r.get('text') == original for r in tree()))
+        keys.tap('Shift+Tab')
+        until('name field focused', lambda: any(r['focused'] and r['name'] == 'File name' for r in tree()))
+        d.run('wtype', '--', 'Custom copy')
+        keys.tap('Tab')
+        until('source field focused', lambda: any(r['focused'] and r['name'] == 'Shader source' for r in tree()))
+        d.run('wtype', '-M', 'ctrl', '-k', 'End', '-m', 'ctrl', '--', '// local edit')
+        until('copy edited', lambda: any(r.get('text') == original + '// local edit' for r in tree()))
+        press('Save a copy')
+        until('copy listed', lambda: 'Custom copy' in buttons(tree()))
+        require(selected(tree(), 'Magenta'), 'saving a copy selected it')
+        tab('Settings')
+        until('preview stopped', lambda: not P['direct'](app.pid))
+        require((library / 'Custom copy.glsl').read_text() == original + '// local edit'
+                and source.read_text() == original and prefs.read_bytes() == original_prefs
+                and not profile.exists()
+                and not P['direct'](app.pid), 'copy changed the original or started a wallpaper')
+        return True
+    if args.case == 'tabs':
+        library_rows = until('Library page only', lambda: r if
+                             'Magenta' in buttons(r := tree()) and 'Wallpaper brightness' not in buttons(r) else None)
+        require('Pause wallpaper' not in buttons(library_rows), 'idle playback action should not be present')
+        def positions():
+            rows = {r['name']: r for r in tree()}
+            return (rows['Cyan']['window_extents'], rows['Shader preview']['window_extents'])
+        def side_by_side():
+            item, preview = positions()
+            return item[0] + item[2] <= preview[0]
+        until('wide Library puts the preview beside the list', side_by_side)
+        con = f'[con_id={window["id"]}]'
+        F['sway'](d, con, 'resize', 'set', '560', '650')
+        def stacked():
+            item, preview = positions()
+            return preview[1] > item[1] and abs(preview[0] - item[0]) < 20
+        until('narrow Library puts the preview below the list', stacked)
+        F['sway'](d, con, 'resize', 'set', '900', '650')
+        until('wide Library restores the split', side_by_side)
+        press('Magenta')
+        capture('library')
+        tab('Settings')
+        until('Settings page only', lambda: 'Wallpaper brightness' in buttons(r := tree())
+              and 'Magenta' not in buttons(r))
+        capture('settings')
+        press('All Displays')
+        until('All Displays exposes Overrides', lambda: 'Overrides' in buttons(tree()))
+        press('Overrides')
+        until('override disclosure keeps focus', lambda: buttons(tree()).get('Defaults', {}).get('focused'))
+        keys.tap('Tab')
+        until('Tab reaches a connector in Overrides', lambda: any(
+            r['focused'] and r['name'] in (F['TARGET'], F['PEER']) for r in tree()))
+        keys.tap('Shift+Tab')
+        until('Shift+Tab returns to Defaults', lambda: buttons(tree()).get('Defaults', {}).get('focused'))
+        keys.tap('Return')
+        until('leaving overrides restores focus', lambda: buttons(tree()).get('Overrides', {}).get('focused'))
+        press('Apply wallpaper')
+        until('confirmed profile', profile.is_file)
+        saved = profile.read_bytes()
+        renderer, = P['direct'](app.pid)
+        until('top-bar Pause on Settings', lambda: 'Pause wallpaper' in buttons(tree()))
+        tab('Library')
+        until('shader selection kept across tabs', lambda: 'Magenta' in buttons(r := tree()) and selected(r, 'Magenta'))
+        press('New Shader')
+        until('editor name field', lambda: any(r['focused'] and r['name'] == 'File name' for r in tree()))
+        d.run('wtype', '--', 'Unfinished shader')
+        tab('Settings')
+        until('left editor for Settings', lambda: 'Wallpaper brightness' in buttons(tree()))
+        tab('Library')
+        until('unsaved name kept across tabs', lambda: any(
+            r['name'] == 'File name' and r.get('text') == 'Unfinished shader' for r in tree()))
+        capture('editor')
+        tab('Settings')
+        until('Apply remains available from Settings', lambda: 'Apply wallpaper' in buttons(tree()))
+        press('Apply wallpaper')
+        until('unsaved draft cannot apply from Settings', lambda: any(
+            'discard your edits before applying' in r['name'] for r in tree()))
+        tab('Library')
+        until('top-bar Pause on editor', lambda: 'Pause wallpaper' in buttons(r := tree()) and 'Save' in buttons(r))
+        press('Pause wallpaper')
+        until('Resume replaces Pause on editor', lambda: any(
+            name.startswith('Resume wallpaper') for name in buttons(tree())))
+        require(renderer not in P['direct'](app.pid) and profile.read_bytes() == saved,
+                'Pause changed the profile or left the wallpaper renderer running')
+        capture('editor-paused')
+        return True
     if args.case == 'editor-empty':
         press('New Shader')
         until('name focus',lambda:any(r['focused'] and r['name']=='File name' for r in tree()))
@@ -600,7 +903,7 @@ def main():
     for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
         p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
     p.add_argument('--evidence', required=True, type=Path)
-    p.add_argument('--case', choices=('create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'copy', 'tabs', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):
@@ -610,7 +913,7 @@ def main():
     if a.case == 'validate-stall' and not (a.companion and a.renderer):
         p.error('validate-stall requires --companion and --renderer')
     a.evidence.mkdir(parents=True, exist_ok=False)
-    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case != 'portal'
+    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case not in ('pace', 'live', 'portal')
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot own fixture descendants')
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, F['SHARED']['interrupt'])

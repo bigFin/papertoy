@@ -44,3 +44,30 @@ This separate Linux fixture runs a **private headless Sway** with two outputs, p
 - **Automatic selection:** the original surface on `HEADLESS-2` continues submitting buffers both while its peer is absent and after the replacement has painted. Only `HEADLESS-1` gets a replacement, and a subsequently created `HEADLESS-3` picks up the global defaults. Both cases delete the shader file after startup, so a replacement must use the original source.
 
 The fixture also verifies that invalid base GLSL is fatal with outputs present at launch or when the first output appears later. In the deferred case, it also checks custom post-process compile and link failures. The script prints the package path, test PIDs, and evidence directory. This tests compositor hotplug events, not physical cable detection or reconnecting to a restarted compositor.
+
+## Library previews
+
+```sh
+desktop=$(nix build --no-link --print-out-paths .#desktop)
+python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" ./preview-trace
+```
+
+The first check verifies the packaged helper's exact still frame, fixed time,
+and silent audio uniforms. The second uses `strace` to verify
+that still preview and validation do not connect to desktop services or open
+audio or GPU devices.
+The private desktop fixture `desktop-library.py --case preview` additionally
+checks that preview leaves the existing wallpaper process and saved profile
+unchanged. `--case live` verifies animation, selection changes, and preview
+shutdown without stopping the wallpaper. `--case gallery` captures the three
+desktop views with Pipes running. On a GPU-equipped host, `--case pace` uses
+the same private compositor to count Wayland frame submissions with the Pipes
+editor focused, then in still mode. Pass the GPU's Vulkan ICD to measure the
+hardware-backed app. These counts measure submissions, not physical display
+presentation.
+
+Use `desktop-text-scale.py --package "$desktop" --evidence ./text-scale` for
+the 200% text and output scaling checks. Use `desktop-keyboard.py --package
+"$desktop" --require-playback-focus --evidence ./keyboard` to check keyboard
+navigation and focus retention when the shared Pause button becomes Resume.

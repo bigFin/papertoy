@@ -224,8 +224,43 @@ def read_ui(d, label, threshold=False, enlarge=False):
 
 
 def push(d, label, text):
+    def locate_tab(want):
+        # Read the two adjacent tab labels separately from the preview image,
+        # which can dominate full-window OCR for a solid-color shader.
+        rect = window(d)['rect']
+        w, h, rgb, _ = frame(d, TARGET)
+        x0, y0 = max(0, rect['x']), max(0, rect['y'])
+        x1, y1 = min(w, x0 + 210), min(h, y0 + 82)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        path = d.logs / (label + '-tabs.pgm')
+        crop = b''.join(rgb[(y * w + x0) * 3 + 1:(y * w + x1) * 3:3] for y in range(y0, y1))
+        mask = crop.translate(bytes(255 if i < 100 else 0 for i in range(256)))
+        width = x1 - x0
+        image = bytearray()
+        for offset in range(0, len(mask), width):
+            row = mask[offset:offset + width]
+            double = bytearray(2 * width)
+            double[::2] = double[1::2] = row
+            image.extend(double * 2)
+        path.write_bytes(f'P5\n{2*width} {2*(y1-y0)}\n255\n'.encode() + image)
+        tsv = d.run('tesseract', path, 'stdout', '-l', 'eng', '--psm', '11', 'tsv').decode()
+        rows = list(csv.DictReader(tsv.splitlines(), delimiter='\t', quoting=csv.QUOTE_NONE))
+        for row in rows:
+            if row['text'].strip('.,:;|[]()').lower() != 'library':
+                continue
+            for other in rows:
+                if other['text'].strip('.,:;|[]()').lower() != 'settings':
+                    continue
+                if abs(int(row['top']) - int(other['top'])) < 16 and int(row['left']) < int(other['left']):
+                    tab = row if want == 'library' else other
+                    return (x0 + (2 * int(tab['left']) + int(tab['width'])) // 4,
+                            y0 + (2 * int(tab['top']) + int(tab['height'])) // 4)
+
     def locate():
         want = text.lower().split()
+        if want in (['library'], ['settings']) and (tab := locate_tab(want[0])):
+            return tab
         for threshold, enlarge in ((False, False), (True, False), (False, True)):
             for line in read_ui(d, label, threshold, enlarge):
                 # At 2x sparse OCR occasionally joins adjacent buttons in one

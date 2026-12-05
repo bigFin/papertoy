@@ -11,6 +11,18 @@ use std::{
 pub const MAX_SOURCE: usize = 1024 * 1024;
 const MAX_TRANSCRIPT: usize = 20 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(4);
+// Preview also runs the shader. A software-rendered frame of the bundled
+// Pipes shader can take longer than the compile-only validation deadline.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
+pub const PREVIEW_WIDTH: u32 = 384;
+pub const PREVIEW_HEIGHT: u32 = 216;
+const PREVIEW_HEADER: &[u8] = b"papertoy-preview/1 384 216 rgba8\n";
+const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 4;
+
+pub enum Request {
+    Validate(std::sync::Arc<str>),
+    Preview(std::sync::Arc<std::path::PathBuf>),
+}
 
 // Never label a preamble (0), postamble (2), or linker message as an
 // editor location. Unknown driver formats remain visible verbatim.
@@ -25,7 +37,7 @@ fn editor_line(log: &str) -> Option<usize> {
     })
 }
 
-fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+pub(crate) fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
     // SAFETY: fd is borrowed from an owned pipe for both calls.
     unsafe {
@@ -88,11 +100,29 @@ fn verdict(
     }
 }
 
-fn exchange(child: &mut Child, mut source: &[u8], deadline: Instant) -> io::Result<String> {
+struct Reply {
+    status: std::process::ExitStatus,
+    full_input: bool,
+    diagnostics: Vec<u8>,
+    last_discarded: Option<u8>,
+    stdout: Vec<u8>,
+}
+
+fn exchange(
+    child: &mut Child,
+    mut source: &[u8],
+    deadline: Instant,
+    output_limit: usize,
+) -> io::Result<Reply> {
     let mut input = child.stdin.take();
     let mut output = child.stderr.take().unwrap();
     nonblocking(input.as_ref().unwrap())?;
     nonblocking(&output)?;
+    let mut frame_pipe = child.stdout.take();
+    if let Some(pipe) = &frame_pipe {
+        nonblocking(pipe)?;
+    }
+    let mut stdout = Vec::new();
     let mut raw = Vec::new();
     let mut last_discarded = None;
     let mut eof = false;
@@ -145,10 +175,42 @@ fn exchange(child: &mut Child, mut source: &[u8], deadline: Instant) -> io::Resu
                 Err(e) => return Err(e),
             }
         }
+        if let Some(pipe) = &mut frame_pipe {
+            match pipe.read(&mut buf) {
+                Ok(0) => {
+                    frame_pipe.take();
+                }
+                Ok(n) => {
+                    if stdout.len() + n > output_limit {
+                        return Err(io::Error::other("helper output exceeds the limit"));
+                    }
+                    stdout.extend_from_slice(&buf[..n]);
+                    progress = true;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ()
+                }
+                Err(e) => return Err(e),
+            }
+        }
         // Do not reap until stderr reaches EOF; a stalled inherited pipe still
         // belongs to the process group and is subject to the same deadline.
-        if eof && let Some(status) = child.try_wait()? {
-            return Ok(verdict(status, source.is_empty(), &raw, last_discarded));
+        if eof
+            && frame_pipe.is_none()
+            && let Some(status) = child.try_wait()?
+        {
+            return Ok(Reply {
+                status,
+                full_input: source.is_empty(),
+                diagnostics: raw,
+                last_discarded,
+                stdout,
+            });
         }
         if !progress {
             thread::sleep(Duration::from_millis(4));
@@ -156,26 +218,33 @@ fn exchange(child: &mut Child, mut source: &[u8], deadline: Instant) -> io::Resu
     }
 }
 
-fn run(helper: &Path, source: &str, timeout: Duration) -> io::Result<String> {
-    if source.len() > MAX_SOURCE {
-        return Ok("Source exceeds the 1 MiB validation limit.".into());
-    }
+fn run(
+    helper: &Path,
+    source: &str,
+    timeout: Duration,
+    mode: &str,
+    output_limit: usize,
+) -> io::Result<Reply> {
     let deadline = Instant::now() + timeout;
     // The packaged helper supplies a private namespace and pinned Mesa. These
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
     let mut child = Command::new(helper)
-        .arg("--validate-glsl")
+        .arg(mode)
         .env_clear()
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .env("MESA_SHADER_CACHE_DISABLE", "true")
         .env("LP_NUM_THREADS", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if output_limit != 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
-    let result = exchange(&mut child, source.as_bytes(), deadline);
+    let result = exchange(&mut child, source.as_bytes(), deadline, output_limit);
     if result.is_err() {
         // Own group, not the wallpaper process. The leader has not been reaped.
         unsafe {
@@ -188,13 +257,81 @@ fn run(helper: &Path, source: &str, timeout: Duration) -> io::Result<String> {
 }
 
 pub fn validate(helper: &Path, source: &str) -> String {
-    run(helper, source, TIMEOUT).unwrap_or_else(|e| format!("Validation unavailable: {e}."))
+    if source.len() > MAX_SOURCE {
+        return "Source exceeds the 1 MiB validation limit.".into();
+    }
+    run(helper, source, TIMEOUT, "--validate-glsl", 0)
+        .map(|r| verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded))
+        .unwrap_or_else(|e| format!("Validation unavailable: {e}."))
+}
+
+fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
+    if r.full_input && r.status.code() == Some(2) && r.stdout.is_empty() {
+        return Err(
+            "Preview could not compile this shader. Open a copy and use Validate for details."
+                .into(),
+        );
+    }
+    if r.full_input
+        && r.status.success()
+        && let Some(pixels) = r.stdout.strip_prefix(PREVIEW_HEADER)
+        && pixels.len() == PREVIEW_BYTES
+        && pixels.chunks_exact(4).all(|p| p[3] == 255)
+    {
+        return Ok(pixels.to_vec());
+    }
+    Err("Preview unavailable: the renderer did not return a complete frame.".into())
+}
+
+pub fn preview(helper: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    let source = crate::wire::read_library_source(path)
+        .map_err(|e| format!("Cannot read the shader for preview: {e}."))?;
+    preview_frame(
+        run(
+            helper,
+            &source,
+            PREVIEW_TIMEOUT,
+            "--preview-glsl",
+            PREVIEW_HEADER.len() + PREVIEW_BYTES,
+        )
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                "Preview unavailable: rendering timed out.".into()
+            } else {
+                format!("Preview unavailable: {e}.")
+            }
+        })?,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn preview_accepts_only_complete_opaque_frames_from_a_successful_helper() {
+        let mut frame = PREVIEW_HEADER.to_vec();
+        frame.extend_from_slice(&[0, 0, 0, 255].repeat(PREVIEW_BYTES / 4));
+        let reply = |frame: Vec<u8>, full_input, code| Reply {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            full_input,
+            diagnostics: Vec::new(),
+            last_discarded: None,
+            stdout: frame,
+        };
+        assert_eq!(
+            preview_frame(reply(frame.clone(), true, 0)).unwrap().len(),
+            PREVIEW_BYTES
+        );
+        assert!(preview_frame(reply(frame.clone(), false, 0)).is_err());
+        assert!(preview_frame(reply(frame.clone(), true, 3)).is_err());
+        let mut extra = frame.clone();
+        extra.push(0);
+        assert!(preview_frame(reply(extra, true, 0)).is_err());
+        frame.pop();
+        assert!(preview_frame(reply(frame, true, 0)).is_err());
+    }
 
     #[test]
     fn rejects_incomplete_or_mismatched_replies() {
@@ -260,7 +397,8 @@ mod tests {
                 unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) },
                 1..=65536
             ));
-            let result = exchange(&mut child, &source, Instant::now() + TIMEOUT).unwrap();
+            let r = exchange(&mut child, &source, Instant::now() + TIMEOUT, 0).unwrap();
+            let result = verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded);
             assert!(
                 result.starts_with("Validation unavailable. compiler input incomplete"),
                 "{result}"

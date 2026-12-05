@@ -6,6 +6,7 @@
   makeDesktopItem,
   mesa,
   bubblewrap,
+  coreutils,
   renderer,
 }: let
   # Rune uses if-let guards, unavailable in the renderer's Rust 1.91 pin.
@@ -86,6 +87,8 @@ in
     install -Dm644 ${../desktop/companion/src/art/papertoy.svg} \
       "$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop.svg"
     symbolic="$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop-symbolic.svg"
+    # Keep the same dots, without the launcher tile. A panel that loads the
+    # SVG without recoloring gets white dots, just like the tray pixmap.
     sed '/id="launcher-background"/d' ${../desktop/companion/src/art/papertoy.svg} > "$symbolic"
     notices="$out/share/licenses/papertoy-desktop"
     install -Dm644 ${../LICENSE} "$notices/PaperToy-GPL-3.0.txt"
@@ -93,10 +96,12 @@ in
     substitute ${./validate-glsl.sh} "$out/libexec/validate-glsl" \
       --replace-fail '@shell@' '${stdenv.shell}' \
       --replace-fail '@bwrap@' '${lib.getExe bubblewrap}' \
+      --replace-fail '@readlink@' '${coreutils}/bin/readlink' \
       --replace-fail '@mesaVendor@' '${mesa}/share/glvnd/egl_vendor.d/50_mesa.json' \
       --replace-fail '@renderer@' '${renderer}/bin/papertoy'
     chmod +x "$out/libexec/validate-glsl"
     makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-desktop" \
+      --set PAPERTOY_PREVIEW_HELPER "$out/libexec/validate-glsl" \
       --add-flags "--validator $out/libexec/validate-glsl" \
       --add-flags '--renderer ${renderer}/bin/papertoy'
     substitute ${entry}/share/applications/io.github.bigFin.PapertoyDesktop.desktop \

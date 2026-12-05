@@ -10,6 +10,60 @@ fn seed(target: &str) -> String {
 }
 
 #[test]
+fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, seed("{policy = 'all'}")).unwrap();
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+    assert!(
+        c.work(Job(1, Action::Restore))
+            .unwrap()
+            .contains("Restored seed")
+    );
+    assert_eq!(
+        c.restored.take().unwrap().5,
+        Path::new("/missing/seed.glsl")
+    );
+    let apply = |brightness| {
+        Action::Apply(
+            ShaderSource::Confirmed,
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            brightness,
+        )
+    };
+    assert!(
+        c.work(Job(2, apply(50)))
+            .unwrap()
+            .contains("Confirmed seed")
+    );
+    let saved = store::load(&dir).unwrap().unwrap();
+    assert_eq!(saved.revision, 8);
+    assert_eq!(saved.profile.shader_path, "/missing/seed.glsl");
+    assert_eq!(saved.profile.shader_source, "seed");
+    assert_eq!(saved.profile.brightness, 50);
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
+    let changed = seed("{policy = 'all'}").replace("revision = 7", "revision = 9");
+    fs::write(&disk, &changed).unwrap();
+    assert!(
+        c.work(Job(3, apply(25)))
+            .unwrap_err()
+            .contains("saved wallpaper changed")
+    );
+    assert!(c.retry);
+    assert_eq!(fs::read_to_string(disk).unwrap(), changed);
+}
+
+#[test]
 fn restore_waits_for_ready_before_reporting_saved_gain_without_rewriting() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -86,7 +140,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
         jobs.send(Job(
             id,
             Action::Apply(
-                path.clone(),
+                ShaderSource::Library(path.clone()),
                 target,
                 prefs,
                 audio,
@@ -193,7 +247,7 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
     jobs.send(Job(
         10,
         Action::Apply(
-            path,
+            ShaderSource::Library(path),
             DisplayTarget::All,
             render,
             AudioMode::Off,

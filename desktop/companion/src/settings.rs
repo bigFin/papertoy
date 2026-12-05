@@ -1,9 +1,11 @@
 use crate::catalog::{Command, Listing};
-use crate::controller::{Action, Job, Playback, Report, name};
+use crate::controller::{Action, Job, Playback, Report, ShaderSource, name};
+use crate::live_preview::{Document, Generation};
+use crate::validator::{self, Request};
 use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 use std::{
     path::PathBuf,
     sync::{
@@ -26,6 +28,27 @@ impl StatusKind {
     }
     fn describes_playback(self) -> bool {
         matches!(self, Self::PlaybackPending | Self::PlaybackResult)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Page {
+    #[default]
+    Library,
+    Settings,
+}
+impl Page {
+    fn panel(self) -> El {
+        let (key, label) = match self {
+            Self::Library => ("library-page", "Library"),
+            Self::Settings => ("settings-page", "Settings"),
+        };
+        col()
+            .key(key)
+            .role("tabpanel")
+            .label(label)
+            .w_full()
+            .min_w(0.)
     }
 }
 
@@ -53,9 +76,22 @@ impl BrightnessDraft {
 
 #[derive(Default)]
 pub struct Settings {
+    pub(super) page: Page,
     pub(super) editor: crate::editor::Editor,
-    pub validator: Option<SyncSender<Arc<str>>>,
+    pub validator: Option<SyncSender<Request>>,
+    pub preview_enabled: bool,
+    pub live_preview: Option<crate::live_preview::Control>,
+    pub(super) live_generation: Option<Arc<Generation>>,
+    pub(super) still_only: bool,
+    pub(super) window_open: bool,
+    pub(super) preview_request: Option<Arc<PathBuf>>,
+    pub(super) still_attempt: Option<Arc<PathBuf>>,
+    pub(super) preview_image: Option<rune::Pixels>,
+    pub(super) preview_notice: String,
     pub(super) saved_shader_notice: String,
+    pub(super) copy_request: Option<Arc<PathBuf>>,
+    pub(super) copy_focus: bool,
+    pub(super) copy_notice: String,
     pub(super) preserve_empty_draft: bool,
     pub(super) brightness_open: bool,
     pub(super) brightness: BrightnessDraft,
@@ -72,6 +108,8 @@ pub struct Settings {
     pub library: PathBuf,
     pub folders: crate::folders::Folders,
     pub(super) draft: Option<PathBuf>,
+    pub(super) confirmed_shader: Option<PathBuf>,
+    pub(super) draft_explicit: bool,
     pub catalog_worker: Option<Sender<Command>>,
     pub worker: Option<SyncSender<Job>>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -95,14 +133,211 @@ impl Settings {
         if listing.epoch != self.folders.epoch || self.listing == listing {
             return false;
         }
-        if self.draft.is_none() && !self.preserve_empty_draft {
+        if self.draft.is_none() && self.confirmed_shader.is_none() && !self.preserve_empty_draft {
             self.draft = listing.picker_files().next().cloned();
         }
         self.listing = listing;
+        self.sync_editor(false);
+        if self.available().is_none() && self.live_generation.is_none() {
+            self.reset_preview();
+        }
+        self.sync_live_preview();
         true
     }
-    fn available(&self) -> Option<&PathBuf> {
-        self.draft.as_ref().filter(|p| {
+    pub fn reset_preview(&mut self) {
+        if let Some(live) = &self.live_preview {
+            live.set(None);
+        }
+        self.live_generation = None;
+        self.still_attempt = None;
+        self.preview_image = None;
+        self.preview_notice.clear();
+    }
+    pub fn preview_window_closed(&mut self) {
+        self.window_open = false;
+        self.copy_request = None;
+        self.copy_focus = false;
+        self.reset_preview();
+    }
+    pub(super) fn sync_editor(&mut self, focus: bool) {
+        if !self.window_open || self.page != Page::Library || self.folders.open {
+            return;
+        }
+        let available = self.available().cloned();
+        if self.editor.open {
+            if self.editor.dirty()
+                || !self.editor.is_copy()
+                || available
+                    .as_ref()
+                    .is_some_and(|path| self.editor.matches(path))
+            {
+                return;
+            }
+            self.editor = Default::default();
+        }
+        let Some(path) = available else {
+            self.copy_request = None;
+            self.copy_notice.clear();
+            return;
+        };
+        if self.copy_request.as_deref() == Some(&path) {
+            self.copy_focus |= focus;
+            return;
+        }
+        if self.catalog_worker.is_some() {
+            let path = Arc::new(path);
+            self.copy_request = Some(path.clone());
+            self.copy_focus = focus;
+            self.copy_notice = "Loading shader source…".into();
+            self.catalog_command(Command::EditCopy(path));
+        }
+    }
+    pub(super) fn choose_shader(&mut self, path: PathBuf) {
+        self.copy_request = None;
+        self.copy_notice.clear();
+        self.reset_preview();
+        self.draft = Some(path);
+        self.draft_explicit = true;
+        self.confirmed_shader = None;
+        self.editor = Default::default();
+        self.sync_editor(false);
+        self.sync_live_preview();
+    }
+    pub fn sync_live_preview(&mut self) {
+        let target = if !self.still_only && self.preview_visible() {
+            self.editor
+                .live_source(self.selected(), self.available())
+                .map(|(document, source)| (document, Some(source)))
+                .or_else(|| {
+                    self.available()
+                        .map(|path| (Document::Library(path.clone()), None))
+                })
+        } else {
+            None
+        };
+        let next = self.live_preview.as_ref().and_then(|live| live.set(target));
+        let unchanged = match (&self.live_generation, &next) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            let same_document = self
+                .live_generation
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(old, new)| old.document == new.document);
+            self.live_generation = next;
+            self.still_attempt = None;
+            if !same_document {
+                self.preview_image = None;
+            }
+            self.preview_notice = if same_document {
+                "Updating silent live preview…".into()
+            } else if self.live_generation.is_some() {
+                "Starting silent live preview…".into()
+            } else {
+                String::new()
+            };
+        }
+        self.sync_still_preview();
+    }
+    pub fn live_frame(
+        &mut self,
+        generation: Arc<Generation>,
+        frame: Result<Vec<u8>, String>,
+    ) -> bool {
+        if !self
+            .live_generation
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &generation))
+        {
+            return false;
+        }
+        match frame {
+            Ok(bytes) => {
+                const LIVE: &str = "Live preview · Silent; wallpaper unchanged.";
+                let rebuild = self.preview_image.is_none() || self.preview_notice != LIVE;
+                self.preview_image
+                    .get_or_insert_with(rune::Pixels::new)
+                    .set(validator::PREVIEW_WIDTH, validator::PREVIEW_HEIGHT, bytes);
+                if rebuild {
+                    self.preview_notice = LIVE.into();
+                }
+                rebuild
+            }
+            Err(message) => {
+                self.preview_notice = if self.preview_image.is_some() {
+                    format!("{message} Showing the previous frame.")
+                } else {
+                    message
+                };
+                true
+            }
+        }
+    }
+    fn preview_visible(&self) -> bool {
+        self.window_open && self.page == Page::Library && !self.folders.open
+    }
+    pub(super) fn sync_still_preview(&mut self) {
+        let target = (self.still_only && self.preview_enabled && self.preview_visible())
+            .then(|| self.available().cloned())
+            .flatten();
+        if self.still_attempt.as_deref() != target.as_ref() {
+            self.still_attempt = None;
+            self.preview_image = None;
+            self.preview_notice.clear();
+        }
+        if self.still_attempt.is_some() || self.preview_request.is_some() {
+            return;
+        }
+        let Some(path) = target.map(Arc::new) else {
+            return;
+        };
+        if self
+            .validator
+            .as_ref()
+            .is_some_and(|worker| worker.try_send(Request::Preview(path.clone())).is_ok())
+        {
+            self.preview_request = Some(path.clone());
+            self.still_attempt = Some(path);
+            self.preview_notice = "Rendering a silent preview…".into();
+        }
+    }
+    pub fn preview_finished(&mut self, path: Arc<PathBuf>, result: Result<Vec<u8>, String>) {
+        if !self
+            .preview_request
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &path))
+        {
+            return;
+        }
+        self.preview_request = None;
+        if !self
+            .still_attempt
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &path))
+        {
+            self.sync_still_preview();
+            return;
+        }
+        match result {
+            Ok(bytes) => {
+                self.preview_image = Some(rune::Pixels::from_rgba(
+                    validator::PREVIEW_WIDTH,
+                    validator::PREVIEW_HEIGHT,
+                    bytes,
+                ));
+                self.preview_notice = "Preview ready. Silent still; wallpaper unchanged.".into();
+            }
+            Err(message) => self.preview_notice = message,
+        }
+    }
+    pub(super) fn selected(&self) -> Option<&PathBuf> {
+        self.draft.as_ref().or(self.confirmed_shader.as_ref())
+    }
+    pub(super) fn available(&self) -> Option<&PathBuf> {
+        self.selected().filter(|p| {
             self.listing.epoch == self.folders.epoch && self.listing.files.binary_search(p).is_ok()
         })
     }
@@ -159,7 +394,7 @@ impl Settings {
         if let Some(brightness) = r.restored_brightness {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
         }
-        if let Some((target, prefs, audio, recipe, overrides)) = r.restored {
+        if let Some((target, prefs, audio, recipe, overrides, shader)) = r.restored {
             self.output = Some(target);
             self.display_draft = prefs.into();
             self.editing_overrides = false;
@@ -167,7 +402,14 @@ impl Settings {
             self.override_drafts = overrides.into_iter().map(|(n, p)| (n, p.into())).collect();
             self.audio = audio;
             self.recipe = recipe;
+            if !self.draft_explicit {
+                self.reset_preview();
+                self.draft = None;
+                self.confirmed_shader = Some(shader);
+            }
         }
+        self.sync_editor(false);
+        self.sync_live_preview();
         self.set_status(kind, r.text);
     }
     fn apply(&mut self, _: &mut Tx) {
@@ -175,7 +417,16 @@ impl Settings {
         if self.status_kind.pending() || self.generation == 0 || self.playback == Playback::Paused {
             return;
         }
-        let Some(path) = self.available() else {
+        if self.editor.open && self.editor.dirty() {
+            self.status("Save a copy and select it, or discard your edits before applying.".into());
+            return;
+        }
+        let shader = if self.confirmed_shader.is_some() {
+            Some(ShaderSource::Confirmed)
+        } else {
+            self.available().cloned().map(ShaderSource::Library)
+        };
+        let Some(shader) = shader else {
             return;
         };
         let Some(output) = &self.output else {
@@ -204,7 +455,7 @@ impl Settings {
         }
         match self.display_draft.preferences() {
             Ok(p) => self.send(Action::Apply(
-                path.clone(),
+                shader,
                 output.clone(),
                 p,
                 self.audio,
@@ -216,6 +467,9 @@ impl Settings {
         }
     }
     pub fn ready(&mut self) {
+        self.window_open = true;
+        self.sync_editor(false);
+        self.sync_live_preview();
         self.catalog_command(Command::Open);
         // Rune calls this again when a hidden window reopens. Bootstrap the
         // session once; only an explicit Retry should restore it afterward.
@@ -284,13 +538,79 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
         .child(recipes)
 }
 
+fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
+    // Give scroll panes an explicit viewport in zoomed points. Measuring a
+    // percentage-height root against its children can let the footer escape
+    // the viewport when system text size changes.
+    let window = col().key("settings").size(width, height).fill(k.c.page);
+    let tabs = SegmentedControl::new(
+        &["Library", "Settings"],
+        Some(usize::from(s.page == Page::Settings)),
+    )
+    .as_tabs()
+    .label("PaperToy pages")
+    .fit()
+    .controls(0, "library-page")
+    .controls(1, "settings-page")
+    .on_pick(|s: &mut Settings, index, _| {
+        s.page = if index == 0 {
+            Page::Library
+        } else {
+            Page::Settings
+        };
+        s.sync_editor(false);
+        s.sync_live_preview();
+    })
+    .build(k)
+    .key("main-tabs");
+    let toolbar = row()
+        .w_full()
+        .justify_between()
+        .gap(space::S2)
+        .flex_wrap()
+        .px(gutter)
+        .py(space::S2)
+        .fill(k.c.bg_base)
+        .border_sides([0., 0., 1., 0.], k.c.border_muted)
+        .child(tabs);
+    let label = match s.playback {
+        Playback::Running => "Pause wallpaper",
+        Playback::Paused => "Resume wallpaper",
+        Playback::Idle => return window.child(toolbar),
+    };
+    // One shared control stays mounted and focused while the worker replies.
+    let control = button(k, label, ButtonVariant::Neutral, |s, _| match s.playback {
+        Playback::Running => s.send(Action::Pause),
+        Playback::Paused => s.send(Action::Resume),
+        Playback::Idle => (),
+    })
+    .key("playback")
+    .on_focus_change(|s: &mut Settings, focused, _| {
+        s.playback_focused = focused;
+        if !focused && s.status_kind == StatusKind::PlaybackResult {
+            s.status_kind = StatusKind::Notice;
+        }
+    });
+    let control = if s.status_kind.describes_playback() {
+        // Keep the action and result in one utterance for screen readers.
+        control
+            .busy(s.status_kind.pending())
+            .label(format!("{label}. {}", s.status))
+    } else {
+        control
+    };
+    window.child(toolbar.child(control))
+}
+
+const COMPACT_WIDTH: f32 = 520.;
+const LIBRARY_SPLIT_WIDTH: f32 = 650.;
+
 pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     // Rune lays out the entire view in zoomed points, including Kit controls
     // and editable text. Output DPI is already accounted for by the host.
     cx.zoom(cx.system_text_scale());
     let (width, height) = cx.window_size();
-    let compact = width < 520. || height < 300.;
-    let split = width >= 740.;
+    let compact = width < COMPACT_WIDTH || height < 300.;
     let k = crate::appearance::kit(cx.system_dark(), cx.system_reduced_transparency());
     let caption = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_muted);
     let heading = |v: &str| {
@@ -299,14 +619,26 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .font(k.ty.body_medium)
             .color(k.c.text_base)
     };
-    let gutter = if width >= 520. { space::S6 } else { space::S3 };
-    if s.editor.open {
-        return crate::editor::view(s, k, gutter);
+    let gutter = if width >= COMPACT_WIDTH {
+        space::S6
+    } else {
+        space::S3
+    };
+    let window = shell(s, k, gutter, width, height);
+    if s.page == Page::Library && s.folders.open {
+        return window.child(
+            s.page
+                .panel()
+                .grow(1.)
+                .min_h(0.)
+                .child(crate::folders::view(s, k, gutter).grow(1.).min_h(0.)),
+        );
     }
-    if s.folders.open {
-        return crate::folders::view(s, k, gutter);
-    }
-    let mut library = col()
+    let library_header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
         .gap(space::S2)
         .child(
             text("Shader library")
@@ -314,37 +646,67 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .font(type_::TITLE)
                 .color(k.c.text_base),
         )
-        .child(caption(
-            "Choose a shader. Your wallpaper stays as it is until you apply.",
-        ));
+        .children(s.live_preview.is_some().then(|| {
+            Button::new("Live preview")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Large)
+                .pressed(!s.still_only)
+                .on_press(|s: &mut Settings| {
+                    s.still_only = !s.still_only;
+                    s.sync_live_preview();
+                })
+                .build(k)
+                .key("Live preview")
+                .press_on_return()
+        }));
+    let mut library = col().gap(space::S2).child(library_header).child(caption(
+        "Choose a shader. Your wallpaper stays as it is until you apply.",
+    ));
     if !s.listing.unavailable.is_empty() {
         library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
     }
-    let preview = s.tidelines_still.as_ref().filter(|_| {
-        s.available()
-            .is_some_and(|path| s.listing.tidelines.contains(path))
+    let bundled_preview = s.tidelines_still.as_ref().filter(|_| {
+        !s.live_generation
+            .as_ref()
+            .is_some_and(|generation| generation.document == Document::New)
+            && s.available()
+                .is_some_and(|path| s.listing.tidelines.contains(path))
     });
-    if let Some(still) = preview {
-        // Give the uncropped picture room on wide layouts, but leave the
-        // draft, footer and library choices usable with enlarged text.
-        library = library.child(
+    let preview = s.preview_image.as_ref().or(bundled_preview);
+    let wide_library = width >= LIBRARY_SPLIT_WIDTH;
+    let mut viewport = col()
+        .min_w(0.)
+        .gap(space::S1)
+        .child(heading("Shader preview"));
+    viewport = if let Some(still) = preview {
+        viewport
+            .child(
+                rune::el()
+                    .w_full()
+                    .max_w(384.)
+                    .aspect_ratio(16. / 9.)
+                    .pixels_fit(still, rune::SurfaceFit::Fit),
+            )
+            .children((s.preview_image.is_none()).then(|| {
+                caption("Tidelines · Silent still. Brightness and playback effects not shown.")
+            }))
+    } else {
+        viewport.child(
             col()
-                .gap(space::S1)
                 .w_full()
-                .child(
-                    rune::el()
-                        .w_full()
-                        .max_w((height * 0.45).min(384.))
-                        .aspect_ratio(16. / 9.)
-                        .pixels_fit(still, rune::SurfaceFit::Fit),
-                )
-                .child(caption(
-                    "Tidelines · Silent still. Brightness and playback effects not shown.",
-                )),
-        );
+                .max_w(384.)
+                .aspect_ratio(16. / 9.)
+                .fill(k.c.bg_base)
+                .padding(space::S3)
+                .child(caption("Select a shader to preview it here.")),
+        )
+    };
+    if !s.preview_notice.is_empty() {
+        viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
+    let mut shader_list = col().min_w(0.).gap(space::S1);
     if s.listing.files.is_empty() {
-        library = library.child(
+        shader_list = shader_list.child(
             text(format!(
                 "Add .glsl files to {}. They will appear here.{}",
                 s.library.display(),
@@ -360,9 +722,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         );
     }
     for path in s.listing.picker_files() {
-        let selected = s.draft.as_ref() == Some(path);
+        let selected = s.draft.as_ref().or(s.confirmed_shader.as_ref()) == Some(path);
         let chosen = path.clone();
-        library = library.child(
+        shader_list = shader_list.child(
             Button::new(
                 s.listing
                     .labels
@@ -377,7 +739,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 ButtonVariant::GhostMuted
             })
             .pressed(selected)
-            .on_press(move |s: &mut Settings| s.draft = Some(chosen.clone()))
+            .on_press_tx(move |s: &mut Settings, tx| {
+                crate::editor::select(s, tx, chosen.clone());
+            })
             .build(k)
             .w_full()
             .justify_start()
@@ -385,23 +749,75 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .press_on_return(),
         );
     }
-    library = library.child(button(k, "New Shader", ButtonVariant::Neutral, |s, tx| {
-        s.saved_shader_notice.clear();
-        s.editor.open = true;
-        tx.focus("shader-name", true);
-    }));
-    if !s.saved_shader_notice.is_empty() {
-        library = library.child(caption(&s.saved_shader_notice).live_region(LiveRegion::Polite));
+    // Bound the list even with many watched shaders. The preview and editor
+    // stay reachable without scrolling past every file.
+    let shader_list = col()
+        .min_w(0.)
+        .max_h(260.)
+        .scroll(ScrollSpec::default())
+        .child(shader_list.w_full());
+    library = library.child(if wide_library {
+        row()
+            .w_full()
+            .items_start()
+            .gap(space::S3)
+            .child(shader_list.grow(1.))
+            .child(viewport.grow(1.))
+    } else {
+        col()
+            .w_full()
+            .gap(space::S3)
+            .child(shader_list.w_full())
+            .child(viewport.w_full())
+    });
+    let mut library_actions = row().gap(space::S2).flex_wrap();
+    if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
+        library_actions =
+            library_actions.child(button(k, "New Shader", ButtonVariant::Neutral, |s, tx| {
+                s.copy_request = None;
+                s.copy_notice.clear();
+                s.saved_shader_notice.clear();
+                s.editor.begin_new(s.selected().cloned());
+                s.sync_live_preview();
+                tx.focus("shader-name", true);
+                tx.scroll_into_view("shader-name");
+            }));
     }
-    library = library.child(button(
+    if s.available().is_some() {
+        if !s.editor.open || (s.editor.is_copy() && !s.editor.dirty()) {
+            library_actions =
+                library_actions.child(button(k, "Edit a copy", ButtonVariant::Neutral, |s, tx| {
+                    if s.editor.open {
+                        tx.focus("shader-source", true);
+                        tx.scroll_into_view("shader-source");
+                    } else {
+                        s.sync_editor(true);
+                    }
+                }));
+        }
+    }
+    library_actions = library_actions.child(button(
         k,
         "Manage folders",
         ButtonVariant::Neutral,
         |s, tx| {
+            s.copy_request = None;
+            s.copy_notice.clear();
             s.folders.open = true;
+            s.sync_live_preview();
             tx.focus("choose-folder", true);
         },
     ));
+    library = library.child(library_actions);
+    if !s.copy_notice.is_empty() {
+        library = library.child(caption(&s.copy_notice).live_region(LiveRegion::Polite));
+    }
+    if !s.saved_shader_notice.is_empty() {
+        library = library.child(caption(&s.saved_shader_notice).live_region(LiveRegion::Polite));
+    }
+    if s.editor.open {
+        library = library.child(crate::editor::view(s, k));
+    }
     let mut brightness = col().w_full().gap(space::S1).child(
         button(k, "Wallpaper brightness", ButtonVariant::Neutral, |s, _| {
             s.brightness_open = !s.brightness_open
@@ -443,40 +859,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .map(String::as_str)
                 .unwrap_or_else(|| name(p))
         })
+        .or_else(|| s.confirmed_shader.as_deref().map(name))
         .unwrap_or("None");
-    let mut behavior = row().gap(space::S2).flex_wrap();
-    if s.playback != Playback::Idle {
-        // This is one control. Keep it mounted while the worker replies;
-        // send() ignores a second activation while the request is pending.
-        let label = if s.playback == Playback::Running {
-            "Pause wallpaper"
-        } else {
-            "Resume wallpaper"
-        };
-        let playback = button(k, label, ButtonVariant::Neutral, |s, _| match s.playback {
-            Playback::Running => s.send(Action::Pause),
-            Playback::Paused => s.send(Action::Resume),
-            Playback::Idle => (),
-        })
-        .key("playback")
-        .on_focus_change(|s: &mut Settings, focused, _| {
-            s.playback_focused = focused;
-            if !focused && s.status_kind == StatusKind::PlaybackResult {
-                s.status_kind = StatusKind::Notice;
-            }
-        });
-        behavior = behavior.child(if s.status_kind.describes_playback() {
-            // Readers re-present a renamed focused button and can cancel a
-            // simultaneous live message, or skip its changed description.
-            // Keep the visible action first and its feedback in one utterance.
-            playback
-                .busy(s.status_kind.pending())
-                .label(format!("{label}. {}", s.status))
-        } else {
-            playback
-        });
-    }
-    behavior = behavior.child(button(
+    let login_control = button(
         k,
         if s.login.enabled {
             "Disable login restore"
@@ -491,14 +876,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .map(str::to_owned)
                 .unwrap_or_else(|e| format!("Login restore: {e}"));
         },
-    ));
+    );
     let mut actions = row().gap(space::S2).flex_wrap();
     if s.playback != Playback::Paused {
         actions = actions.child(
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Large)
-                .disabled(s.available().is_none())
+                .disabled(s.available().is_none() && s.confirmed_shader.is_none())
                 .on_press_tx(Settings::apply)
                 .build(k)
                 .key("Apply wallpaper")
@@ -531,19 +916,21 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(brightness)
         .child(section().child(heading("Audio")).child(audio_controls(s, k))
             .child(caption("System playback uses output audio, never a microphone. Capture may be unavailable.")))
-        .child(section().child(heading("Playback and startup")).child(behavior)
+        .child(section().child(heading("Startup")).child(login_control)
             .child(text(&s.login_notice).wrap().live_region(LiveRegion::Polite).font(k.ty.ui).color(k.c.text_base)));
-    let library = library.px(gutter).py(space::S3).fill(k.c.bg_deep);
-    let editor = if split {
-        row()
-            .w_full()
-            .items_stretch()
-            .child(library.w(248.))
-            .child(options)
+    let content = if s.page == Page::Library {
+        library.w_full().min_w(0.).px(gutter).py(space::S3)
     } else {
-        col().w_full().child(library.w_full()).child(options)
+        options.w_full()
     };
-    let scroll = || col().grow(1.).min_h(0.).scroll(ScrollSpec::default());
+    let scroll = || {
+        s.page
+            .panel()
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec::default())
+            .child(content)
+    };
     let target = s.output.as_ref().map_or("None", DisplayTarget::label);
     let mut draft = col()
         .gap(space::S1)
@@ -562,6 +949,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             "Cannot read {} from the library. Restore the file, add its folder again, or choose another shader to apply.",
             missing.display()
         )));
+    }
+    if s.confirmed_shader.is_some() {
+        draft = draft.child(caption(
+            "Using the saved shader. Choose a shader in Library to switch.",
+        ));
     }
     let current = col()
         .gap(space::S1)
@@ -589,7 +981,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .font(k.ty.ui)
                 .color(k.c.text_base),
         );
-    let summary = if width >= 520. {
+    let summary = if width >= COMPACT_WIDTH {
         row()
             .w_full()
             .gap(space::S6)
@@ -611,10 +1003,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .child(window_actions);
     // When text or the window leaves too little headroom, scroll the whole
     // page, including Apply, so a tall summary cannot cover a focused field.
-    let window = col().key("settings").w_full().h_full().fill(k.c.page);
-    if compact && preview.is_some() && height >= 260. {
+    if compact && s.page == Page::Library && preview.is_some() && height >= 260. {
         // At enlarged text sizes scroll the tall summary, not the action row.
-        window.child(scroll().child(editor).child(footer)).child(
+        window.child(scroll().child(footer)).child(
             controls
                 .px(gutter)
                 .py(space::S2)
@@ -622,17 +1013,160 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .border_sides([1., 0., 0., 0.], k.c.border_muted),
         )
     } else if compact {
-        window.child(scroll().child(editor).child(footer.child(controls)))
+        window.child(scroll().child(footer.child(controls)))
     } else {
-        window
-            .child(scroll().child(editor))
-            .child(footer.child(controls))
+        window.child(scroll()).child(footer.child(controls))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_editor_loads_only_the_current_selection() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Settings {
+            catalog_worker: Some(tx),
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into(), "/B.glsl".into()],
+            ..Default::default()
+        }));
+        let Command::EditCopy(old) = rx.try_recv().unwrap() else {
+            panic!("expected the automatic source request")
+        };
+        s.choose_shader("/B.glsl".into());
+        let Command::EditCopy(current) = rx.try_recv().unwrap() else {
+            panic!("expected the source request for the new selection")
+        };
+        crate::editor::open_copy(&mut s, &mut Tx::default(), old, Ok("old source".into()));
+        assert!(!s.editor.open);
+        crate::editor::open_copy(
+            &mut s,
+            &mut Tx::default(),
+            current,
+            Ok("current source".into()),
+        );
+        assert!(s.editor.matches(&"/B.glsl".into()));
+        assert!(!s.editor.dirty());
+    }
+
+    #[test]
+    fn preview_completion_after_selection_changes_cannot_update_the_new_shader() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            validator: Some(tx),
+            preview_enabled: true,
+            still_only: true,
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into(), "/B.glsl".into()],
+            ..Default::default()
+        }));
+        let Request::Preview(old) = rx.try_recv().unwrap() else {
+            panic!("expected preview")
+        };
+        assert_eq!(old.as_path(), std::path::Path::new("/A.glsl"));
+        s.choose_shader("/B.glsl".into());
+        assert!(rx.try_recv().is_err(), "old preview is still in flight");
+        s.preview_finished(old, Err("late reply".into()));
+        assert!(s.preview_image.is_none() && !s.preview_notice.contains("late reply"));
+        assert!(
+            matches!(rx.try_recv(), Ok(Request::Preview(path)) if path.as_path() == std::path::Path::new("/B.glsl"))
+        );
+    }
+
+    #[test]
+    fn live_default_switches_to_still_and_ignores_a_reply_after_turning_back_on() {
+        let (control, _wake) = crate::live_preview::Control::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            live_preview: Some(control),
+            validator: Some(tx),
+            preview_enabled: true,
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        assert!(s.live_generation.is_some());
+        assert!(rx.try_recv().is_err());
+
+        s.still_only = true;
+        s.sync_live_preview();
+        assert!(s.live_generation.is_none());
+        let Request::Preview(still) = rx.try_recv().unwrap() else {
+            panic!("turning off live did not request a still")
+        };
+
+        s.still_only = false;
+        s.sync_live_preview();
+        s.preview_finished(still, Err("old still".into()));
+        assert!(s.live_generation.is_some());
+        assert!(!s.preview_notice.contains("old still"));
+    }
+
+    #[test]
+    fn restored_shader_replaces_the_automatic_library_pick() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(tx),
+            generation: 1,
+            ..Default::default()
+        };
+        let listing = Arc::new(Listing {
+            files: vec!["/A.glsl".into(), "/B.glsl".into()],
+            ..Default::default()
+        });
+        s.refresh(listing);
+        assert_eq!(s.draft.as_deref(), Some(std::path::Path::new("/A.glsl")));
+        s.report(Report {
+            id: 1,
+            text: "Restored B".into(),
+            restored: Some((
+                DisplayTarget::All,
+                Default::default(),
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                "/B.glsl".into(),
+            )),
+            restored_brightness: Some(100),
+            retry: false,
+            playback: Playback::Running,
+        });
+        s.brightness = BrightnessDraft(rune::TextEdit::new("50"));
+        s.apply(&mut Tx::default());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job(2, Action::Apply(ShaderSource::Confirmed, .., 50)))
+        ));
+    }
+
+    #[test]
+    fn apply_does_not_start_a_wallpaper_while_paused() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(tx),
+            generation: 1,
+            playback: Playback::Paused,
+            output: Some(DisplayTarget::All),
+            confirmed_shader: Some("/saved.glsl".into()),
+            ..Default::default()
+        };
+        s.apply(&mut Tx::default());
+        assert!(rx.try_recv().is_err());
+        s.playback = Playback::Running;
+        s.apply(&mut Tx::default());
+        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(..)))));
+    }
+
     #[test]
     fn missing_draft_cannot_submit_or_be_replaced_by_a_new_index() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -657,7 +1191,7 @@ mod tests {
         s.refresh(listing(&["/amber", "/cyan"]));
         s.apply(&mut Tx::default());
         assert!(
-            matches!(rx.try_recv(), Ok(Job(2, Action::Apply(p, ..))) if p == std::path::Path::new("/cyan"))
+            matches!(rx.try_recv(), Ok(Job(2, Action::Apply(ShaderSource::Library(p), ..))) if p == std::path::Path::new("/cyan"))
         );
     }
     #[test]
@@ -698,7 +1232,7 @@ mod tests {
             ..Settings::default()
         };
         s.send(Action::Apply(
-            "/first".into(),
+            ShaderSource::Library("/first".into()),
             DisplayTarget::Named("A".into()),
             Default::default(),
             AudioMode::Off,
@@ -709,7 +1243,7 @@ mod tests {
         s.draft = Some("/second".into());
         s.send(Action::Retry);
         assert!(
-            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(p,_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,100))) if p==std::path::Path::new("/first"))
+            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,100))) if p==std::path::Path::new("/first"))
         );
         assert!(rx.try_recv().is_err());
         s.report(Report {

@@ -1654,8 +1654,13 @@ test "a list allocation failure consumes only this output global's attempt" {
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
     // A separate, exact invocation, before managed pipes, audio or Wayland.
-    if (std.os.argv.len == 2 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), "--validate-glsl"))
-        return @import("validator.zig").run();
+    if (std.os.argv.len == 2) {
+        const arg = std.mem.span(std.os.argv[1]);
+        if (std.mem.eql(u8, arg, "--validate-glsl")) return @import("validator.zig").run(.validate);
+        if (std.mem.eql(u8, arg, "--preview-glsl")) return @import("validator.zig").run(.preview);
+        if (std.mem.eql(u8, arg, "--preview-live-glsl")) return @import("validator.zig").run(.live);
+        if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return @import("validator.zig").run(.live_gpu);
+    }
 
     const options = zig_args.parseForCurrentProcess(Options, allocator, .{ .forward = handleArgsError }) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),

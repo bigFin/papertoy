@@ -17,13 +17,18 @@ use std::sync::{
 };
 use std::time::Duration;
 
+pub enum ShaderSource {
+    Library(PathBuf),
+    Confirmed,
+}
+
 pub enum Action {
     Restore,
     LoginRestore,
     Pause,
     Resume,
     Apply(
-        PathBuf,
+        ShaderSource,
         DisplayTarget,
         RenderPreferences,
         AudioMode,
@@ -47,6 +52,7 @@ type RestoredDraft = (
     AudioMode,
     AudioRecipe,
     OutputOverrides,
+    PathBuf,
 );
 pub struct Report {
     pub id: u64,
@@ -170,6 +176,7 @@ impl Controller {
                 saved.profile.audio,
                 saved.profile.recipe,
                 saved.profile.overrides.clone(),
+                PathBuf::from(&saved.profile.shader_path),
             )
         });
         self.submit(
@@ -206,7 +213,7 @@ impl Controller {
                     self.restore(id, false, true)
                 }
             }
-            Action::Apply(path, output, render, audio, recipe, overrides, brightness) => {
+            Action::Apply(shader, output, render, audio, recipe, overrides, brightness) => {
                 self.paused = false;
                 if self.recovery {
                     return Err("Profile needs recovery. Inspect the file, then Retry.".into());
@@ -218,15 +225,35 @@ impl Controller {
                 store::validate_brightness(brightness)?;
                 render.validate()?;
                 store::validate_overrides(&overrides)?;
-                let source = wire::read_source(&path).map_err(|e| {
-                    format!(
-                        "Cannot read {}: {e}. Check the file and apply again.",
-                        path.display()
-                    )
-                })?;
+                let (shader_path, shader_source) = match shader {
+                    ShaderSource::Library(path) => {
+                        let source = wire::read_source(&path).map_err(|e| {
+                            format!(
+                                "Cannot read {}: {e}. Check the file and apply again.",
+                                path.display()
+                            )
+                        })?;
+                        (
+                            path.to_str().ok_or("Shader path must be UTF-8")?.into(),
+                            source,
+                        )
+                    }
+                    ShaderSource::Confirmed => {
+                        let saved = store::load(&self.dir).map_err(|e| {
+                            self.retry = true;
+                            format!("Cannot load the confirmed shader: {e}. Retry to reload the profile.")
+                        })?;
+                        let Some(saved) = saved.filter(|p| Some(p.revision) == self.revision)
+                        else {
+                            self.retry = true;
+                            return Err("The saved wallpaper changed. Retry to reload it before applying settings.".into());
+                        };
+                        (saved.profile.shader_path, saved.profile.shader_source)
+                    }
+                };
                 let profile = ConfirmedProfile {
-                    shader_path: path.to_str().ok_or("Shader path must be UTF-8")?.into(),
-                    shader_source: source,
+                    shader_path,
+                    shader_source,
                     selected_output: output,
                     brightness,
                     audio,

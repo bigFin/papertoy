@@ -117,6 +117,8 @@ def dump(bus, ref):
             29: "label",
             39: "panel",
             43: "button",
+            37: "page tab",
+            38: "page tab list",
             49: "scroll pane",
             54: "status bar",
             61: "text",

@@ -12,16 +12,23 @@ p.add_argument('evidence', type=Path)
 a = p.parse_args()
 a.evidence.mkdir(parents=True, exist_ok=False)
 good = (Path(__file__).resolve().parents[1]/'desktop/companion/src/new-shader.glsl').read_bytes()
-for label, source, code in [('good', good, 0), ('bad', good.replace(b'0.6', b'unknownColor'), 2)]:
+for label, source, code in [('good', good, 0), ('bad', good.replace(b'0.6', b'unknownColor'), 2),
+                            ('preview', good, 0)]:
+    mode = 'preview' if label == 'preview' else 'validate'
     trace = a.evidence/(label+'.trace')
     result = subprocess.run(['strace','-f','-qq','-s','256','-e','trace=connect,openat,execve',
-                             '-o', trace, a.helper.resolve(),'--validate-glsl'], input=source,
+                              '-o', trace, a.helper.resolve(),f'--{mode}-glsl'], input=source,
                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8)
     (a.evidence/(label+'.stderr')).write_bytes(result.stderr)
     rows = trace.read_text().splitlines()
     connects = [x for x in rows if 'connect(' in x]
     devices = [x for x in rows if re.search(r'openat\(.*"/dev/(?:snd|dri|nvidia)',x)]
-    assert result.returncode == code and b'papertoy-validate/1: llvmpipe' in result.stderr and not result.stdout, result.stderr
+    assert result.returncode == code and f'papertoy-{mode}/1: llvmpipe'.encode() in result.stderr, result.stderr
+    if mode == 'preview':
+        header = b'papertoy-preview/1 384 216 rgba8\n'
+        assert result.stdout.startswith(header) and len(result.stdout) == len(header) + 384 * 216 * 4
+    else:
+        assert not result.stdout
     # glibc can check for the absent name-service socket. Reject all other
     # connection attempts, and require Mesa's render-device probe to fail.
     nscd_probes = [x for x in connects if re.fullmatch(

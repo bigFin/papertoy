@@ -347,9 +347,6 @@ pub const Shader = struct {
 
     /// Render the shader to the currently bound framebuffer.
     pub fn render(self: *Shader, snapshot: AudioSnapshot) !void {
-        self.program.use();
-        gl.uniform1f(self.opacity_uniform, self.opacity);
-
         if (self.frame == 0) {
             self.first_rendered = try std.time.Instant.now();
             self.last_rendered = self.first_rendered;
@@ -377,6 +374,22 @@ pub const Shader = struct {
             self.uniforms.data.time = base_total_time;
             self.uniforms.data.time_delta = base_delta_time;
         }
+        self.draw(audio_uniforms);
+        self.last_rendered = now;
+        self.frame += 1;
+    }
+
+    /// Draw one silent frame without a wall clock or playback state.
+    pub fn renderStill(self: *Shader, time: f32) void {
+        self.uniforms.data.time = time;
+        self.uniforms.data.time_delta = 0;
+        self.uniforms.data.frame = 0;
+        self.draw(AudioUniformPayload.fromSnapshot(.{}));
+    }
+
+    fn draw(self: *Shader, audio_uniforms: AudioUniformPayload) void {
+        self.program.use();
+        gl.uniform1f(self.opacity_uniform, self.opacity);
         const visual_uniforms = AudioVisualUniforms.fromPayload(audio_uniforms, self.visual_modulation);
         self.uniforms.data.audio_bands = audio_uniforms.bands;
         self.uniforms.data.audio_state = audio_uniforms.state;
@@ -384,9 +397,6 @@ pub const Shader = struct {
         self.uniforms.data.audio_visual_fx = visual_uniforms.fx;
         self.uniforms.data.audio_visual_style = visual_uniforms.style;
         self.uniforms.bind();
-
-        self.last_rendered = now;
-        self.frame += 1;
 
         gl.drawElements(.triangles, SCREEN_INDICES.len, .unsigned_byte, 0);
     }

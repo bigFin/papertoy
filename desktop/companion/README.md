@@ -8,11 +8,31 @@ On a compositor without wallpaper layer-shell, the Settings window still opens, 
 
 ## Creating a shader
 
+In **Library**, the preview sits beside the shader list on wide windows and
+below it on narrow ones. The selected shader’s code opens below the library
+controls. **Edit a copy** jumps to the source field. **Save a copy** writes a
+new file to the default library without modifying the original or applying
+the copy. If you try to switch shaders with unsaved edits, PaperToy asks
+before discarding them.
+
+**Live preview** is on by default in the packaged app. It follows your
+selection and stops when you leave Library or hide the window.
+When you edit the shader, it previews the unsaved source after you stop typing
+briefly. If compilation fails, it keeps the last frame from that shader.
+The silent preview can run up to 60 frames per second with a supported GPU.
+Without an eligible render device it uses a slower software preview. It
+doesn't use your display settings or change the running wallpaper.
+
+Turn off **Live preview** at the top of Library to show a still instead.
+Each selection renders a silent 384×216 frame of the file at a fixed shader
+time of 0.75 seconds. Neither preview uses your display settings, starts audio
+capture, or changes the running wallpaper.
+
 Choose **New Shader** to start with a working amber template. Enter a file name without an extension, then edit the GLSL source. Tab and Shift+Tab move into and out of the code editor. **Save** creates a new `.glsl` in the default library (or `--shader-dir`), not in another watched folder. It never overwrites an existing file. The new row appears without selecting it or changing the wallpaper. Select it yourself and use **Apply wallpaper** when ready.
 
 Edits stay in memory until you save or explicitly discard them. **Validate** checks the current GLSL without a file name, Save or Apply. It reports the compiler backend, keeps driver diagnostics, and distinguishes invalid GLSL from a missing or stalled compiler. Editing the source clears the old result. A successful compile and link does not promise the same result on your wallpaper driver. If Save fails, change the name or fix the folder permissions and try again. Editing existing files is not supported.
 
-The validation worker gives each compile four seconds from when it starts the helper, not from the button press. A request can wait behind a previous compile. The desktop package fixes the helper to a separate process using pinned Mesa software rendering and Bubblewrap namespaces with no session sockets, GPU or sound devices, or user files mounted. Namespace or EGL failures do not fall back to Wayland. From an unpackaged build, `--validator PATH` selects a helper. Supplying `--validator` twice is an error. Without that option the companion invokes its renderer with `--validate-glsl`. That direct invocation is **not** a sandbox. The CLI reads up to 1 MiB from stdin; exits are 0 (valid), 2 (fragment compile or program link error), 3 (unavailable), and 4 (oversized input).
+The validation worker gives each compile four seconds from when it starts the helper, not from the button press. A request can wait behind a previous compile. The packaged helper uses Bubblewrap namespaces with no session sockets, sound devices, or user files mounted. Validation and still preview use pinned Mesa software rendering, without access to GPU devices. Hardware live preview gives its separate helper access to one render node and that GPU's device metadata. Namespace or EGL failures do not fall back to Wayland. From an unpackaged build, `--validator PATH` selects a helper. Supplying `--validator` twice is an error. Without that option the companion invokes its renderer with `--validate-glsl`. That direct invocation is **not** a sandbox. The CLI reads up to 1 MiB from stdin; exits are 0 (valid), 2 (fragment compile or program link error), 3 (unavailable), and 4 (oversized input).
 
 ## Building the companion from source
 
@@ -22,7 +42,7 @@ The validation worker gives each compile four seconds from when it starts the he
 
 ## Pause and login restore
 
-- **Pause wallpaper** stops this controller's wallpaper surfaces and recorder. It does not freeze the process or change the shader, profile, or draft. **Resume wallpaper** starts from the confirmed profile on disk, not the draft or the original shader file; shader time restarts. Both controls are in Settings and in the tray when available. Closing or reopening Settings does not resume a paused wallpaper. **Quit Papertoy Desktop** stops the owned wallpaper and controller, without changing the login preference.
+- **Pause wallpaper** stops this controller's wallpaper surfaces and recorder without changing the shader, profile, or draft. **Resume wallpaper** starts from the confirmed profile on disk, not the draft or the original shader file; shader time restarts. The same control is at the top of the window on every page, and the tray offers a shortcut when available. Closing or reopening Settings does not resume a paused wallpaper. **Quit Papertoy Desktop** stops the owned wallpaper and controller, without changing the login preference.
 - **Enable login restore** is an explicit opt-in. It creates `$XDG_CONFIG_HOME/autostart/io.github.bigFin.PapertoyDesktop.desktop` (`~/.config/autostart/…` by default). It does not launch a session or change the wallpaper when clicked. This requires the desktop package installed in a stable profile: its `share` directory must be in the XDG application search path, with the matching `bin/papertoy-desktop` in that prefix. A store-only `nix run` is not a stable login command. A conflicting custom entry is not overwritten.
 - An XDG-autostart-capable desktop runs the installed profile's `bin/papertoy-desktop` with **`--background`**. The entry keeps the profile symlink path rather than pinning the current store generation. It restores saved source, display and audio preferences without opening Settings or taking focus. Desktops that do not process XDG autostart entries need their own equivalent session-start rule; do not enable both mechanisms. A second background invocation leaves an existing session alone, including a paused session. A normal launcher invocation opens Settings on that controller.
 - A missing or damaged profile leaves the controller idle: no wallpaper, capture, profile rewrite or focus change. Open **Papertoy Settings** to see why. If there is no usable Wayland session, the command exits with a diagnostic. On Wayland without wallpaper layer-shell support, Settings remains usable and explains the renderer failure.
@@ -61,6 +81,7 @@ A native regression fixture, `tests/desktop-audio-recipe.py`, takes the same arg
 
 ## Apply and recovery
 
+- After launch restores a wallpaper, applying display, brightness, or audio changes keeps the saved shader, even if its original file changed or is missing. Choose a shader in **Library** to apply the current bytes from a file instead.
 - Selecting a file edits only the draft. Apply snapshots its source once (regular file, UTF-8, 1 MiB maximum). A single worker owns the renderer and revision token; the Rune thread can change the draft or hide Settings without blocking. A second Apply during an active request is ignored. An old UI result or wire ID cannot confirm a different request.
 - Cold start passes a private temporary copy to one owned child and waits for READY. A subsequent shader-only Apply with the same output, render preferences and audio mode sends the snapshot over the child's stdin and waits for SWAPPED. Only then can the worker atomically save that snapshot through `../profile-store` and send FINALIZE. Rejection leaves the previous process, wallpaper and profile alone. A successful EGL swap is **not** proof of physical presentation.
 - If saving fails before rename, a running trial gets ROLLBACK. A conflicting writer's file is reloaded and its revision shown; replacing it needs a fresh Apply. An uncertain post-rename directory sync stops the trial child, reports the visible revision without claiming durability, and offers Retry to restore rather than write again.

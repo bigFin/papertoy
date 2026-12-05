@@ -61,7 +61,8 @@ def test(d, stack, profile):
     cli = Path('bin/papertoy-desktop')
     validator = Path('libexec/validate-glsl')
     icon = Path('share/icons/hicolor/scalable/apps') / (APP + '.svg')
-    symbolic = icon.with_name(APP + '-symbolic.svg')
+    symbolic_name = APP + '-symbolic'
+    symbolic = icon.with_name(symbolic_name + '.svg')
     root = Path(__file__).resolve().parents[1]
     notices = Path('share/licenses/papertoy-desktop')
     expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
@@ -135,6 +136,8 @@ PanelWindow {
         until('empty private tray', lambda: items() == [])
     lib = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
     lib.mkdir(parents=True)
+    cyan = (S['SPIKE'] / 'shaders/Cyan field.glsl').read_bytes()
+    (lib / 'Cyan.glsl').write_bytes(cyan)
     shader = lib / 'Magenta.glsl'
     shader.write_bytes((S['SPIKE'] / 'shaders/Magenta field.glsl').read_bytes())
     saved = d.config / 'papertoy/launcher.toml'
@@ -166,10 +169,12 @@ PanelWindow {
         receipt(d, label, controller=pid, executable=os.readlink(f'/proc/{pid}/exe'),
                 argv=list(map(os.fsdecode, args)), path=str(empty), app_id=APP)
         return pid
+    exe = a.renderer.with_name('.papertoy-wrapped')
+    def wallpaper_children(owner):
+        return [p for p in direct(owner) if Path(f'/proc/{p}/exe').resolve() == exe]
     def renderer(owner, mode):
-        exe = a.renderer.with_name('.papertoy-wrapped')
         def sample():
-            matches = [p for p in direct(owner) if Path(f'/proc/{p}/exe').resolve() == exe]
+            matches = wallpaper_children(owner)
             require(len(matches) <= 1, 'duplicate renderers')
             if matches:
                 p, = matches
@@ -207,14 +212,16 @@ PanelWindow {
         owner = launch('fresh')
         pids.append(owner)
         S['status'](d, 'idle', 'Choose a shader')
-        require(not direct(owner), 'fresh launch started a child')
+        require(not wallpaper_children(owner) and not saved.exists(),
+                'fresh Library started or saved a wallpaper')
         if a.with_tray:
             (item,) = until('one registered item', lambda: rows if len(rows := items() or []) == 1 else None)
             svc, _, obj = item.partition('/')
             sni = (*bus, 'get-property', svc, '/' + (obj or 'StatusNotifierItem'), 'org.kde.StatusNotifierItem')
             name = json.loads(d.run(*sni, 'IconName'))['data']
             (width, height, argb), = json.loads(d.run(*sni, 'IconPixmap'))['data']
-            require(name == '' and (width, height) == (24, 24) and len(argb) == 24 * 24 * 4,
+            require(name == '' and (width, height) == (24, 24)
+                    and len(argb) == 24 * 24 * 4,
                     'tray must publish pixels without asking the panel to look up an icon name')
             pixels = {tuple(argb[i:i + 4]) for i in range(0, len(argb), 4)}
             require(argb[0] == 0 and any(a >= 220 for a, _, _, _ in pixels)
@@ -233,7 +240,9 @@ PanelWindow {
                 finally:
                     (d.logs / 'quickshell-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
-            receipt(d, 'branded tray icon', width=width, height=height, uses_theme_name=bool(name))
+            receipt(d, 'branded tray icon', width=width, height=height, icon_name=name)
+        F['push'](d, 'choose-magenta', 'Magenta')
+        F['push'](d, 'settings-tab', 'Settings')
         F['push'](d, 'target', F['PEER'])
         F['push'](d, 'apply-off', 'Apply wallpaper')
         F['pixels'](d, 'off-frame', F['PEER'], F['COLORS']['Magenta'])
@@ -258,6 +267,23 @@ PanelWindow {
         pids.extend([owner, child])
         F['pixels'](d, 'restore-frame', F['PEER'], F['COLORS']['Magenta'])
         require(saved.read_bytes() == raw, 'restore rewrote the profile')
+        # No Library choice during this launch: a display-only Apply must not
+        # use Cyan (the first file) or re-read the now-edited Magenta on disk.
+        shader.write_bytes(cyan)
+        F['push'](d, 'restored-settings-tab', 'Settings')
+        F['push'](d, 'all-after-restore', 'All Displays')
+        F['push'](d, 'apply-display-only', 'Apply wallpaper')
+        S['status'](d, 'confirmed-saved-shader', 'Confirmed Magenta on All Displays')
+        F['pixels'](d, 'display-only-frame', F['PEER'], F['COLORS']['Magenta'])
+        before = tomllib.loads(raw.decode())
+        raw = saved.read_bytes()
+        after = tomllib.loads(raw.decode())
+        before['revision'] += 1
+        before['last_confirmed']['selected_output'] = {'policy': 'all'}
+        require(after == before and shader.read_bytes() == cyan,
+                'settings-only Apply did not preserve the saved shader snapshot')
+        (child,) = direct(owner)
+        pids.append(child)
         quit(owner, child)
     if a.with_tray:
         until('item removed', lambda: items() == [])
