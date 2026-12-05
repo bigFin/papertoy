@@ -83,6 +83,9 @@ in
   } ''
     mkdir -p "$out/bin" "$out/share/applications"
     mkdir -p "$out/libexec"
+    notices="$out/share/licenses/papertoy-desktop"
+    install -Dm644 ${../LICENSE} "$notices/PaperToy-GPL-3.0.txt"
+    install -m644 ${../desktop/companion/notices}/* "$notices/"
     substitute ${./validate-glsl.sh} "$out/libexec/validate-glsl" \
       --replace-fail '@shell@' '${stdenv.shell}' \
       --replace-fail '@bwrap@' '${lib.getExe bubblewrap}' \

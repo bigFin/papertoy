@@ -60,16 +60,23 @@ def test(d, stack, profile):
     entry = Path('share/applications') / (APP + '.desktop')
     cli = Path('bin/papertoy-desktop')
     validator = Path('libexec/validate-glsl')
+    root = Path(__file__).resolve().parents[1]
+    notices = Path('share/licenses/papertoy-desktop')
+    expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
+    expected_notices[notices / 'PaperToy-GPL-3.0.txt'] = root / 'LICENSE'
+    installed = (entry, cli, validator, *expected_notices)
     nix = shutil.which('nix')
     def profile_cmd(*words):
         cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]
         return sp.run(cmd, check=True, text=True, capture_output=True, timeout=45).stdout
     profile_cmd('add', a.package)
-    require(all((profile / path).resolve() == (a.package / path) for path in (entry, cli, validator)),
+    require(all((profile / path).resolve() == (a.package / path) for path in installed),
             'profile did not install the candidate files')
+    require(all((profile / path).read_bytes() == source.read_bytes()
+                for path, source in expected_notices.items()), 'packaged notices differ from their sources')
     require(os.access(profile / validator, os.X_OK), 'packaged shader validator is not executable')
     files = sorted(p.relative_to(a.package) for p in a.package.rglob('*') if not p.is_dir())
-    require(files == sorted([entry, cli, validator]), f'unexpected package files, autostart or services: {files}')
+    require(files == sorted(installed), f'unexpected package files, autostart or services: {files}')
     def manifest():
         return json.loads(profile_cmd('list', '--json'))
     receipt(d, 'temp profile installed', manifest=manifest(), files=list(map(str, files)),
@@ -198,7 +205,7 @@ def test(d, stack, profile):
         until('item removed', lambda: items() == [])
     require(not (d.config / 'autostart').exists(), 'unexpected autostart')
     profile_cmd('remove', a.package)
-    require(not any((profile / path).exists() for path in (entry, cli, validator)) and not manifest()['elements'],
+    require(not any((profile / path).exists() for path in installed) and not manifest()['elements'],
             'profile removal left the package installed')
     require(saved.read_bytes() == raw and shader.exists(), 'removal damaged user files')
     receipt(d, 'temp profile removed', manifest=manifest(), shader=str(shader), profile_sha256=hashlib.sha256(raw).hexdigest())
