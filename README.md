@@ -10,8 +10,12 @@ running a wlroots-compatible Wayland compositor.
 ![Papertoy Settings in Osaka Jade Transparent, with the Pipes wallpaper visible through the window](docs/images/papertoy-desktop.png)
 
 **Papertoy Desktop:** the optional Wayland settings app and tray. Browse your
-shader library, validate GLSL, and choose what runs on each display. The
-screenshot shows the bundled **Pipes** wallpaper running behind Settings.
+shader library, preview shaders live or as a silent still without changing
+your wallpaper, edit a copy, and choose what runs on each display. The
+screenshot shows **Pipes** running behind Settings in Osaka Jade Transparent.
+
+[Library and preview pane](docs/images/papertoy-library.png) ·
+[Inline shader copy editor](docs/images/papertoy-editor.png)
 
 https://github.com/user-attachments/assets/8d6ae569-8fed-4ae5-aa11-4a3db6d13167
 
