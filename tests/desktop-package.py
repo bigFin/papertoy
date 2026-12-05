@@ -187,9 +187,10 @@ def test(d, stack, profile):
             require(not name and (width, height) == (24, 24) and len(argb) == 24 * 24 * 4,
                     'missing branded tray pixmap or icon theme would override it')
             pixels = {tuple(argb[i:i + 4]) for i in range(0, len(argb), 4)}
-            tips = {(255, 146, 210, 202), (255, 101, 200, 170), (255, 249, 166, 105)}
-            require(argb[0] == 0 and tips <= pixels,
-                    'tray pixmap is missing the transparent margin or flow field colors')
+            require(argb[:4] == [255, 0, 0, 0]
+                    and any(r >= 220 for _, r, _, _ in pixels)
+                    and all(a == 255 and r == g == b for a, r, g, b in pixels),
+                    'tray pixmap is missing the bright dots or opaque black background')
             (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             receipt(d, 'branded tray icon', width=width, height=height, uses_theme_name=bool(name))
         F['push'](d, 'target', F['PEER'])
