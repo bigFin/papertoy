@@ -65,17 +65,17 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn embedded_icon_has_a_transparent_margin_and_branded_colors() {
+    fn embedded_icon_has_bright_dots_on_opaque_black() {
         let icon = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png")).unwrap();
         assert_eq!((icon.width(), icon.height()), (24, 24));
         let pixels = icon.into_raw();
-        assert_eq!(pixels[3], 0);
-        for color in [
-            [0x92, 0xd2, 0xca, 255],
-            [0x65, 0xc8, 0xaa, 255],
-            [0xf9, 0xa6, 0x69, 255],
-        ] {
-            assert!(pixels.chunks_exact(4).any(|pixel| pixel == color));
-        }
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+        // At 24 px, antialiasing can leave even the brightest dot below 255.
+        assert!(pixels.chunks_exact(4).any(|p| p[0] >= 220));
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
+        );
     }
 }

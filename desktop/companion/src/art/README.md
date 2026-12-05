@@ -12,9 +12,10 @@ Only these exact shader bytes identify this still. If the example changes, gener
 
 ## PaperToy app and tray icon
 
-`papertoy.svg` is an original pixel-art flow field on a 24×24 grid. The desktop package installs the
-SVG for app menus. The tray sends a 24×24 PNG raster directly so it also works
-without an installed icon theme. Regenerate it from this directory:
+`papertoy.svg` is Afterframe: a white dot-matrix triangle with smaller dots
+trailing behind it on pure black. The desktop package installs the SVG for
+app menus. The tray sends a 24×24 PNG raster directly so it also works without
+an installed icon theme. Regenerate it from this directory:
 
 ```sh
 rsvg-convert --width 24 --height 24 --output papertoy-tray.png papertoy.svg
