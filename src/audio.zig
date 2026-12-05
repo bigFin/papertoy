@@ -86,7 +86,28 @@ pub const Config = struct {
 pub const CaptureMode = enum {
     sink,
     source,
+
+    fn matches(self: CaptureMode, class: []const u8) bool {
+        return switch (self) {
+            .sink => std.mem.eql(u8, class, "Audio/Sink") or std.mem.eql(u8, class, "Audio/Sink/Virtual"),
+            .source => std.mem.eql(u8, class, "Audio/Source") or std.mem.eql(u8, class, "Audio/Source/Virtual"),
+        };
+    }
 };
+
+// WirePlumber checks target direction for names, but not numeric serials.
+// Never give the recorder a number, a pw-cat auto target, or empty input.
+fn usableNodeName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, "auto") or !std.mem.eql(u8, name, std.mem.trim(u8, name, " \t\r\n"))) return false;
+    _ = std.fmt.parseFloat(f64, name) catch return true;
+    return false;
+}
+
+test "recorder targets cannot request auto routing or bypass name-based direction checks" {
+    for ([_][]const u8{ "", "auto", "0", "-1", "+12", "0x2a", "1.0", "1e2", " 123" }) |name|
+        try std.testing.expect(!usableNodeName(name));
+    try std.testing.expect(usableNodeName("alsa_output.card.analog-stereo"));
+}
 
 const target_refresh_interval_ns = 2 * std.time.ns_per_s;
 const failure_retry_interval_ns = 10 * std.time.ns_per_s;
@@ -334,6 +355,7 @@ pub const AudioAnalyzer = struct {
     requested_target: ?[]const u8 = null,
     capture_mode: CaptureMode = .sink,
     active_target: ?[]u8 = null,
+    serial_pin_name: ?[]u8 = null,
     next_refresh_ns: u64 = 0,
     backend: ?CaptureBackend = null,
 
@@ -353,11 +375,8 @@ pub const AudioAnalyzer = struct {
     }
 
     pub fn deinit(self: *AudioAnalyzer) void {
-        self.stopBackend();
-        if (self.active_target) |target| {
-            self.allocator.free(target);
-            self.active_target = null;
-        }
+        self.clearBackend();
+        if (self.serial_pin_name) |name| self.allocator.free(name);
     }
 
     pub fn update(self: *AudioAnalyzer) void {
@@ -389,28 +408,25 @@ pub const AudioAnalyzer = struct {
         if (!self.enabled) return;
 
         const now_ns = nowNs() catch return;
+        if (!force and now_ns < self.next_refresh_ns) return;
         const backend_dead = self.backend == null or self.backendTerminated();
-        if (!force and !backend_dead and now_ns < self.next_refresh_ns) return;
         self.next_refresh_ns = now_ns + target_refresh_interval_ns;
 
-        const target = if (self.requested_target) |manual_target|
-            self.allocator.dupe(u8, manual_target) catch return
+        const target = (if (self.requested_target) |manual_target|
+            self.resolvePinnedTarget(manual_target)
         else
-            self.resolveDefaultTarget() catch |err| {
-                self.next_refresh_ns = now_ns + failure_retry_interval_ns;
-                std.log.warn("failed to resolve default audio target via wpctl: {s}; continuing with inactive audio inputs", .{resolveTargetErrorMessage(err)});
-                return;
-            };
+            self.resolveDefaultTarget()) catch |err| {
+            self.clearBackend();
+            self.next_refresh_ns = now_ns + failure_retry_interval_ns;
+            std.log.warn("failed to resolve {s} audio target: {s}; continuing with inactive audio inputs", .{ self.requested_target orelse "default", resolveTargetErrorMessage(err) });
+            return;
+        };
         defer self.allocator.free(target);
 
         const target_changed = self.active_target == null or !std.mem.eql(u8, self.active_target.?, target);
         if (!backend_dead and !target_changed) return;
 
-        self.stopBackend();
-        if (self.active_target) |active_target| {
-            self.allocator.free(active_target);
-            self.active_target = null;
-        }
+        self.clearBackend();
 
         self.active_target = self.allocator.dupe(u8, target) catch return;
         if (self.requested_target) |_| {
@@ -434,13 +450,12 @@ pub const AudioAnalyzer = struct {
         errdefer self.allocator.destroy(shared);
         shared.* = .{};
 
-        const target_object_property = try std.fmt.allocPrint(self.allocator, "target.object={s}", .{target});
-        defer self.allocator.free(target_object_property);
-
         const argv = [_][]const u8{
             "pw-record",
+            "--target",
+            target,
             "-P",
-            target_object_property,
+            "node.dont-fallback=true node.dont-move=true node.dont-reconnect=true",
             "-P",
             switch (self.capture_mode) {
                 .sink => "stream.capture.sink=true",
@@ -479,13 +494,15 @@ pub const AudioAnalyzer = struct {
         };
     }
 
-    fn stopBackend(self: *AudioAnalyzer) void {
+    fn clearBackend(self: *AudioAnalyzer) void {
         if (self.backend) |*backend| {
             _ = backend.child.kill() catch {};
             backend.thread.join();
             self.allocator.destroy(backend.shared);
             self.backend = null;
         }
+        if (self.active_target) |target| self.allocator.free(target);
+        self.active_target = null;
     }
 
     fn backendTerminated(self: *const AudioAnalyzer) bool {
@@ -493,6 +510,50 @@ pub const AudioAnalyzer = struct {
         backend.shared.mutex.lock();
         defer backend.shared.mutex.unlock();
         return backend.shared.terminated;
+    }
+
+    fn resolvePinnedTarget(self: *AudioAnalyzer, pin: []const u8) ![]u8 {
+        // wpctl inspect accepts numeric *global IDs*, not node names or serials.
+        // Query Node objects only; compare the pin as data, never as a pattern.
+        const result = try std.process.Child.run(.{
+            .allocator = self.allocator,
+            .argv = &.{ "pw-dump", "Node" },
+            .max_output_bytes = 16 * 1024 * 1024,
+        });
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
+        if (result.term != .Exited or result.term.Exited != 0) return error.PipeWireQueryFailed;
+
+        const Props = struct { @"node.name": []const u8 = "", @"media.class": []const u8 = "", @"object.serial": ?u64 = null, @"object.path": []const u8 = "" };
+        const Node = struct { type: []const u8, info: struct { props: Props } };
+        const nodes = try std.json.parseFromSlice([]Node, self.allocator, result.stdout, .{ .ignore_unknown_fields = true });
+        defer nodes.deinit();
+        const serial = std.fmt.parseUnsigned(u64, pin, 10) catch null;
+        var found: ?[]const u8 = null;
+        for (nodes.value) |node| {
+            const p = node.info.props;
+            if (!std.mem.eql(u8, node.type, "PipeWire:Interface:Node")) continue;
+            const matches_pin = if (serial != null) serial == p.@"object.serial" else std.mem.eql(u8, pin, p.@"node.name");
+            if (!matches_pin) continue;
+            if (found != null or !self.capture_mode.matches(p.@"media.class") or !usableNodeName(p.@"node.name")) return error.InvalidAudioTarget;
+            found = p.@"node.name";
+        }
+        const name = found orelse return error.PinnedAudioTargetNotFound;
+        // WirePlumber also matches object.path. The resolved name, even from a
+        // unique serial, must identify a single node when passed to pw-record.
+        var matching_names: usize = 0;
+        for (nodes.value) |node| {
+            const p = node.info.props;
+            if (std.mem.eql(u8, p.@"node.name", name) or std.mem.eql(u8, p.@"object.path", name)) matching_names += 1;
+        }
+        if (matching_names != 1) return error.InvalidAudioTarget;
+        if (serial != null) {
+            // A restarted server may issue the old serial to a different device.
+            if (self.serial_pin_name) |old| {
+                if (!std.mem.eql(u8, old, name)) return error.InvalidAudioTarget;
+            } else self.serial_pin_name = try self.allocator.dupe(u8, name);
+        }
+        return self.allocator.dupe(u8, name);
     }
 
     fn resolveDefaultTarget(self: *AudioAnalyzer) ![]u8 {
@@ -513,16 +574,19 @@ pub const AudioAnalyzer = struct {
             else => return error.WpctlFailed,
         }
 
+        var name: ?[]const u8 = null;
+        var class: ?[]const u8 = null;
         var lines = std.mem.splitScalar(u8, result.stdout, '\n');
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (!std.mem.startsWith(u8, trimmed, "* node.name = \"")) continue;
-
-            const value = trimmed["* node.name = \"".len..];
-            const end = std.mem.indexOfScalar(u8, value, '"') orelse continue;
-            return self.allocator.dupe(u8, value[0..end]);
+            inline for (.{ "* node.name = \"", "* media.class = \"" }, .{ &name, &class }) |prefix, out| {
+                if (trimmed.len > prefix.len and std.mem.startsWith(u8, trimmed, prefix) and trimmed[trimmed.len - 1] == '"') out.* = trimmed[prefix.len .. trimmed.len - 1];
+            }
         }
-
+        if (name) |target| {
+            if (!self.capture_mode.matches(class orelse "") or !usableNodeName(target)) return error.InvalidAudioTarget;
+            return self.allocator.dupe(u8, target);
+        }
         return switch (self.capture_mode) {
             .sink => error.DefaultAudioSinkNotFound,
             .source => error.DefaultAudioSourceNotFound,
@@ -574,7 +638,9 @@ pub const AudioAnalyzer = struct {
 
 fn resolveTargetErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
-        error.FileNotFound => "wpctl was not found in PATH",
+        error.FileNotFound => "audio target resolver (wpctl for defaults, pw-dump for pins) was not found in PATH",
+        error.PinnedAudioTargetNotFound => "pinned audio node is missing",
+        error.InvalidAudioTarget => "target is ambiguous, unsafe, or has the wrong device class",
         error.WpctlFailed => "wpctl inspect failed for the default audio node",
         error.DefaultAudioSinkNotFound => "wpctl did not report a default audio sink node.name",
         error.DefaultAudioSourceNotFound => "wpctl did not report a default audio source node.name",
@@ -592,7 +658,7 @@ fn pipeWireStartErrorMessage(err: anyerror) []const u8 {
 }
 
 test "audio backend error messages name missing commands" {
-    try std.testing.expectEqualStrings("wpctl was not found in PATH", resolveTargetErrorMessage(error.FileNotFound));
+    try std.testing.expect(std.mem.indexOf(u8, resolveTargetErrorMessage(error.FileNotFound), "wpctl") != null);
     try std.testing.expectEqualStrings("pw-record was not found in PATH", pipeWireStartErrorMessage(error.FileNotFound));
     try std.testing.expectEqualStrings("CustomFailure", pipeWireStartErrorMessage(error.CustomFailure));
 }

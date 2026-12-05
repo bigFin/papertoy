@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Renderer audio privacy gate. Usage: python3 tests/audio-privacy.py EXE [--egl-vendor JSON].
+
+Needs headless Sway/grim, PipeWire CLI, SPA audiotestsrc, WirePlumber's policy
+profile and stdbuf. No bus, hardware discovery, default-device setters or desktop
+services. Evidence includes continuous graph events (not just graph snapshots).
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import select
+import shutil
+import signal
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+S = runpy.run_path(str(Path(__file__).with_name('output-reconnect.py')))
+until, Failure = S['until'], S['Failure']
+A, B, MIC, SPARE = 'privacy-sink-a', 'privacy-sink-b', 'privacy-source', 'privacy-source-b'
+OUTPUT = 'id=HEADLESS-1,resolution=160x90,frame-rate=10'
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def device(d, name, cls, priority=100):
+    factory = 'support.null-audio-sink' if cls == 'Sink' else 'audiotestsrc'
+    d.run('pw-cli', 'create-node', 'adapter', f'{{ factory.name = {factory} node.name = {name} '
+          f'media.class = Audio/{cls} priority.session = {priority} audio.position = [ FL FR ] object.linger = true }}')
+
+
+def devices(d):
+    return {p['node.name']: (x['id'], p['object.serial'], p['media.class'])
+            for x in json.loads(d.run('pw-dump', 'Node')) for p in [x['info']['props']]
+            if p.get('media.class', '').startswith(('Audio/Sink', 'Audio/Source'))}
+
+
+def default_is(d, cls, name):
+    return f'node.name = "{name}"'.encode() in d.run('wpctl', 'inspect', f'@DEFAULT_AUDIO_{cls.upper()}@', check=False)
+
+
+def private_audio(d, stack, suffix=''):
+    stack.enter_context(d.process('pipewire' + suffix, 'pipewire'))
+    until('private PipeWire socket', lambda: (d.runtime / 'pipewire-0').is_socket())
+    stack.enter_context(d.process('wireplumber' + suffix, 'wireplumber', '-p', 'policy'))
+    device(d, A, 'Sink', 900)
+    device(d, B, 'Sink', 100)
+    device(d, MIC, 'Source', 900)
+    device(d, SPARE, 'Source', 100)
+    until('private default endpoints', lambda: default_is(d, 'Sink', A) and default_is(d, 'Source', MIC))
+    actual = devices(d)
+    require({k: v[2] for k, v in actual.items()} == {A: 'Audio/Sink', B: 'Audio/Sink', MIC: 'Audio/Source',
+                                                      SPARE: 'Audio/Source'}, f'unexpected audio devices: {actual}')
+    return actual
+
+
+@contextlib.contextmanager
+def watch(d, label, allowed=(), silent=False, playback_edges=()):
+    """Subscribe before launch; fence both subscriptions with a new port/node after cleanup."""
+    nodes, links = [d.logs / (label + ext + '.log') for ext in ('-nodes', '-links')]
+    with d.process(label + '-nodes', 'stdbuf', '-oL', 'pw-mon', '-N', '-a'), \
+            d.process(label + '-links', 'stdbuf', '-oL', 'pw-link', '-lom'):
+        until('graph subscriptions', lambda: MIC in nodes.read_text() and SPARE + ':capture_' in links.read_text())
+        yield
+        fence = 'privacy-event-fence-' + label
+        device(d, fence, 'Sink', 1)
+        try:
+            until('ordered graph event fence', lambda: fence in nodes.read_text() and fence + ':monitor_' in links.read_text())
+        finally:
+            d.run('pw-cli', 'destroy', str(devices(d)[fence][0]))
+        if silent:
+            require('media.class = "Stream/Input/Audio"' not in nodes.read_text(), label + ': record stream opened')
+        # This private graph has no other clients making links. Check every added
+        # edge, including temporary ones that disappeared before a snapshot.
+        last, edges = None, set()
+        for line in links.read_text().splitlines():
+            if line.startswith(('+', '*', '-')) and not line[1:].startswith(' '):
+                last = line[1:]
+            if re.match(r'^\+\s+\|-> ', line):
+                edges.add((last, line.split('|-> ', 1)[1]))
+        expected = {(f'{endpoint}_{ch}', 'pw-record:input_' + ch) for endpoint in allowed for ch in ('FL', 'FR')}
+        expected.update(playback_edges)
+        require(edges == expected, f'{label}: observed {sorted(edges)}, expected {sorted(expected)}')
+        print(f'PASS {label}: {sorted(edges)}' + ('; no record node' if silent else ''), flush=True)
+
+
+def linked(d, endpoint):
+    def both():
+        text = d.run('pw-link', '-lo').decode()
+        return all(re.search(rf'^{endpoint}_{ch}\n\s+\|-> pw-record:input_{ch}$', text, re.M) for ch in ('FL', 'FR'))
+    until('stereo links from ' + endpoint, both, timeout=18)
+
+
+@contextlib.contextmanager
+def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
+    env = {**d.env, **(extra or {}), 'WAYLAND_DEBUG': 'client'}
+    if managed:
+        env['PAPERTOY_MANAGED'] = '1'
+    if d.args.egl_vendor:
+        env['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(d.args.egl_vendor)
+    log = d.logs / (label + '.log')
+    with log.open('wb') as err:
+        target = ['--all-displays', '--resolution', '160x90', '--frame-rate', '10'] if all_displays else ['--output', OUTPUT]
+        p = sp.Popen([d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
+                     stdout=sp.PIPE, stderr=err, start_new_session=True)
+        assert p.stdin is not None and p.stdout is not None
+        try:
+            d.children[label] = p
+            def painting():
+                d.check()
+                return b'.attach(wl_buffer' in log.read_bytes()
+            until(label + ' attaches a buffer', painting)
+            if managed:
+                require(select.select([p.stdout], [], [], 3)[0] and p.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, 0x80, 0, 0),
+                        'expected managed READY')
+            yield p
+            d.check()
+        finally:
+            d.children.pop(label)
+            p.stdin.close()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=2)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                p.wait(timeout=2)
+                p.stdout.close()
+
+
+def all_displays_audio(d, shader):
+    endpoint = A + ':monitor'
+    def recorder(renderer_pid):
+        graph = {n['id']: n for n in json.loads(d.run('pw-dump'))}
+        streams = [n['info']['props'] for n in graph.values()
+                   if n.get('info', {}).get('props', {}).get('media.class') == 'Stream/Input/Audio']
+        require(len(streams) == 1, f'expected one recording stream, found {streams}')
+        stream = streams[0]
+        pid = int(graph[int(stream['client.id'])]['info']['props']['pipewire.sec.pid'])
+        parent = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
+        require(parent == renderer_pid, f'recorder {pid} is not owned by {renderer_pid}')
+        return pid, stream['object.serial']
+
+    with watch(d, 'all-off', silent=True), renderer(d, 'all-off', ['--no-audio', shader], managed=True, all_displays=True):
+        pass  # READY required; continuous graph watch fenced after teardown.
+    with watch(d, 'all-playback', [endpoint]), renderer(d, 'all-playback', ['--audio-reactive', shader], managed=True, all_displays=True) as proc:
+        linked(d, endpoint)
+        old = recorder(proc.pid)
+        require((d.logs / 'all-playback.log').read_text().count('.get_layer_surface(') == 2, 'expected two output layers')
+        assert proc.stdin is not None and proc.stdout is not None
+        for op, data, reply in ((1, b'void mainImage(out vec4 c,in vec2 p){c=vec4(0,1,1,1);}\n', 0x81), (2, b'', 0x82)):
+            proc.stdin.write(struct.pack('>2sBBQI', b'PT', 1, op, 1, len(data)) + data)
+            proc.stdin.flush()
+            require(select.select([proc.stdout], [], [], 4)[0] and proc.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, reply, 1, 0), 'missing group reply')
+            require(recorder(proc.pid) == old, 'transaction replaced or duplicated the recording stream')
+        print(f'PASS All Displays: two layers, renderer {proc.pid}, one recorder PID/serial {old} across Apply and Finalize', flush=True)
+
+
+def run(d):
+    shader = d.root / 'quiet.glsl'
+    shader.write_text('void mainImage(out vec4 c, in vec2 uv) { c=vec4(1,0,1,1); }\n')
+    def monitor(name):
+        return name + ':monitor'
+
+    def capture(name):
+        return name + ':capture'
+    play = ['--audio-reactive']
+    with contextlib.ExitStack() as app, contextlib.ExitStack() as audio:
+        endpoints = private_audio(d, audio)
+        def quiet(label, args, **opts):
+            with watch(d, label, silent=True), renderer(d, label, args, **opts):
+                time.sleep(.5)
+        quiet('missing-pin', [*play, '--audio-target', 'absent-sink', shader])
+        quiet('wrong-class-pin', [*play, '--audio-target', str(endpoints[MIC][1]), shader])
+        quiet('demo-off', ['--demo', '--no-audio', '--audio-overlay'])
+        pipeline = d.root / 'source.toml'
+        pipeline.write_text(f'[[passes]]\nkind = base\npath = "{shader}"\n[audio]\nenabled = true\ncapture = source\n')
+        quiet('pipeline-off', ['--pipeline', pipeline, '--no-audio'])
+        quiet('managed-default', [shader], managed=True)
+        quiet('managed-off', ['--no-audio', *play, shader], managed=True)
+        all_displays_audio(d, shader)
+        with watch(d, 'managed-source-rejected', silent=True):
+            rejected = sp.run([d.args.binary, '--output', OUTPUT, *play, '--audio-capture', 'source', shader],
+                              cwd=d.cwd, env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
+            require(rejected.returncode == 1 and b'managed mode requires' in rejected.stderr,
+                    'managed source was not rejected')
+        helpers = d.root / 'helpers'
+        helpers.mkdir()
+        (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))
+        quiet('missing-recorder', [*play, shader], extra={'PATH': str(helpers)})
+        require(b'pw-record was not found' in (d.logs / 'missing-recorder.log').read_bytes(), 'missing-recorder not exercised; use a non-audio-wrapper binary')
+        with watch(d, 'demo-default', [monitor(A)]), renderer(d, 'demo-default', ['--demo']):
+            linked(d, monitor(A))
+        with watch(d, 'managed-playback', [monitor(A)]), renderer(d, 'managed-playback', [*play, shader], managed=True):
+            linked(d, monitor(A))
+        # Remove the pinned device while its alternative is healthy; never set a default.
+        for label, name, mode, endpoint, pin in [('pinned-sink', B, 'sink', monitor(B), str(endpoints[B][1])),
+                                                ('pinned-source', MIC, 'source', capture(MIC), MIC)]:
+            with watch(d, label, [endpoint]), renderer(d, label, [*play, '--audio-target', pin, '--audio-capture', mode, shader]):
+                linked(d, endpoint)
+                d.run('pw-cli', 'destroy', str(devices(d)[name][0]))
+                time.sleep(2.5)  # Cover at least one normal analyzer refresh.
+            device(d, name, mode.capitalize(), 900 if name == MIC else 100)
+        with watch(d, 'default-change', [monitor(A), monitor(B)]), renderer(d, 'default-change', [*play, shader]):
+            linked(d, monitor(A))
+            d.run('pw-cli', 'destroy', str(devices(d)[A][0]))
+            until('remaining sink becomes default', lambda: default_is(d, 'Sink', B))
+            linked(d, monitor(B))
+        d.run('pw-cli', 'destroy', str(devices(d)[B][0]))
+        require(set(devices(d)) == {MIC, SPARE}, 'expected only synthetic sources to remain')
+        quiet('no-sink', [*play, shader])
+        device(d, A, 'Sink', 900)
+        until('private sink restored', lambda: default_is(d, 'Sink', A))
+        with watch(d, 'backend-before-outage', [monitor(A)]):
+            app.enter_context(renderer(d, 'backend-restart', [*play, shader]))
+            linked(d, monitor(A))
+        audio.close()
+        require(not (d.runtime / 'pipewire-0').exists(), 'private PipeWire socket survived shutdown')
+        until('same renderer observes backend outage', lambda: b'failed to resolve' in (d.logs / 'backend-restart.log').read_bytes())
+        # The same live renderer retries after the server returns; no session bus.
+        with contextlib.ExitStack() as audio:
+            private_audio(d, audio, '-restarted')
+            with watch(d, 'backend-recovery', [monitor(A)]):
+                linked(d, monitor(A))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('binary', type=lambda s: Path(s).resolve(strict=True))
+    ap.add_argument('--egl-vendor', type=lambda s: Path(s).resolve(strict=True))
+    ap.add_argument('--evidence', type=Path)
+    args = ap.parse_args()
+    logs = args.evidence or Path(tempfile.mkdtemp(prefix='privacy-'))
+    if args.evidence:
+        logs.mkdir(parents=True, exist_ok=False)
+    print('Evidence:', logs, '\nRenderer:', args.binary, hashlib.sha256(args.binary.read_bytes()).hexdigest(), flush=True)
+    with tempfile.TemporaryDirectory(prefix='pt-') as tmp, contextlib.ExitStack() as stack:
+        d = S['Desktop'](Path(tmp), logs, args)
+        S['start_sway'](d, stack)
+        conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
+        conf.parent.mkdir(parents=True)
+        conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
+        run(d)
+    S['smoke']['checkpoint']()
+    print('PASS audio privacy; private runtime removed', flush=True)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, S['smoke']['interrupt'])
+    try:
+        main()
+    except (Failure, OSError, sp.SubprocessError) as exc:
+        sys.exit(f'FAIL: {exc}')

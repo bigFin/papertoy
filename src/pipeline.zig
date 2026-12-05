@@ -12,18 +12,20 @@ pub const PipelineConfig = pipeline_config.PipelineConfig;
 
 pub const PipelineRunner = struct {
     base_pass: *shader.Shader,
+    gain: f32,
     post_passes: ?[]postprocess.PostProcessPass = null,
     post_pass_count: usize = 0,
     post_program: ?postprocess.PostProcessProgram = null,
     render_targets: ?[]postprocess.RenderTarget = null,
     render_target_count: usize = 0,
 
-    pub fn create(allocator: Allocator, config: PipelineConfig, opacity: f32) !PipelineRunner {
+    pub fn create(allocator: Allocator, config: PipelineConfig, opacity: f32, gain: f32) !PipelineRunner {
         const passes = try config.activePasses();
 
         const base_config = passes[0];
         if (base_config.kind != .base) return error.InvalidPipelineValue;
         var self = PipelineRunner{
+            .gain = gain,
             .base_pass = try shader.Shader.create(
                 allocator,
                 base_config.source orelse return error.InvalidPipelineValue,
@@ -105,8 +107,23 @@ pub const PipelineRunner = struct {
         }
     }
 
+    // The last draw writes RGB * gain and the shader's unchanged alpha.
+    // No extra texture, draw or shader wrapper; leave intermediate targets alone.
+    fn beginFinalDraw(self: *const PipelineRunner) void {
+        if (self.gain == 1) return;
+        gl.binding.blendColor(self.gain, self.gain, self.gain, 1);
+        gl.blendFuncSeparate(.constant_color, .zero, .one, .zero);
+        gl.binding.enable(gl.binding.BLEND);
+    }
+
+    fn endFinalDraw(self: *const PipelineRunner) void {
+        if (self.gain != 1) gl.binding.disable(gl.binding.BLEND);
+    }
+
     pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot) !void {
         if (self.post_pass_count == 0) {
+            self.beginFinalDraw();
+            defer self.endFinalDraw();
             try self.base_pass.render(snapshot);
             return;
         }
@@ -131,6 +148,8 @@ pub const PipelineRunner = struct {
                 continue;
             }
 
+            self.beginFinalDraw();
+            defer self.endFinalDraw();
             try pass.render(post_program, targets[input_index].texture, snapshot);
         }
     }
