@@ -82,7 +82,7 @@ pub fn name(path: &Path) -> &str {
         .and_then(|s| s.to_str())
         .unwrap_or("shader")
 }
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     if !dir.is_absolute() {
         return Err(io::Error::other("profile directory must be absolute"));
     }
