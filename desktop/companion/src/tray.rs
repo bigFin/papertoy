@@ -1,4 +1,4 @@
-//! Linux SNI: follow Hex's TraySpec / TrayEvent pattern. No icon installation or bus service is required.
+//! Linux SNI: send the icon pixels directly so the tray doesn't need an installed icon theme.
 use crate::controller::{Action, Playback};
 use crate::settings::Settings;
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -24,21 +24,14 @@ pub fn menu(playback: Playback) -> Vec<TrayItem> {
     items
 }
 pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
-    let mut rgba = Vec::with_capacity(24 * 24 * 4);
-    for y in 0..24 {
-        for x in 0..24 {
-            let border = (3..21).contains(&x) && (4..20).contains(&y) && !(5..19).contains(&x)
-                || (3..21).contains(&x) && ((4..6).contains(&y) || (18..20).contains(&y));
-            let slope = (6..18).contains(&x) && (x + y == 23 || x + y == 24);
-            rgba.extend_from_slice(&[235, 235, 235, if border || slope { 255 } else { 0 }]);
-        }
-    }
+    let pixmap = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png"))
+        .inspect_err(|e| eprintln!("Papertoy tray icon unavailable: {e}"))
+        .ok()?;
     let spec = TraySpec::new(
         "papertoy-desktop",
         "Papertoy Desktop",
-        TrayIcon::rgba(24, 24, rgba),
+        TrayIcon::rgba(pixmap.width(), pixmap.height(), pixmap.into_raw()),
     )
-    .icon_name("preferences-desktop-wallpaper-symbolic")
     .tooltip("Papertoy: Idle — no renderer started.")
     .menu(menu(Playback::Idle));
     Tray::new(spec, move |evt| match evt {
@@ -67,4 +60,22 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
     })
     .inspect_err(|e| eprintln!("Papertoy tray unavailable: {e}"))
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embedded_icon_has_a_transparent_margin_and_branded_colors() {
+        let icon = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png")).unwrap();
+        assert_eq!((icon.width(), icon.height()), (24, 24));
+        let pixels = icon.into_raw();
+        assert_eq!(pixels[3], 0);
+        for color in [
+            [0x92, 0xd2, 0xca, 255],
+            [0x65, 0xc8, 0xaa, 255],
+            [0xf9, 0xa6, 0x69, 255],
+        ] {
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel == color));
+        }
+    }
 }

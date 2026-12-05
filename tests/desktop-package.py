@@ -60,11 +60,12 @@ def test(d, stack, profile):
     entry = Path('share/applications') / (APP + '.desktop')
     cli = Path('bin/papertoy-desktop')
     validator = Path('libexec/validate-glsl')
+    icon = Path('share/icons/hicolor/scalable/apps') / (APP + '.svg')
     root = Path(__file__).resolve().parents[1]
     notices = Path('share/licenses/papertoy-desktop')
     expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
     expected_notices[notices / 'PaperToy-GPL-3.0.txt'] = root / 'LICENSE'
-    installed = (entry, cli, validator, *expected_notices)
+    installed = (entry, cli, validator, icon, *expected_notices)
     nix = shutil.which('nix')
     def profile_cmd(*words):
         cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]
@@ -75,6 +76,9 @@ def test(d, stack, profile):
     require(all((profile / path).read_bytes() == source.read_bytes()
                 for path, source in expected_notices.items()), 'packaged notices differ from their sources')
     require(os.access(profile / validator, os.X_OK), 'packaged shader validator is not executable')
+    require(f'Icon={APP}' in (profile / entry).read_text().splitlines()
+            and (profile / icon).read_bytes() == (root / 'desktop/companion/src/art/papertoy.svg').read_bytes(),
+            'app menu entry does not reference the branded icon')
     files = sorted(p.relative_to(a.package) for p in a.package.rglob('*') if not p.is_dir())
     require(files == sorted(installed), f'unexpected package files, autostart or services: {files}')
     def manifest():
@@ -175,7 +179,19 @@ def test(d, stack, profile):
         S['status'](d, 'idle', 'Choose a shader')
         require(not direct(owner), 'fresh launch started a child')
         if a.with_tray:
-            until('one registered item', lambda: len(items() or []) == 1)
+            (item,) = until('one registered item', lambda: rows if len(rows := items() or []) == 1 else None)
+            svc, _, obj = item.partition('/')
+            sni = (*bus, 'get-property', svc, '/' + (obj or 'StatusNotifierItem'), 'org.kde.StatusNotifierItem')
+            name = json.loads(d.run(*sni, 'IconName'))['data']
+            (width, height, argb), = json.loads(d.run(*sni, 'IconPixmap'))['data']
+            require(not name and (width, height) == (24, 24) and len(argb) == 24 * 24 * 4,
+                    'missing branded tray pixmap or icon theme would override it')
+            pixels = {tuple(argb[i:i + 4]) for i in range(0, len(argb), 4)}
+            tips = {(255, 146, 210, 202), (255, 101, 200, 170), (255, 249, 166, 105)}
+            require(argb[0] == 0 and tips <= pixels,
+                    'tray pixmap is missing the transparent margin or flow field colors')
+            (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
+            receipt(d, 'branded tray icon', width=width, height=height, uses_theme_name=bool(name))
         F['push'](d, 'target', F['PEER'])
         F['push'](d, 'apply-off', 'Apply wallpaper')
         F['pixels'](d, 'off-frame', F['PEER'], F['COLORS']['Magenta'])

@@ -66,7 +66,7 @@
     desktopName = "Papertoy Settings";
     comment = "Choose a Wayland shader wallpaper and manage playback settings";
     exec = "@launcher@";
-    icon = "preferences-desktop-wallpaper";
+    icon = "io.github.bigFin.PapertoyDesktop";
     categories = ["Settings" "DesktopSettings"];
     startupNotify = true;
     terminal = false;
@@ -83,6 +83,8 @@ in
   } ''
     mkdir -p "$out/bin" "$out/share/applications"
     mkdir -p "$out/libexec"
+    install -Dm644 ${../desktop/companion/src/art/papertoy.svg} \
+      "$out/share/icons/hicolor/scalable/apps/io.github.bigFin.PapertoyDesktop.svg"
     notices="$out/share/licenses/papertoy-desktop"
     install -Dm644 ${../LICENSE} "$notices/PaperToy-GPL-3.0.txt"
     install -m644 ${../desktop/companion/notices}/* "$notices/"

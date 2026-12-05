@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" shape-rendering="crispEdges">
+  <!-- Original PaperToy mark. SPDX-License-Identifier: GPL-3.0-only -->
+  <!-- Three streams shear up and to the right. Every edge is on the tray's pixel grid. -->
+  <path fill="#0a1818" d="M1 1h22v22H1z"/>
+  <path fill="#32736d" d="M2 3h1v2H2zM3 19h2v2H3zM19 19h2v1h-2z
+                               M4 9h2v1H4zM18 6h2v1h-2z"/>
+  <path fill="#418a79" d="M3 11h5v-2h3V7h3v2h-2v2H9v2H3z"/>
+  <path fill="#92d2ca" d="M13 5h4V3h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1V7h-4z"/>
+  <path fill="#237e78" d="M3 16h5v-2h4v-2h3v3h-2v2H9v2H3z"/>
+  <path fill="#65c8aa" d="M12 12h3v-2h3V8h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1v-3h-2v3h-4z"/>
+  <path fill="#815840" d="M7 21h4v-2h4v-2h2v2h-1v2h-4v1H7z"/>
+  <path fill="#f9a669" d="M14 17h4v-2h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1v-3h-4z"/>
+</svg>
