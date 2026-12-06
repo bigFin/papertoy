@@ -66,7 +66,8 @@ in
   assert enabled.xdg.configFile.${marker}.target == "custom-config/${marker}";
   assert tray.Unit.PartOf == ["graphical-session.target"];
   assert tray.Install.WantedBy == ["graphical-session.target"];
-  assert tray.Unit.RefuseManualStart;
+  assert tray.Unit.ConditionEnvironment == "WAYLAND_DISPLAY";
+  assert tray.Unit.X-SwitchMethod == "keep-old";
   assert tray.Service.Restart == "no";
   assert (lib.toList tray.Service.ExecStart) == ["${desktop}/bin/papertoy-desktop --tray-only"];
   assert installed desktop noTray;

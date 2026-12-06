@@ -47,9 +47,9 @@ in {
           Description = "Papertoy desktop tray";
           PartOf = ["graphical-session.target"];
           After = ["graphical-session-pre.target"];
-          # Home Manager's sd-switch would otherwise start this service on
-          # activation if the graphical session target is already active.
-          RefuseManualStart = true;
+          ConditionEnvironment = "WAYLAND_DISPLAY";
+          # Leave an existing tray and any applied wallpaper alone on switch.
+          X-SwitchMethod = "keep-old";
         };
         Service = {
           ExecStart = "${cfg.package}/bin/papertoy-desktop --tray-only";

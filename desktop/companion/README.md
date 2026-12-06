@@ -22,8 +22,9 @@ The Linux Wayland package `.#desktop` adds **Papertoy Settings** and a tray item
    installs that package for you; don't also add the default desktop package
    to `home.packages` if you're using a wrapper.
 
-   The `papertoy-tray.service` user unit runs at the next graphical sign-in,
-   not at boot or when you activate Home Manager. Your Wayland session must
+   The `papertoy-tray.service` user unit runs at graphical sign-in, not at
+   boot. Home Manager may also start it when enabling it in an already
+   active graphical session. Your Wayland session must
    import its Wayland environment into the user systemd manager and start
    `graphical-session.target`. PaperToy starts without opening Settings or
    restoring wallpaper. Quit leaves the service stopped until the next sign-in;
