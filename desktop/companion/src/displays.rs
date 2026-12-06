@@ -68,6 +68,14 @@ pub(crate) fn choice(
     selected: bool,
     act: impl Fn(&mut Settings) + 'static,
 ) -> El {
+    choice_with_tx(k, label, selected, move |s, _| act(s))
+}
+fn choice_with_tx(
+    k: &Kit,
+    label: &str,
+    selected: bool,
+    act: impl Fn(&mut Settings, &mut rune::Tx) + 'static,
+) -> El {
     Button::new(label)
         .variant(if selected {
             ButtonVariant::Neutral
@@ -75,7 +83,7 @@ pub(crate) fn choice(
             ButtonVariant::GhostMuted
         })
         .pressed(selected)
-        .on_press(act)
+        .on_press_tx(act)
         .build(k)
         .key(format!("display-choice:{label}"))
         .press_on_return()
@@ -162,10 +170,14 @@ pub fn view(s: &Settings, k: &Kit) -> El {
     }
     let mut selector = row().gap(8.).flex_wrap();
     if s.editing_overrides {
-        selector = selector.child(choice(k, "Defaults", editing.is_none(), |s| {
-            s.editing_overrides = false;
-            s.editing_name = None;
-        }));
+        selector = selector.child(
+            choice_with_tx(k, "Defaults", editing.is_none(), |s, tx| {
+                s.editing_overrides = false;
+                s.editing_name = None;
+                tx.focus("display-overrides", true);
+            })
+            .key("display-overrides"),
+        );
         let mut connectors = col().gap(3.);
         for name in s
             .outputs
@@ -200,9 +212,13 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             )
             .child(targets);
         if s.output == Some(DisplayTarget::All) {
-            selector = selector.child(choice(k, "Overrides", false, |s| {
-                s.editing_overrides = true
-            }));
+            selector = selector.child(
+                choice_with_tx(k, "Overrides", false, |s, tx| {
+                    s.editing_overrides = true;
+                    tx.focus("display-overrides", true);
+                })
+                .key("display-overrides"),
+            );
         }
     }
     col()

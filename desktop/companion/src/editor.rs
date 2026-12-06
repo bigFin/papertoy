@@ -1,7 +1,8 @@
 //! A new document is not a wallpaper draft. Only Save touches the library.
+use crate::live_preview::Document;
 use crate::settings::Settings;
 use rune::tok::{space, type_};
-use rune::{El, LiveRegion, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune::{El, LiveRegion, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeEditor, ControlSize, Kit, TextInput};
 use std::{
     fs,
@@ -14,16 +15,22 @@ use std::{
 const TEMPLATE: &str = include_str!("new-shader.glsl");
 const NAME_HELP: &str = "Use 1–80 characters: A–Z, a–z, digits, spaces, hyphens or underscores. Start with a letter or digit. No trailing space or .glsl extension.";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Leave {
     Library,
     Quit,
+    Select(PathBuf),
 }
 
 pub struct Editor {
     pub open: bool,
     name: TextEdit,
     source: TextEdit,
+    copy_source: Option<Arc<str>>,
+    copy_path: Option<Arc<PathBuf>>,
+    // A new shader has no library path. Let it preview in the selection
+    // context it was opened in, without overriding a later pick.
+    new_selection: Option<PathBuf>,
     leave: Option<Leave>,
     notice: String,
     request: Option<Arc<str>>,
@@ -35,6 +42,9 @@ impl Default for Editor {
             open: false,
             name: TextEdit::new(""),
             source: TextEdit::new(TEMPLATE),
+            copy_source: None,
+            copy_path: None,
+            new_selection: None,
             leave: None,
             notice: String::new(),
             request: None,
@@ -43,6 +53,40 @@ impl Default for Editor {
     }
 }
 impl Editor {
+    pub(super) fn is_copy(&self) -> bool {
+        self.copy_path.is_some()
+    }
+    pub(super) fn matches(&self, path: &PathBuf) -> bool {
+        self.copy_path.as_deref() == Some(path)
+    }
+    pub fn begin_new(&mut self, selection: Option<PathBuf>) {
+        *self = Self {
+            open: true,
+            new_selection: selection,
+            ..Self::default()
+        };
+    }
+
+    pub fn live_source(
+        &self,
+        selected: Option<&PathBuf>,
+        available: Option<&PathBuf>,
+    ) -> Option<(Document, &str)> {
+        if !self.open {
+            return None;
+        }
+        if let Some(path) = &self.copy_path {
+            if available == Some(path.as_ref())
+                && self.copy_source.as_deref() != Some(self.source.text.as_str())
+            {
+                return Some((Document::Library(path.as_ref().clone()), &self.source.text));
+            }
+        } else if self.new_selection.as_ref() == selected {
+            return Some((Document::New, &self.source.text));
+        }
+        None
+    }
+
     pub fn invalidate(&mut self) {
         self.request = None;
         self.validation.clear();
@@ -59,8 +103,82 @@ impl Editor {
             self.validation = result;
         }
     }
+    pub fn formatted(&mut self, source: Arc<str>, result: Result<String, String>) -> bool {
+        if !self.open
+            || !self
+                .request
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &source))
+            || self.source.text != &*source
+        {
+            return false;
+        }
+        self.request = None;
+        match result {
+            Ok(text) if self.source.text != text => {
+                self.source.undo_group(|edit| {
+                    edit.set_selection(0, edit.text.len());
+                    edit.insert(&text);
+                });
+                self.validation = "Formatted the draft. Nothing saved or applied.".into();
+                true
+            }
+            Ok(_) => {
+                self.validation = "This draft is already formatted.".into();
+                false
+            }
+            Err(message) => {
+                self.validation = message;
+                false
+            }
+        }
+    }
     pub fn dirty(&self) -> bool {
-        !self.name.text.is_empty() || self.source.text != TEMPLATE
+        !self.name.text.is_empty()
+            || self.source.text != self.copy_source.as_deref().unwrap_or(TEMPLATE)
+    }
+}
+
+pub fn open_copy(s: &mut Settings, tx: &mut Tx, path: Arc<PathBuf>, source: io::Result<String>) {
+    if !s
+        .copy_request
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, &path))
+    {
+        return;
+    }
+    s.copy_request = None;
+    let focus = std::mem::take(&mut s.copy_focus);
+    if s.available() != Some(path.as_ref()) || s.editor.open || s.folders.open {
+        s.copy_notice.clear();
+        return;
+    }
+    match source {
+        Ok(source) => {
+            s.copy_notice.clear();
+            s.editor = Editor {
+                copy_source: Some(Arc::from(source.as_str())),
+                copy_path: Some(path),
+                source: TextEdit::new(source),
+                open: true,
+                ..Editor::default()
+            };
+            if focus && s.window_open && s.page == crate::settings::Page::Library {
+                tx.focus("shader-source", true);
+                tx.scroll_into_view("shader-source");
+            }
+        }
+        Err(error) => {
+            s.copy_notice = format!("Cannot open {} for editing: {error}", path.display());
+        }
+    }
+}
+
+pub(super) fn select(s: &mut Settings, tx: &mut Tx, path: PathBuf) {
+    if !s.editor.open || !s.editor.dirty() {
+        s.choose_shader(path);
+    } else if s.selected() != Some(&path) {
+        request_leave(s, tx, Leave::Select(path));
     }
 }
 
@@ -93,18 +211,40 @@ fn create(root: &Path, stem: &str, source: &str) -> io::Result<()> {
 }
 
 fn finish(s: &mut Settings, tx: &mut Tx, target: Leave) {
+    let copied = s.editor.copy_source.is_some();
+    if copied && !s.still_only && s.available() == s.editor.copy_path.as_deref() {
+        // Once the copy is closed, don't leave its last frame over the original.
+        s.reset_preview();
+    }
     s.editor = Editor::default();
+    s.sync_live_preview();
+    if matches!(target, Leave::Library) {
+        s.sync_editor(false);
+    }
     match target {
+        Leave::Library if copied && s.available().is_some() => tx.focus("Edit a copy", true),
         Leave::Library => tx.focus("New Shader", true),
         Leave::Quit => tx.quit(),
+        Leave::Select(path) => {
+            let key = path.to_string_lossy().into_owned();
+            s.choose_shader(path);
+            tx.scroll_into_view(key.clone());
+            tx.focus(key, true);
+        }
     }
 }
 fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
+        s.page = crate::settings::Page::Library;
+        // The folder manager replaces the Library view, including the prompt.
+        // Reveal the confirmation without discarding either draft.
+        s.folders.open = false;
         s.editor.open = true;
         s.editor.leave = Some(target);
+        s.sync_live_preview();
         tx.focus("keep-editing", true);
+        tx.scroll_into_view("keep-editing");
     } else {
         finish(s, tx, target);
     }
@@ -121,14 +261,35 @@ fn validate(s: &mut Settings, _: &mut Tx) {
         return;
     }
     let snapshot: Arc<str> = Arc::from(s.editor.source.text.as_str());
-    if s.validator
-        .as_ref()
-        .is_some_and(|worker| worker.try_send(snapshot.clone()).is_ok())
-    {
+    if s.validator.as_ref().is_some_and(|worker| {
+        worker
+            .try_send(crate::validator::Request::Validate(snapshot.clone()))
+            .is_ok()
+    }) {
         s.editor.request = Some(snapshot);
         s.editor.validation = "Validating unsaved source…".into();
     } else {
         s.editor.validation = "Validation unavailable. Try again shortly.".into();
+    }
+}
+fn format(s: &mut Settings, _: &mut Tx) {
+    if s.editor.request.is_some() {
+        return;
+    }
+    if s.editor.source.text.len() > crate::validator::MAX_SOURCE {
+        s.editor.validation = "Source exceeds the 1 MiB formatting limit.".into();
+        return;
+    }
+    let snapshot: Arc<str> = Arc::from(s.editor.source.text.as_str());
+    if s.validator.as_ref().is_some_and(|worker| {
+        worker
+            .try_send(crate::validator::Request::Format(snapshot.clone()))
+            .is_ok()
+    }) {
+        s.editor.request = Some(snapshot);
+        s.editor.validation = "Formatting unsaved source…".into();
+    } else {
+        s.editor.validation = "Formatting unavailable. Try again shortly.".into();
     }
 }
 fn save(s: &mut Settings, tx: &mut Tx) {
@@ -174,20 +335,20 @@ fn action(
         .key(key)
         .press_on_return()
 }
-pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
+pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
+    let copying = s.editor.copy_source.is_some();
     let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
-    let mut page = col()
-        .w_full()
-        .px(gutter)
-        .py(space::S3)
-        .gap(space::S2)
-        .child(
-            text("New Shader")
-                .role("heading")
-                .font(type_::TITLE)
-                .color(k.c.text_base),
-        );
-    if let Some(target) = s.editor.leave {
+    let mut page = col().w_full().py(space::S3).gap(space::S2).child(
+        text(if copying {
+            "Selected shader source"
+        } else {
+            "New Shader"
+        })
+        .role("heading")
+        .font(type_::TITLE)
+        .color(k.c.text_base),
+    );
+    if let Some(target) = &s.editor.leave {
         page = page
             .child(body(
                 "Discard your unsaved shader? Neither the file name nor the source has been saved.",
@@ -205,11 +366,12 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
                         match target {
                             Leave::Library => "Discard and return",
                             Leave::Quit => "Discard and quit",
+                            Leave::Select(_) => "Discard and switch",
                         },
                         "discard",
                         false,
                         |s, tx| {
-                            if let Some(target) = s.editor.leave {
+                            if let Some(target) = s.editor.leave.take() {
                                 finish(s, tx, target);
                             }
                         },
@@ -217,32 +379,44 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
             );
     } else {
         page = page
-            .child(body(&format!(
-                "Save creates a new .glsl file in {}. It does not apply the shader.",
-                s.library.display()
-            )))
-            .child(body("File name"))
-            .child(body(NAME_HELP))
             .child(
                 TextInput::new(&s.editor.name)
                     .label("File name")
                     .description(NAME_HELP)
-                    .placeholder("Amber sky")
+                    .placeholder("File name without .glsl")
                     .on_edit(|s: &mut Settings| &mut s.editor.name)
                     .on_change(|s: &mut Settings, _| s.editor.notice.clear())
+                    .on_focus_change(|_: &mut Settings, focused, tx| {
+                        if focused {
+                            tx.scroll_into_view_in("library-page", "shader-name");
+                        }
+                    })
                     .build(k)
                     .key("shader-name")
                     .w_full(),
             )
-            .child(body("Shader source"))
             .child(
                 CodeEditor::new(&s.editor.source)
                     .language("glsl")
+                    .height(source_height)
+                    .scroll_bar(true)
                     .label("Shader source")
-                    .description("Multiline GLSL source. Tab moves to Save.")
+                    .description(if copying {
+                        "Multiline GLSL source. Tab moves to Save a copy."
+                    } else {
+                        "Multiline GLSL source. Tab moves to Save."
+                    })
                     .indent_with_tab(false)
                     .on_edit(|s: &mut Settings| &mut s.editor.source)
-                    .on_change(|s: &mut Settings, _| s.editor.invalidate())
+                    .on_change(|s: &mut Settings, _| {
+                        s.editor.invalidate();
+                        s.sync_live_preview();
+                    })
+                    .on_focus_change(|_: &mut Settings, focused, tx| {
+                        if focused {
+                            tx.scroll_into_view_in("library-page", "shader-source");
+                        }
+                    })
                     .build(k)
                     .key("shader-source"),
             )
@@ -250,8 +424,18 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
                 row()
                     .gap(space::S2)
                     .flex_wrap()
-                    .child(action(k, "Save", "save-shader", true, save))
+                    .child(action(
+                        k,
+                        if copying { "Save a copy" } else { "Save" },
+                        "save-shader",
+                        true,
+                        save,
+                    ))
                     .child(action(k, "Validate", "validate-shader", false, validate))
+                    .children(
+                        s.preview_enabled
+                            .then(|| action(k, "Format GLSL", "format-shader", false, format)),
+                    )
                     .child(action(
                         k,
                         "Back to library",
@@ -260,6 +444,11 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
                         |s, tx| request_leave(s, tx, Leave::Library),
                     )),
             )
+            .child(body(if copying {
+                "Save a copy creates a new file. The original and the wallpaper stay unchanged."
+            } else {
+                "Save creates a new file without changing the wallpaper."
+            }))
             .child(
                 body(&s.editor.validation)
                     .key("validation-result")
@@ -271,23 +460,103 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
                     .live_region(LiveRegion::Polite),
             );
     }
-    col()
-        .key("editor-page")
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(
-            col()
-                .grow(1.)
-                .min_h(0.)
-                .scroll(ScrollSpec::default())
-                .child(page),
-        )
+    page.key("library-editor")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_is_undoable_and_only_replaces_the_requested_draft() {
+        let snapshot: Arc<str> = Arc::from("void f(){}");
+        let mut editor = Editor {
+            open: true,
+            source: TextEdit::new(&*snapshot),
+            request: Some(snapshot.clone()),
+            ..Editor::default()
+        };
+        let stale: Arc<str> = Arc::from(&*snapshot);
+        assert!(!editor.formatted(stale, Ok("stale".into())));
+        assert_eq!(editor.source.text, &*snapshot);
+        assert!(editor.formatted(snapshot.clone(), Ok("void f() {}\n".into())));
+        assert_eq!(editor.source.text, "void f() {}\n");
+        editor.source.undo();
+        assert_eq!(editor.source.text, &*snapshot);
+        assert!(!editor.formatted(snapshot, Ok("late".into())));
+    }
+
+    #[test]
+    fn live_edit_error_keeps_last_good_frame_and_late_results_cannot_replace_it() {
+        let (control, _rx) = crate::live_preview::Control::channel();
+        let mut s = Settings {
+            live_preview: Some(control),
+            window_open: true,
+            ..Settings::default()
+        };
+        s.editor.begin_new(None);
+        s.sync_live_preview();
+        let initial = s.live_generation.clone().unwrap();
+        let frame_len = crate::validator::PREVIEW_WIDTH as usize
+            * crate::validator::PREVIEW_HEIGHT as usize
+            * 4;
+        let pixels = || vec![255; frame_len];
+        s.live_frame(initial.clone(), Ok(pixels()));
+
+        s.editor.source = TextEdit::new("void mainImage(");
+        s.sync_live_preview();
+        let broken = s.live_generation.clone().unwrap();
+        s.live_frame(broken.clone(), Err("compile error".into()));
+        s.live_frame(initial, Err("stale reply".into()));
+        assert_eq!(
+            s.preview_notice,
+            "compile error Showing the previous frame."
+        );
+        assert!(s.preview_image.is_some());
+
+        s.editor.source = TextEdit::new("void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }");
+        s.sync_live_preview();
+        s.live_frame(s.live_generation.clone().unwrap(), Ok(pixels()));
+        let notice = s.preview_notice.clone();
+        s.live_frame(broken, Err("stale compile error".into()));
+        assert_eq!(s.preview_notice, notice);
+        assert!(notice.starts_with("Live preview"));
+
+        finish(&mut s, &mut Tx::default(), Leave::Library);
+        assert!(s.live_generation.is_none() && s.preview_image.is_none());
+        assert!(s.draft.is_none());
+    }
+
+    #[test]
+    fn live_buffer_is_only_used_for_the_document_being_previewed() {
+        let a = PathBuf::from("/A.glsl");
+        let b = PathBuf::from("/B.glsl");
+        let mut editor = Editor {
+            open: true,
+            copy_path: Some(Arc::new(a.clone())),
+            copy_source: Some(Arc::from("saved")),
+            source: TextEdit::new("saved"),
+            ..Editor::default()
+        };
+        assert!(editor.live_source(Some(&a), Some(&a)).is_none());
+        editor.source = TextEdit::new("unsaved");
+        assert!(matches!(
+            editor.live_source(Some(&a), Some(&a)),
+            Some((Document::Library(path), "unsaved")) if path == a
+        ));
+        assert!(editor.live_source(Some(&b), Some(&b)).is_none());
+        assert!(editor.live_source(Some(&a), None).is_none());
+        assert_eq!(editor.source.text, "unsaved");
+
+        let mut new = Editor::default();
+        new.begin_new(None);
+        assert!(matches!(
+            new.live_source(None, None),
+            Some((Document::New, TEMPLATE))
+        ));
+        assert!(new.live_source(Some(&a), Some(&a)).is_none());
+    }
+
     #[test]
     fn filename_is_one_literal_stem_and_invalid_names_write_nothing() {
         let tmp = tempfile::tempdir().unwrap();

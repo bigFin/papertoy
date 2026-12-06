@@ -81,6 +81,7 @@ fn scan(root: &Path) -> io::Result<Vec<PathBuf>> {
 
 pub enum Command {
     Roots(u64, Vec<PathBuf>),
+    EditCopy(Arc<PathBuf>),
     Open,
     Close,
     Stop,
@@ -189,6 +190,10 @@ pub fn watch(
                     roots = list;
                 }
                 Command::Open => open = true,
+                Command::EditCopy(path) => {
+                    let source = crate::wire::read_library_source(path.as_ref());
+                    ui.update(move |s, tx| crate::editor::open_copy(s, tx, path, source));
+                }
                 Command::Close => open = false,
                 Command::Stop => return,
             }

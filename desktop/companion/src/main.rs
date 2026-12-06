@@ -4,6 +4,7 @@ mod controller;
 mod displays;
 mod editor;
 mod folders;
+mod live_preview;
 mod login;
 mod session;
 mod settings;
@@ -132,7 +133,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let stop = Arc::new(AtomicBool::new(false));
     let quitting = stop.clone();
     let compiler = validator.unwrap_or_else(|| renderer.clone());
-    let (validate_tx, validate_rx) = sync_channel::<Arc<str>>(1);
+    // Only the package supplies a sandbox for preview. An unpackaged
+    // renderer is never chosen as a fallback for this optional feature.
+    let preview_helper = env::var_os("PAPERTOY_PREVIEW_HELPER")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let preview_enabled = preview_helper.is_some();
+    let (validate_tx, validate_rx) = sync_channel::<validator::Request>(1);
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let (tx, rx) = sync_channel(1);
     let app = App::new(AppSpec {
@@ -154,6 +161,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|p| rune::Pixels::from_rgba(p.width(), p.height(), p.into_raw())),
             worker: Some(tx),
             validator: Some(validate_tx),
+            preview_enabled,
             stop: quitting,
             output: output.map(papertoy_profile_store::DisplayTarget::Named),
             catalog_worker: Some(catalog_tx),
@@ -177,6 +185,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .release_gpu_when_closed()
     .on_close(|s, _| {
         s.editor.invalidate();
+        s.preview_window_closed();
         s.catalog_command(catalog::Command::Close);
     })
     .on_quit(|s, _| {
@@ -205,6 +214,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let icon = tray::create(app.handle());
     app.handle().update(move |s, _| s.tray = icon);
     let ui = app.handle();
+    let live = if let Some(helper) = preview_helper.clone() {
+        match live_preview::new(helper, app.handle(), stop.clone()) {
+            Ok((control, worker)) => {
+                app.handle().update(move |s, _| {
+                    s.live_preview = Some(control);
+                    s.sync_live_preview();
+                });
+                Some(worker)
+            }
+            Err(error) => {
+                eprintln!("PaperToy: Live preview unavailable; using still previews: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let updates = app.handle();
     let stopping = stop.clone();
     let validation = std::thread::Builder::new()
@@ -212,9 +238,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             while !stopping.load(Ordering::Acquire) {
                 match validate_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(source) => {
+                    Ok(validator::Request::Validate(source)) => {
                         let result = validator::validate(&compiler, &source);
-                        updates.update(move |s, _| s.editor.validated(source, result));
+                        updates.update(move |s, _| {
+                            s.editor.validated(source, result);
+                            s.sync_still_preview();
+                        });
+                    }
+                    Ok(validator::Request::Preview(path)) => {
+                        let result = preview_helper
+                            .as_ref()
+                            .ok_or_else(|| "Preview needs the packaged sandbox.".into())
+                            .and_then(|helper| validator::preview(helper, path.as_ref()));
+                        updates.update(move |s, _| s.preview_finished(path, result));
+                    }
+                    Ok(validator::Request::Format(source)) => {
+                        let result = preview_helper
+                            .as_ref()
+                            .ok_or_else(|| "Formatting needs the packaged sandbox.".into())
+                            .and_then(|helper| validator::format(helper, &source));
+                        updates.update(move |s, _| {
+                            if s.editor.formatted(source, result) {
+                                s.sync_live_preview();
+                            } else {
+                                s.sync_still_preview();
+                            }
+                        });
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
@@ -229,6 +278,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = catalog_stop.send(catalog::Command::Stop);
     catalog.join().map_err(|_| "library worker panicked")?;
     validation.join().map_err(|_| "validator worker panicked")?;
+    if let Some(worker) = live {
+        worker.join().map_err(|_| "live preview worker panicked")?;
+    }
     worker.join().map_err(|_| "transaction worker panicked")?;
     drop(primary);
     result?;

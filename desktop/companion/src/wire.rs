@@ -359,11 +359,20 @@ impl Drop for Renderer {
 
 /// Refuse FIFOs/devices before reading, and put an upper bound on growth during the read.
 pub fn read_source(path: &Path) -> io::Result<String> {
+    read_source_with_flags(path, 0)
+}
+
+/// For files discovered as regular catalog entries, reject a later symlink.
+pub fn read_library_source(path: &Path) -> io::Result<String> {
+    read_source_with_flags(path, libc::O_NOFOLLOW)
+}
+
+fn read_source_with_flags(path: &Path, flags: libc::c_int) -> io::Result<String> {
     use papertoy_profile_store::MAX_SHADER_SOURCE_BYTES as MAX;
     use std::os::unix::fs::OpenOptionsExt;
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | flags)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));

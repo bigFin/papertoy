@@ -94,7 +94,7 @@ impl Folders {
         })
         .map_err(|e| e.to_string())?;
         (|| -> io::Result<()> {
-            fs::create_dir_all(dir)?;
+            crate::controller::private_dir(dir)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             tmp.write_all(raw.as_bytes())?;
             tmp.as_file().sync_all()?;
@@ -110,6 +110,7 @@ impl Folders {
 fn update(s: &mut Settings, roots: Vec<PathBuf>, success: &str) {
     match s.folders.save(roots) {
         Ok(()) => {
+            s.reset_preview();
             s.folders.notice = success.into();
             s.folders.input = Default::default();
             s.catalog_command(Command::Roots(s.folders.epoch, s.folders.roots(&s.library)));
@@ -154,15 +155,46 @@ fn choose(s: &mut Settings, tx: &mut Tx) {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn first_folder_save_creates_a_private_profile_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config/papertoy");
+        let pinned = tmp.path().join("shaders");
+        let extra = tmp.path().join("extra");
+        let mut folders = Folders::load(&dir, &pinned);
+        folders.save(vec![extra.clone()]).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
+        assert!(papertoy_profile_store::load(&dir).unwrap().is_none());
+        assert_eq!(Folders::load(&dir, &pinned).roots(&pinned), [pinned, extra]);
+    }
+
+    #[test]
+    fn folder_save_does_not_write_to_or_chmod_a_nonprivate_profile_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("papertoy");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut folders = Folders::load(&dir, Path::new("/default"));
+        let error = folders.save(vec![PathBuf::from("/extra")]).unwrap_err();
+        assert!(error.contains("private user-owned directory"));
+        assert!(!dir.join("library.toml").exists());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 
     #[test]
     fn edits_replace_preferences_atomically_and_only_notify_catalog() {
         let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
         let root = tmp.path().join("pinned");
         let (tx, rx) = std::sync::mpsc::channel();
         let (renderer, jobs) = std::sync::mpsc::sync_channel(2);
         let mut s = Settings {
-            folders: Folders::load(tmp.path(), &root),
+            folders: Folders::load(&dir, &root),
             library: root.clone(),
             catalog_worker: Some(tx),
             worker: Some(renderer),
@@ -185,8 +217,8 @@ mod tests {
             [extra]
         );
         assert!(matches!(rx.try_recv(), Ok(Command::Roots(2, paths)) if paths == [root.clone()]));
-        assert_eq!(Folders::load(tmp.path(), &root).roots(&root), [root]);
-        assert!(jobs.try_recv().is_err() && !tmp.path().join("launcher.toml").exists());
+        assert_eq!(Folders::load(&dir, &root).roots(&root), [root]);
+        assert!(jobs.try_recv().is_err() && !dir.join("launcher.toml").exists());
         let stale = crate::catalog::Listing {
             epoch: 1,
             files: vec!["/removed/Cyan.glsl".into()],
@@ -197,14 +229,16 @@ mod tests {
     #[test]
     fn invalid_preferences_are_not_overwritten() {
         let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        crate::controller::private_dir(&dir).unwrap();
         for raw in [
             "broken",
             "version = 2\nroots = []",
             "version = 1\nroots = ['relative']",
         ] {
-            let path = tmp.path().join("library.toml");
+            let path = dir.join("library.toml");
             fs::write(&path, raw).unwrap();
-            let mut folders = Folders::load(tmp.path(), Path::new("/default"));
+            let mut folders = Folders::load(&dir, Path::new("/default"));
             assert!(folders.load_error.is_some() && folders.save(vec![]).is_err());
             assert_eq!(fs::read_to_string(path).unwrap(), raw);
         }
@@ -219,7 +253,7 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
     let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     let locked = s.folders.load_error.is_some();
     let mut page = col().w_full().px(gutter).py(space::S3).gap(space::S3)
-        .child(action("Back to library").on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
+        .child(action("Back to library").on_press_tx(|s: &mut Settings, tx| { s.folders.open = false; s.sync_editor(false); s.sync_live_preview(); tx.focus("Manage folders", true); }).build(k).key("folders-back").press_on_return())
         .child(text("Manage folders").role("heading").font(type_::TITLE).color(k.c.text_base))
         .child(body("The library shows .glsl files directly inside these folders. Removing a folder only stops watching it; no files are deleted."));
     for (i, root) in s.folders.roots(&s.library).into_iter().enumerate() {

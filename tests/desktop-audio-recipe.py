@@ -110,17 +110,18 @@ def run(d, stack):
             app = s.launch('settings', TARGET)
             S['status'](d, 'idle', 'Choose a shader')
             s.press('select-base', 'Mesa')
+            s.press('settings-tab', 'Settings')
             s.press('apply-off', 'Apply wallpaper')
             saved = profile(1)
             first = renderer(1, '--no-audio')
             s.press('draft-playback', 'System playback')
             s.press('draft-glow', 'Soft Glow')
             (d.logs / 'settings-draft.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
-            # An invalid draft never even reaches the child. Last Off remains quiet.
+            # The catalog blocks Apply once the selected source disappears.
+            # The confirmed Off renderer and the profile must stay intact.
             origin.unlink()
-            s.press('failed-apply', 'Apply wallpaper')
-            S['status'](d, 'read-error', 'Cannot read')
-            require(renderer(1, '--no-audio') == first and s.profile.read_bytes()==saved, 'failed Apply changed Off')
+            S['status'](d, 'missing-draft', 'Cannot read')
+            require(renderer(1, '--no-audio') == first and s.profile.read_bytes()==saved, 'missing draft changed Off')
             origin.write_bytes(SOURCE)
             s.press('draft-shader-only', 'Shader only')
             for label, managed, args in [
@@ -160,8 +161,11 @@ def run(d, stack):
         until('no sinks left', lambda: set(A['devices'](d))=={A['MIC'], A['SPARE']})
         time.sleep(2.6)
         renderer(4, '--audio-reactive', True)
+        s.press('restored-settings-tab', 'Settings')
         s.press('draft-off', 'Off')
+        s.press('restored-library-tab', 'Library')
         s.press('select-other', 'Magenta')
+        s.press('confirm-settings-tab', 'Settings')
         s.press('confirm-off', 'Apply wallpaper')
         until('returned to Off', no_recorder)
         with A['watch'](d, 'off-after-recipe', silent=True):

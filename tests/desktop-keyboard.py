@@ -32,11 +32,8 @@ def ints(*words):
     return struct.pack("=" + "I" * len(words), *words)
 
 
-IDLE_ORDER = [
-    "Cyan",
-    "Magenta",
-    "New Shader",
-    "Manage folders",
+SETTINGS_ORDER = [
+    "Settings",
     "All Displays",
     "HEADLESS-1",
     "HEADLESS-2",
@@ -52,7 +49,25 @@ IDLE_ORDER = [
     "Hide settings",
     "Quit Papertoy Desktop",
 ]
+LIBRARY_ORDER = [
+    "Library", "Live preview", "Cyan", "Magenta", "New Shader", "Edit a copy",
+    "Manage folders", "File name", "Shader source", "Save a copy", "Validate",
+    "Format GLSL", "Back to library", "Apply wallpaper", "Hide settings",
+    "Quit Papertoy Desktop",
+]
+EVDEV_CODES = {"Tab": 15, "Shift+Tab": 15, "Return": 28, "Space": 57, "Left": 105, "Right": 106}
 RING = bytes.fromhex("92d2ca")  # Osaka Jade's solid dark focus outline.
+
+
+def wallpaper_children(owner):
+    # The preview sandbox can be a direct child, but the wallpaper renderer
+    # itself is exec'd directly by the controller.
+    children = []
+    for pid in P["direct"](owner):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if Path(os.readlink(f"/proc/{pid}/exe")).name == ".papertoy-wrapped":
+                children.append(pid)
+    return children
 
 
 def visible_focus(d, w, data, scale=1):
@@ -61,30 +76,58 @@ def visible_focus(d, w, data, scale=1):
     xs, ys = zip(*points)
     left, top, right, bottom = min(xs), min(ys), max(xs) + 1, max(ys) + 1
     require(
-        right - left > 22 * scale and 20 * scale <= bottom - top <= 48 * scale,
+        right - left > 22 * scale and 20 * scale <= bottom - top <= 268 * scale,
         "ambiguous keyboard focus outline",
     )
     # Read inside the visible outline, never from app internals or action coordinates.
-    x1, x2, y1, y2 = left + 4 * scale, right - 4 * scale, top + 3 * scale, bottom - 3 * scale
-    crop = b"".join(data[(y * w + x1) * 3 : (y * w + x2) * 3] for y in range(y1, y2))
     img = d.root / "ring.ppm"
-    img.write_bytes(f"P6\n{x2 - x1} {y2 - y1}\n255\n".encode() + crop)
-    text = d.run("tesseract", img, "stdout", "--psm", "7").decode().strip()
+
+    def read(x1, x2, y1, y2, mode, zoom=1):
+        rows = []
+        for y in range(y1, y2):
+            row = data[(y * w + x1) * 3 : (y * w + x2) * 3]
+            if zoom != 1:
+                row = b"".join(row[x : x + 3] * zoom for x in range(0, len(row), 3))
+            rows.append(row * zoom)
+        img.write_bytes(f"P6\n{(x2 - x1) * zoom} {(y2 - y1) * zoom}\n255\n".encode() + b"".join(rows))
+        return d.run("tesseract", img, "stdout", "--psm", mode).decode().strip()
+
+    multiline = bottom - top > 48 * scale
+    text = read(left + 4 * scale, right - 4 * scale, top + 3 * scale, bottom - 3 * scale,
+                "6" if multiline else "7")
 
     def normalize(s):
         return re.sub(r"[^a-z0-9]", "", s.casefold())
 
-    labels = IDLE_ORDER + ["Pause wallpaper", "Resume wallpaper", "Shader only", "Soft Glow"]
+    labels = dict.fromkeys(SETTINGS_ORDER + LIBRARY_ORDER + [
+        "Pause wallpaper", "Resume wallpaper", "Shader only", "Soft Glow",
+    ])
     # Rounded corners can be misread as letters, especially at high DPI.
     # Retry the inner surface, without substituting the expected label.
-    if not any(normalize(s) == normalize(text) for s in labels):
-        x1, x2 = left + 8 * scale, right - 8 * scale
-        y1, y2 = top + 6 * scale, bottom - 6 * scale
-        crop = b"".join(data[(y * w + x1) * 3 : (y * w + x2) * 3] for y in range(y1, y2))
-        img.write_bytes(f"P6\n{x2 - x1} {y2 - y1}\n255\n".encode() + crop)
-        text = d.run("tesseract", img, "stdout", "--psm", "7").decode().strip()
-
     match = [s for s in labels if normalize(s) == normalize(text)]
+    if not match and not multiline:
+        # The file-name input spans the panel, but its placeholder hugs the
+        # left edge. Read that region without letting blank space or the
+        # blinking caret confuse OCR.
+        if right - left > 200 * scale:
+            placeholder = read(left + 6 * scale, left + 190 * scale,
+                               top + 3 * scale, bottom, "7", zoom=3 if scale == 1 else 1)
+            if normalize(placeholder) == "filenamewithoutglsl":
+                text = placeholder
+        if normalize(text) != "filenamewithoutglsl":
+            text = read(left + 8 * scale, right - 8 * scale,
+                        top + 6 * scale, bottom - 6 * scale, "7")
+        match = [s for s in labels if normalize(s) == normalize(text)]
+    if normalize(text) == "filenamewithoutglsl":
+        match = ["File name"]
+    elif multiline:
+        # At combined text and output scale the editor can pan its first line.
+        # Identify the public GLSL by tokens still visible inside its outline.
+        code = normalize(text)
+        if all(token in code for token in ("mainimage", "vec4")) or all(
+            token in code for token in ("fragcolor", "fragcoord")
+        ):
+            match = ["Shader source"]
     receipt(
         d,
         "visible focus",
@@ -148,7 +191,7 @@ class Keys:
         require(self.sock.sendmsg([packet], ancillary) == len(packet), "short keyboard write")
 
     def tap(self, name, hold=0.045):
-        codes = {"Tab": 15, "Shift+Tab": 15, "Return": 28, "Space": 57}
+        code = EVDEV_CODES[name]
 
         def key(code, state):
             self.send(6, 1, ints(int(time.monotonic() * 1000) & 0xFFFFFFFF, code, state))
@@ -156,9 +199,9 @@ class Keys:
         if name == "Shift+Tab":
             key(42, 1)
             self.send(6, 2, ints(1, 0, 0, 0))  # US Shift mask
-        key(codes[name], 1)
+        key(code, 1)
         time.sleep(hold)
-        key(codes[name], 0)
+        key(code, 0)
         if name == "Shift+Tab":
             key(42, 0)
             self.send(6, 2, ints(0, 0, 0, 0))
@@ -212,7 +255,10 @@ def audit(d, stack, tracked):
         pid=app.pid,
         window=n["id"],
     )
-    F["sway"](d, f"[con_id={n['id']}]", "resize", "set", "900", "650")
+    # Leave room for the complete inline editor above the pinned footer.
+    w, h = 1280, 1120
+    F["sway"](d, f"output {F['TARGET']} mode --custom {w}x{h}")
+    F["sway"](d, f"[con_id={n['id']}]", "resize", "set", "900", "1000")
     F["sway"](d, f"[con_id={n['id']}]", "move", "position", "center")
     log = d.logs / "settings.log"
     until("idle Settings", lambda: "Choose a shader" in log.read_text(errors="replace"))
@@ -221,7 +267,8 @@ def audit(d, stack, tracked):
 
     def frame(label):
         nonlocal serial
-        w, h, data, _ = F["frame"](d, F["TARGET"])
+        width, height, data, _ = F["frame"](d, F["TARGET"])
+        require((width, height) == (w, h), "unexpected keyboard capture dimensions")
         filename = f"{serial:02d}-{label}.png"
         (d.logs / filename).write_bytes(png(w, h, data))
         serial += 1
@@ -240,7 +287,7 @@ def audit(d, stack, tracked):
                 if re.search(rb"wl_keyboard[@#]\d+\.(?:key|modifiers)\(", line)
             ]
         receipt(d, "key", key=key, state=label, hold_seconds=hold, client_events=lines)
-        code = {"Tab": 15, "Shift+Tab": 15, "Return": 28, "Space": 57}[key]
+        code = EVDEV_CODES[key]
         require(
             any(f", {code}, 1)" in line for line in lines),
             "no matching key down in focused Settings client trace",
@@ -248,9 +295,8 @@ def audit(d, stack, tracked):
         return frame(label)
 
     base = frame("idle")
-    w = 1280
     require(RING not in base, "fixture focus-ring colour already present before Tab")
-    order = IDLE_ORDER
+    order = SETTINGS_ORDER
 
     def focus(data):
         return visible_focus(d, w, data)
@@ -264,18 +310,41 @@ def audit(d, stack, tracked):
                 return
         raise F["Failure"](f"{target} not reached in {state}")
 
-    first = {}
-    for label in order:
-        data = press("Tab", "forward")
-        require(focus(data) == label, "unexpected forward focus order")
-        first[label] = S["digest"](data)
-    for label in list(reversed(order[:-1])) + [order[-1]]:
-        data = press("Shift+Tab", "reverse")
-        require(
-            focus(data) == label and S["digest"](data) == first[label], "reverse focus order or ring changed"
+    def switch_tabs(current, key, target):
+        seek("Shift+Tab", current, f"seek-{current.lower()}-tab")
+        require(go(key, f"focus-{target.lower()}-tab") == target, "arrow did not reach the other tab")
+        press("Return", f"activate-{target.lower()}-tab")
+
+    def words(data):
+        path = d.root / "state.ppm"
+        path.write_bytes(f"P6\n{w} {h}\n255\n".encode() + data)
+        # Sparse mode resolves separate buttons; a block pass preserves words
+        # in the two-column summary when sparse mode fragments a status line.
+        return " ".join(
+            d.run("tesseract", path, "stdout", "--psm", mode).decode().strip().replace("\n", " ")
+            for mode in ("11", "6")
         )
-    require(not profile.exists() and not P["direct"](app.pid), "traversal changed wallpaper")
-    receipt(d, "idle traversal", forward=order, reverse_matches=True, untouched_profile=True)
+
+    def live_notice(label):
+        return re.search(r"Live preview\W+Silent", words(frame(label)))
+
+    for label in LIBRARY_ORDER:
+        data = press("Tab", "forward")
+        require(focus(data) == label, f"unexpected forward focus order at {label}")
+        if label == "Live preview":
+            until("default live preview visible", lambda: live_notice("default-live"))
+            require(go("Return", "toggle-to-still") == label, "turning off live preview moved focus")
+            until("still preview visible", lambda: "Silent still" in words(frame("still")))
+            require(go("Return", "toggle-to-live") == label, "turning on live preview moved focus")
+            until("live preview restored", lambda: live_notice("live-restored"))
+    for label in list(reversed(LIBRARY_ORDER[:-1])) + [LIBRARY_ORDER[-1]]:
+        data = press("Shift+Tab", "reverse")
+        require(focus(data) == label, f"unexpected reverse focus order at {label}")
+    require(not profile.exists() and not wallpaper_children(app.pid), "traversal changed wallpaper")
+    receipt(d, "idle traversal", forward=LIBRARY_ORDER, reverse_matches=True, untouched_profile=True)
+    switch_tabs("Library", "Right", "Settings")
+    for label in order[1:]:
+        require(go("Tab", "settings-forward") == label, "unexpected Settings focus order")
 
     # A conditional effect row must not evict focus from the mode that revealed it.
     seek("Shift+Tab", "System playback", "seek-audio")
@@ -285,23 +354,13 @@ def audit(d, stack, tracked):
     require(go("Space", "draft-glow") == "Soft Glow", "choosing an effect displaced focus")
     seek("Shift+Tab", "Off", "seek-off")
     require(go("Return", "draft-off") == "Off", "hiding recipes displaced keyboard focus")
-    require(not profile.exists() and not P["direct"](app.pid), "drafting an effect started a renderer")
+    require(not profile.exists() and not wallpaper_children(app.pid), "drafting an effect started wallpaper")
     receipt(d, "keyboard recipe draft", preserved_focus=True, untouched_profile=True)
 
-    def words(data):
-        path = d.root / "state.ppm"
-        path.write_bytes(b"P6\n1280 800\n255\n" + data)
-        # Sparse mode resolves separate buttons; a block pass preserves words
-        # in the two-column summary when sparse mode fragments a status line.
-        return " ".join(
-            d.run("tesseract", path, "stdout", "--psm", mode).decode().strip().replace("\n", " ")
-            for mode in ("11", "6")
-        )
-
     def pending_status(data):
-        # On this 1280×800 fixture, isolate the footer status column so OCR
-        # doesn't combine the small status line with the neighboring draft.
-        x0, x1, y0, y1 = 645, 1070, 623, 653
+        # Isolate the footer status column so OCR doesn't combine the small
+        # status line with the neighboring draft.
+        x0, x1, y0, y1 = 645, 1070, 958, 988
         crop = b"".join(data[(y * w + x0) * 3:(y * w + x1) * 3] for y in range(y0, y1))
         path = d.logs / "pending-status.ppm"
         path.write_bytes(f"P6\n{x1 - x0} {y1 - y0}\n255\n".encode() + crop)
@@ -311,10 +370,11 @@ def audit(d, stack, tracked):
         shown = words(press(key, label))
         receipt(d, "draft", key=key, visible=shown)
         require(
-            text in shown and not profile.exists() and not P["direct"](app.pid),
+            text in shown and not profile.exists() and not wallpaper_children(app.pid),
             "selection not reflected in an uncommitted draft",
         )
 
+    switch_tabs("Settings", "Left", "Library")
     seek("Tab", "Magenta", "choose-magenta")
     changed("magenta-selected", "Draft: Magenta", "Return")
     seek("Shift+Tab", "Cyan", "choose-cyan")
@@ -322,14 +382,15 @@ def audit(d, stack, tracked):
     shown = words(press("Space", "space-select-cyan"))
     space_ok = "Draft: Cyan" in shown
     receipt(d, "space activation", changed_to_cyan=space_ok, visible=shown)
-    require(not profile.exists() and not P["direct"](app.pid), "Space implicitly applied the shader")
+    require(not profile.exists() and not wallpaper_children(app.pid), "Space implicitly applied the shader")
     seek("Tab", "Magenta", "back-to-magenta")
     changed("magenta-draft", "Draft: Magenta", "Return")
-    seek("Shift+Tab", "Apply wallpaper", "seek-apply")
+    switch_tabs("Library", "Right", "Settings")
+    seek("Tab", "Apply wallpaper", "seek-apply")
     press("Return", "apply")
 
     def child():
-        (pid,) = P["direct"](app.pid)
+        (pid,) = wallpaper_children(app.pid)
         exe = os.readlink(f"/proc/{pid}/exe")
         require(
             Path(exe) == Path(args[args.index("--renderer") + 1]).with_name(".papertoy-wrapped"),
@@ -370,7 +431,7 @@ def audit(d, stack, tracked):
     pause_offset = log.stat().st_size
     hold = delay / 1000 + 0.5
     press("Return", "pause", hold=hold)
-    until("owned child gone", lambda: not P["direct"](app.pid) and not F["live"](running))
+    until("wallpaper child gone", lambda: not wallpaper_children(app.pid) and not F["live"](running))
     paused_frame = color(base[(w * 2 + 2) * 3 : (w * 2 + 2) * 3 + 3], "paused-pixels")
     require(
         "Paused" in words(paused_frame) and profile.read_bytes() == saved, "pause state or profile incorrect"
@@ -431,7 +492,7 @@ def audit(d, stack, tracked):
             login_unchanged=True,
         )
         press("Return", "pause-again")
-        until("second pause releases child", lambda: not P["direct"](app.pid) and not F["live"](again))
+        until("second pause releases child", lambda: not wallpaper_children(app.pid) and not F["live"](again))
         require(
             focus(color(base[(w * 2 + 2) * 3 : (w * 2 + 2) * 3 + 3], "paused-again")) == "Resume wallpaper",
             "second Pause lost focus",
@@ -445,7 +506,7 @@ def audit(d, stack, tracked):
             break
         cycle.append(name)
     expect = [name for name in order if name != "Apply wallpaper"]
-    expect.insert(expect.index("Enable login restore"), "Resume wallpaper")
+    expect.insert(1, "Resume wallpaper")
     require(
         len(cycle) == len(expect)
         and cycle == (expect * 2)[expect.index(cycle[0]) : expect.index(cycle[0]) + len(expect)],

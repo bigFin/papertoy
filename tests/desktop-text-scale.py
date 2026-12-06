@@ -91,9 +91,14 @@ def audit(d, stack, pids):
         )
         return app, f"[con_id={n['id']}]"
 
-    def geometry(con, dpi):
+    def geometry(con, dpi, *, editor_room=False):
+        # The multiline field is 256 zoomed points high. Keep the output
+        # narrow, but give the field room above the pinned footer so its
+        # outline and source are visible together at 200% text.
+        height = (1800 if dpi == 1 else 4000) if editor_room else 800
+        F["sway"](d, f"output {F['TARGET']} mode --custom 1280x{height}")
         F["sway"](d, "output", F["TARGET"], "scale", str(dpi))
-        if dpi == 2:
+        if dpi == 2 or editor_room:
             F["sway"](d, con, "fullscreen", "enable")
         else:
             F["sway"](d, con, "fullscreen", "disable")
@@ -102,7 +107,7 @@ def audit(d, stack, pids):
         until(
             "correct private output scale",
             lambda: any(
-                o["name"] == F["TARGET"] and o["scale"] == dpi
+                o["name"] == F["TARGET"] and o["scale"] == dpi and o["current_mode"]["height"] == height
                 for o in json.loads(d.run("swaymsg", "-rt", "get_outputs"))
             ),
         )
@@ -144,12 +149,29 @@ def audit(d, stack, pids):
                 f"{label} did not double {word}: {w0}x{h0} → {w}x{h}",
             )
 
-    def traverse(app, label, dpi):
-        for i, expected in enumerate(K["IDLE_ORDER"], 1):
-            keys.tap("Tab")
-            _, w, rgb = capture(f"{label}-tab-{i:02d}")
-            require(K["visible_focus"](d, w, rgb, 2 * dpi) == expected, "enlarged traversal skipped a control")
-        require(not P["direct"](app.pid), "navigation applied wallpaper")
+    order = K["LIBRARY_ORDER"]
+
+    def traverse(app, label, dpi, settings=False, stop_at_source=False):
+        def step(key, expected, name):
+            keys.tap(key)
+            _, w, rgb = capture(f"{label}-{name}")
+            require(K["visible_focus"](d, w, rgb, 2 * dpi) == expected,
+                    f"enlarged traversal did not reach {expected}")
+
+        step("Tab", "Library", "initial-tab")
+        if settings:
+            step("Right", "Settings", "settings-tab")
+            keys.tap("Return")
+            capture(f"{label}-settings-page")
+            controls = K["SETTINGS_ORDER"][1:]
+        else:
+            controls = order[1:]
+        for i, expected in enumerate(controls, 1):
+            step("Tab", expected, f"tab-{i:02d}")
+            if stop_at_source and expected == "Shader source":
+                return
+        require(not K["wallpaper_children"](app.pid) and not (d.config / "papertoy/launcher.toml").exists(),
+                "navigation applied wallpaper")
         keys.tap("Return")
         until("keyboard Quit", lambda: app.poll() == 0 and not F["toplevels"](d))
         receipt(
@@ -158,36 +180,47 @@ def audit(d, stack, pids):
             arm=label,
             dpi=dpi,
             text=2.0,
-            labels=K["IDLE_ORDER"],
+            labels=controls,
             quit_exit=app.returncode,
         )
 
     app, con = open_settings("live", 1.0)
     geometry(con, 1)
     base = measure("baseline")
-    geometry(con, 2)
-    enlarged("output DPI", base, measure("dpi-only"))
-    geometry(con, 1)
-    d.run(
-        *bus,
-        A["DEST"],
-        A["PPATH"],
-        "org.papertoy.Test",
-        "Set",
-        "ssv",
-        A["GNOME"],
-        "text-scaling-factor",
-        "d",
-        "2.0",
-    )
+
+    def set_text(factor):
+        d.run(
+            *bus, A["DEST"], A["PPATH"], "org.papertoy.Test", "Set", "ssv",
+            A["GNOME"], "text-scaling-factor", "d", str(factor),
+        )
+
+    # Test live text without a preceding fullscreen/DPI transition. Otherwise
+    # Sway can still be configuring the floating window when we scan its pixels.
+    set_text(2.0)
     time.sleep(0.4)
     enlarged("live text size", base, measure("live-200"))
+    receipt(d, "live zoom window geometry", rect=F["window"](d, app.pid)["rect"])
+    geometry(con, 1, editor_room=True)
     traverse(app, "live-text", 1)
     cold, con = open_settings("cold", 2.0)
     geometry(con, 1)
     enlarged("cold text size", base, measure("cold-200"))
-    geometry(con, 2)
+    geometry(con, 2, editor_room=True)
     traverse(cold, "combined", 2)
+    settings, con = open_settings("settings", 2.0)
+    geometry(con, 1)
+    traverse(settings, "settings", 1, settings=True)
+    compact_app, con = open_settings("compact", 2.0)
+    geometry(con, 1)
+    traverse(compact_app, "compact-editor", 1, stop_at_source=True)
+    require(not K["wallpaper_children"](compact_app.pid), "compact traversal applied wallpaper")
+    compact_app.terminate()
+    until("compact probe closed", lambda: compact_app.poll() is not None and not F["toplevels"](d))
+    set_text(1.0)
+    dpi_app, con = open_settings("dpi", 1.0)
+    geometry(con, 2)
+    enlarged("output DPI", base, measure("dpi-only"))
+    require(not K["wallpaper_children"](dpi_app.pid), "DPI-only probe started wallpaper")
 
 
 def main():
