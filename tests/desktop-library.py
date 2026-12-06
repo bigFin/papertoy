@@ -483,10 +483,11 @@ def run(d, stack, args):
             return rows if any(r['focused'] and r.get('text','').encode()==expected for r in rows) else None
         rows = until('keyboard edit received before close',edited)
         (d.logs/'before-hide.json').write_text(json.dumps(rows,indent=2))
-        require(not profile.exists() and not library.exists() and not P['direct'](app.pid),'editing an empty library caused side effects')
-        d.run('wtype','-M','alt','-k','F4','-m','alt')
-        until('WM close hides editor',lambda:not F['toplevels'](d))
-        # Ask the actual exported SNI menu to Quit while the editor is hidden.
+        until('unsaved shader preview', lambda: any(
+            r['name'].startswith('Live preview ·') for r in tree()))
+        require(not profile.exists() and not library.exists() and not K['wallpaper_children'](app.pid),
+                'editing an empty library caused side effects')
+        # Ask the actual exported SNI menu to Quit.
         watcher = 'org.kde.StatusNotifierWatcher'
         props = 'org.freedesktop.DBus.Properties'
         item, = sess.call(watcher,'/StatusNotifierWatcher',props,'Get','ss',watcher,'RegisteredStatusNotifierItems')[0].value
@@ -495,7 +496,21 @@ def run(d, stack, args):
         iface = 'com.canonical.dbusmenu'
         layout = sess.call(service,menu,iface,'GetLayout','iias',0,1,['label'])[1]
         q, = [c.value[0] for c in layout[2] if c.value[1].get('label',Variant('s','')).value=='Quit Papertoy Desktop']
-        sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+        def tray_quit():
+            sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+
+        press('Manage folders')
+        until('folders open', lambda: 'Back to library' in buttons(tree()))
+        tray_quit()
+        until('dirty quit confirmation above folders', lambda: 'Discard and quit' in buttons(tree()))
+        until('safe quit default above folders', lambda: buttons(tree()).get('Keep editing', {}).get('focused'))
+        keys.tap('Return')
+        until('source retained after folders quit request', edited)
+
+        d.run('wtype','-M','alt','-k','F4','-m','alt')
+        until('WM close hides editor',lambda:not F['toplevels'](d))
+        until('hidden editor releases preview helper', lambda: not P['direct'](app.pid))
+        tray_quit()
         window = F['window'](d,app.pid)
         ref = until('reopened app tree',lambda:next((r for r in apps() if bus.pid(r[0])==app.pid),None))
         rows = until('unsaved quit asks confirmation',lambda:r if 'Discard and quit' in buttons(r:=tree()) else None)
@@ -508,11 +523,12 @@ def run(d, stack, args):
         keys.tap('Tab'); keys.tap('Return')
         rows = until('first file remains unselected',lambda:r if 'First shader' in buttons(r:=tree()) and not selected(r,'First shader') else None)
         require(not buttons(rows)['Apply wallpaper']['states'][0] & (1<<8),'unexpected Apply with no selected file')
-        require((library/'First shader.glsl').read_bytes()==expected and not profile.exists() and not P['direct'](app.pid),'empty-library save affected renderer or profile')
+        require((library/'First shader.glsl').read_bytes()==expected and not profile.exists()
+                and not K['wallpaper_children'](app.pid), 'empty-library save affected renderer or profile')
         (d.logs/'empty-saved-tree.json').write_text(json.dumps(rows,indent=2))
         receipt(d,'saved first document', renderer_children=0,confirmed_profile=False, selected=False, source_sha256=digest(expected), tray_quit_cancelled=True)
         d.run('wtype','-M','alt','-k','F4','-m','alt'); until('clean hidden window',lambda:not F['toplevels'](d))
-        sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+        tray_quit()
         require(app.wait(timeout=6)==0,'tray Quit did not quit clean hidden app')
         return True
     press('Magenta')

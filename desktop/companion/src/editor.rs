@@ -237,6 +237,9 @@ fn request_leave(s: &mut Settings, tx: &mut Tx, target: Leave) {
     s.editor.invalidate();
     if s.editor.dirty() {
         s.page = crate::settings::Page::Library;
+        // The folder manager replaces the Library view, including the prompt.
+        // Reveal the confirmation without discarding either draft.
+        s.folders.open = false;
         s.editor.open = true;
         s.editor.leave = Some(target);
         s.sync_live_preview();
