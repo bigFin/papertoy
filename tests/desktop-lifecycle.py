@@ -277,6 +277,8 @@ def run(d, stack, case):
             code = app.wait(timeout=12)
             require(code == 0, f"tray controller exited with {code}")
             until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
+            sockets = list(d.runtime.glob("papertoy-*.sock"))
+            require(not sockets, f"session activation endpoint leaked: {sockets}")
 
         custom_profile = ("--profile-dir", s.dir)
         app = launch("tray-only", "--tray-only", *custom_profile)

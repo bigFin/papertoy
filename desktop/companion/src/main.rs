@@ -136,6 +136,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(primary) = session::claim(&runtime, &display, launch == Launch::Settings)? else {
         return Ok(());
     };
+    let primary = Arc::new(primary);
+    let session_endpoint = primary.clone();
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let dir = dir.unwrap_or(config.join("papertoy"));
@@ -183,6 +185,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             library,
             folders,
             login,
+            session_endpoint: Some(session_endpoint),
             ..Default::default()
         };
         if launch == Launch::TrayOnly || settings.login.managed_tray {
@@ -211,6 +214,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.worker.take();
         s.validator.take();
         s.tray.take();
+        // Rune's normal quit exits directly instead of returning from try_run.
+        if let Some(primary) = &s.session_endpoint {
+            primary.remove_endpoint();
+        }
     });
     let app = if launch == Launch::Settings {
         app

@@ -131,6 +131,7 @@ pub struct Settings {
     pub catalog_worker: Option<Sender<Command>>,
     pub worker: Option<SyncSender<Job>>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub session_endpoint: Option<Arc<crate::session::Primary>>,
     pub tray: Option<rune::Tray>,
     pub status: String,
     pub(super) status_kind: StatusKind,
