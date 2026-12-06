@@ -90,7 +90,14 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
             if capped:
                 # On this client there is exactly one layer/surface. Take the
                 # first steady stream of eight buffer attaches (not frame callbacks).
-                times = [float(t) for t in re.findall(r'\[\s*([\d.]+)\].*-> wl_surface[#@]\d+\.attach\(wl_buffer',text)]
+                # libwayland emits either elapsed milliseconds or HH:MM:SS.ffffff.
+                def milliseconds(stamp):
+                    hour, minute, second = stamp.split(':') if ':' in stamp else (None, None, stamp)
+                    if hour is None:
+                        return float(second)
+                    return (int(hour) * 3600 + int(minute) * 60 + float(second)) * 1000
+                times = [milliseconds(t) for t in re.findall(
+                    r'\[\s*([\d:.]+)\].*-> wl_surface[#@]\d+\.attach\(wl_buffer', text)]
                 if len(times) < 9:
                     return
                 elapsed = times[8] - times[1]
@@ -103,7 +110,9 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
 
     app = s.launch('controller', MAIN)
     S['status'](d,'ready','Choose a shader')
+    s.press('display-settings', 'Settings')
     s.press('target', TARGET)
+    s.press('first-library', 'Library')
     s.press('magenta', 'Magenta')
     s.press('apply-native', 'Apply wallpaper')
     pixels('native', 'sentinel')
@@ -111,6 +120,7 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     first = check_child(1, normal)
     buffer(first, 1280, 960)
     legacy = check_profile(1, s.source, None)
+    s.press('render-settings', 'Settings')
     s.press('choose-custom', 'Custom')
     # Empty custom input is not an instruction to stop or reset the old renderer.
     s.press('invalid-apply', 'Apply wallpaper')
@@ -143,6 +153,7 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     buffer(second,321,181,capped=True)
     prefs = dict(resolution=[321,181], fps_cap=8)
     check_profile(2,s.source,prefs)
+    s.press('swap-library', 'Library')
     s.press('cyan','Cyan')
     s.press('swap','Apply wallpaper')
     pixels('swapped', 'Cyan')
@@ -150,6 +161,7 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     require(check_child(2, custom) == second and live(second), 'shader-only Apply restarted')
     # A restarted renderer can fail after the previous child is gone. Never
     # report preservation of that surface or advance the known-good revision.
+    s.press('uncap-settings', 'Settings')
     s.press('uncap', 'Display rate')
     cyan_path.write_text('invalid shader!')
     s.press('restart-invalid','Apply wallpaper')
@@ -160,6 +172,17 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     pixels('restored-after-failure','Cyan')
     check_child(4,custom)
     require(saved == s.profile.read_bytes(), 'Retry wrote the file')
+    # The wallpaper uses the saved cap after Retry, but the unapplied
+    # Display rate choice is still in the draft. Don't touch the controls
+    # before applying the still-invalid file again.
+    s.press('apply-retained-draft','Apply wallpaper')
+    S['status'](d, 'retained-draft-stopped', 'Renderer stopped')
+    dead = check_child(5,custom[:-2])
+    require(not live(dead) and s.profile.read_bytes() == saved, 'retry discarded the draft or changed the saved profile')
+    s.press('retry-retained-draft','Retry')
+    pixels('restored-after-retained-draft','Cyan')
+    check_child(6,custom)
+    require(saved == s.profile.read_bytes(), 'second Retry wrote the file')
     s.quit('quit',app)
     # Model a renamed connector: a different name at identical geometry must
     # never inherit this assignment. Sway headless does not rename in place.
@@ -170,7 +193,7 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     require(set(outputs()) == {MAIN,replacement}, 'unexpected output topology')
     app = s.launch('absent-on-restart', replacement)
     S['status'](d, 'missing', 'Waiting for display')
-    absent = check_child(5,custom)
+    absent = check_child(7,custom)
     require(not live(absent) and saved == s.profile.read_bytes(), 'missing saved target was confirmed')
     F['pixels'](d, 'replacement-bare', replacement, bare)
     F['pixels'](d, 'main-bare', MAIN, bare, corners_only=True)
@@ -178,14 +201,14 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     configure(TARGET)
     s.press('retry-original','Retry')
     pixels('exact-restore','Cyan')
-    final = check_child(6,custom)
+    final = check_child(8,custom)
     buffer(final,321,181,capped=True)
     # Applying another shader, without touching the restored controls, must
     # use the saved draft preferences, not native/display-rate defaults.
     s.press('restored-draft','Magenta')
     s.press('apply-restored-draft','Apply wallpaper')
     pixels('restored-draft-magenta','Magenta')
-    require(check_child(6,custom) == final and live(final), 'restored fields did not match running renderer')
+    require(check_child(8,custom) == final and live(final), 'restored fields did not match running renderer')
     check_profile(4,s.source,prefs)
     s.quit('final-quit',app)
     return [r['pid'] for r in rows()]
