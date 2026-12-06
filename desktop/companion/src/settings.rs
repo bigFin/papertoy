@@ -666,6 +666,13 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
 
 const COMPACT_WIDTH: f32 = 520.;
 const LIBRARY_SPLIT_WIDTH: f32 = 650.;
+fn library_confirmed_notice(s: &Settings) -> Option<String> {
+    let path = s.confirmed_shader.as_deref()?;
+    Some(format!(
+        "Apply keeps the saved version of {}. Select the shader again in Library to use the current file instead.",
+        name(path)
+    ))
+}
 
 pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     // Rune lays out the entire view in zoomed points, including Kit controls
@@ -736,6 +743,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     });
     let preview = s.preview_image.as_ref().or(bundled_preview);
     let wide_library = width >= LIBRARY_SPLIT_WIDTH;
+    let confirmed_notice = library_confirmed_notice(s);
     let mut viewport = col()
         .min_w(0.)
         .gap(space::S1)
@@ -765,6 +773,13 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
+    }
+    if let Some(notice) = &confirmed_notice {
+        viewport = viewport.child(
+            caption(notice)
+                .key("library-confirmed-shader")
+                .live_region(LiveRegion::Polite),
+        );
     }
     let mut shader_list = col().min_w(0.).gap(space::S1);
     if s.listing.files.is_empty() {
@@ -1096,6 +1111,17 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_cue_follows_the_confirmed_shader() {
+        let mut s = Settings {
+            confirmed_shader: Some("/library/Tidelines.glsl".into()),
+            ..Default::default()
+        };
+        let notice = library_confirmed_notice(&s).expect("a restored shader needs a cue");
+        assert!(notice.contains("saved version of Tidelines"), "{notice}");
+        s.choose_shader("/library/Tidelines.glsl".into());
+        assert_eq!(library_confirmed_notice(&s), None);
+    }
     #[test]
     fn automatic_editor_loads_only_the_current_selection() {
         let (tx, rx) = std::sync::mpsc::channel();
