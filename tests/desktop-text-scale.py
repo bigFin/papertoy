@@ -151,7 +151,7 @@ def audit(d, stack, pids):
 
     order = K["LIBRARY_ORDER"]
 
-    def traverse(app, label, dpi, settings=False):
+    def traverse(app, label, dpi, settings=False, stop_at_source=False):
         def step(key, expected, name):
             keys.tap(key)
             _, w, rgb = capture(f"{label}-{name}")
@@ -168,6 +168,8 @@ def audit(d, stack, pids):
             controls = order[1:]
         for i, expected in enumerate(controls, 1):
             step("Tab", expected, f"tab-{i:02d}")
+            if stop_at_source and expected == "Shader source":
+                return
         require(not K["wallpaper_children"](app.pid) and not (d.config / "papertoy/launcher.toml").exists(),
                 "navigation applied wallpaper")
         keys.tap("Return")
@@ -208,6 +210,12 @@ def audit(d, stack, pids):
     settings, con = open_settings("settings", 2.0)
     geometry(con, 1)
     traverse(settings, "settings", 1, settings=True)
+    compact_app, con = open_settings("compact", 2.0)
+    geometry(con, 1)
+    traverse(compact_app, "compact-editor", 1, stop_at_source=True)
+    require(not K["wallpaper_children"](compact_app.pid), "compact traversal applied wallpaper")
+    compact_app.terminate()
+    until("compact probe closed", lambda: compact_app.poll() is not None and not F["toplevels"](d))
     set_text(1.0)
     dpi_app, con = open_settings("dpi", 1.0)
     geometry(con, 2)

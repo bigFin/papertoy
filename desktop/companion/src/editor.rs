@@ -332,7 +332,7 @@ fn action(
         .key(key)
         .press_on_return()
 }
-pub fn view(s: &Settings, k: &Kit) -> El {
+pub fn view(s: &Settings, k: &Kit, source_height: f32) -> El {
     let copying = s.editor.copy_source.is_some();
     let body = |v: &str| text(v).wrap().font(k.ty.ui).color(k.c.text_base);
     let mut page = col().w_full().py(space::S3).gap(space::S2).child(
@@ -383,6 +383,11 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                     .placeholder("File name without .glsl")
                     .on_edit(|s: &mut Settings| &mut s.editor.name)
                     .on_change(|s: &mut Settings, _| s.editor.notice.clear())
+                    .on_focus_change(|_: &mut Settings, focused, tx| {
+                        if focused {
+                            tx.scroll_into_view_in("library-page", "shader-name");
+                        }
+                    })
                     .build(k)
                     .key("shader-name")
                     .w_full(),
@@ -390,7 +395,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
             .child(
                 CodeEditor::new(&s.editor.source)
                     .language("glsl")
-                    .height(256.)
+                    .height(source_height)
                     .scroll_bar(true)
                     .label("Shader source")
                     .description(if copying {
@@ -403,6 +408,11 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                     .on_change(|s: &mut Settings, _| {
                         s.editor.invalidate();
                         s.sync_live_preview();
+                    })
+                    .on_focus_change(|_: &mut Settings, focused, tx| {
+                        if focused {
+                            tx.scroll_into_view_in("library-page", "shader-source");
+                        }
                     })
                     .build(k)
                     .key("shader-source"),

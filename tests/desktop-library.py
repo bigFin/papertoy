@@ -170,6 +170,38 @@ def run(d, stack, args):
         F['wire'](d, 5, 4)
 
     until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'compact-editor':
+        F['sway'](d, f'[con_id={window["id"]}]', 'resize', 'set', '540', '350')
+        until('compact window', lambda: F['window'](d, app.pid)['rect']['height'] <= 370)
+        # Bring the edit command into view using normal keyboard traversal.
+        for _ in range(16):
+            keys.tap('Tab')
+            if buttons(tree()).get('Edit a copy', {}).get('focused'):
+                break
+        else:
+            raise F['Failure']('Edit a copy was not reachable at compact size')
+        keys.tap('Return')
+        until('source focused by Edit a copy', lambda: any(
+            r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        keys.tap('Shift+Tab')
+        until('name focused', lambda: any(r['name'] == 'File name' and r['focused'] for r in tree()))
+        keys.tap('Tab')
+        until('source focused by Tab', lambda: any(r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        time.sleep(.35)
+        capture('compact-editor-focus')
+        w, _, rgb, _ = F['frame'](d, F['TARGET'])
+        # AT-SPI identified the focused field. Check that both horizontal
+        # edges of its actual focus outline are visible, not just a clipped
+        # top edge; OCR of small GLSL is not reliable at this geometry.
+        outline = {}
+        for match in re.finditer(K['RING'], rgb):
+            if match.start() % 3 == 0:
+                y = match.start() // 3 // w
+                outline[y] = outline.get(y, 0) + 1
+        edges = sorted(y for y, count in outline.items() if count >= 100)
+        require(edges and edges[-1] - edges[0] >= 64, 'the focused source field is clipped')
+        require(not profile.exists(), 'compact editor navigation changed the wallpaper')
+        return True
     if args.case == 'pace':
         press('Pipes')
         until('live Pipes', lambda: any(r['name'].startswith('Live preview ·') for r in tree()))
@@ -907,7 +939,7 @@ def main():
     for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
         p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
     p.add_argument('--evidence', required=True, type=Path)
-    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'copy', 'tabs', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):

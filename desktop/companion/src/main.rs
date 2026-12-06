@@ -215,12 +215,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.handle().update(move |s, _| s.tray = icon);
     let ui = app.handle();
     let live = if let Some(helper) = preview_helper.clone() {
-        let (control, worker) = live_preview::new(helper, app.handle(), stop.clone())?;
-        app.handle().update(move |s, _| {
-            s.live_preview = Some(control);
-            s.sync_live_preview();
-        });
-        Some(worker)
+        match live_preview::new(helper, app.handle(), stop.clone()) {
+            Ok((control, worker)) => {
+                app.handle().update(move |s, _| {
+                    s.live_preview = Some(control);
+                    s.sync_live_preview();
+                });
+                Some(worker)
+            }
+            Err(error) => {
+                eprintln!("PaperToy: Live preview unavailable; using still previews: {error}");
+                None
+            }
+        }
     } else {
         None
     };

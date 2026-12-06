@@ -280,9 +280,11 @@ impl Settings {
         self.window_open && self.page == Page::Library && !self.folders.open
     }
     pub(super) fn sync_still_preview(&mut self) {
-        let target = (self.still_only && self.preview_enabled && self.preview_visible())
-            .then(|| self.available().cloned())
-            .flatten();
+        let target = ((self.still_only || self.live_preview.is_none())
+            && self.preview_enabled
+            && self.preview_visible())
+        .then(|| self.available().cloned())
+        .flatten();
         if self.still_attempt.as_deref() != target.as_ref() {
             self.still_attempt = None;
             self.preview_image = None;
@@ -816,7 +818,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         library = library.child(caption(&s.saved_shader_notice).live_region(LiveRegion::Polite));
     }
     if s.editor.open {
-        library = library.child(crate::editor::view(s, k));
+        // Keep the code field short enough to reveal above the footer. Height
+        // is in zoomed points, so this also covers enlarged text.
+        let reserved = if compact { 132. } else { 226. };
+        let source_height = (height - reserved).clamp(84., 256.);
+        library = library.child(crate::editor::view(s, k, source_height));
     }
     let mut brightness = col().w_full().gap(space::S1).child(
         button(k, "Wallpaper brightness", ButtonVariant::Neutral, |s, _| {
@@ -1110,6 +1116,25 @@ mod tests {
         s.preview_finished(still, Err("old still".into()));
         assert!(s.live_generation.is_some());
         assert!(!s.preview_notice.contains("old still"));
+    }
+
+    #[test]
+    fn packaged_preview_uses_a_still_when_the_live_worker_is_unavailable() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            validator: Some(tx),
+            preview_enabled: true,
+            window_open: true,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request::Preview(path)) if path.as_path() == std::path::Path::new("/A.glsl")
+        ));
     }
 
     #[test]
