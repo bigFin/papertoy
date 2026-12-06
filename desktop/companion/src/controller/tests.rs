@@ -52,7 +52,13 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
     assert_eq!(saved.profile.shader_source, "seed");
     assert_eq!(saved.profile.brightness, 50);
     assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
-    let changed = seed("{policy = 'all'}").replace("revision = 7", "revision = 9");
+    let changed = seed("'new-output'")
+        .replace("revision = 7", "revision = 9")
+        .replace(
+            "shader_source = 'seed'",
+            "shader_source = 'external winner'",
+        )
+        + "brightness = 35\n";
     fs::write(&disk, &changed).unwrap();
     assert!(
         c.work(Job(3, apply(25)))
@@ -60,7 +66,26 @@ fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
             .contains("saved wallpaper changed")
     );
     assert!(c.retry);
-    assert_eq!(fs::read_to_string(disk).unwrap(), changed);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), changed);
+
+    assert!(
+        c.work(Job(4, Action::Retry))
+            .unwrap()
+            .contains("Restored seed on new-output")
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), changed);
+    assert_eq!(
+        fs::read_to_string(root.join("source")).unwrap(),
+        "external winner"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("argv")).unwrap(),
+        "--no-audio\n--output\nnew-output\n--brightness\n35"
+    );
+    assert!(c.work(Job(5, apply(25))).unwrap().contains("revision 10"));
+    let saved = store::load(&dir).unwrap().unwrap();
+    assert_eq!(saved.profile.shader_source, "external winner");
+    assert_eq!(saved.profile.brightness, 25);
 }
 
 #[test]
