@@ -105,6 +105,278 @@ impl Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Fixtures live under the build's own output directory, not tempdir():
+    // that keeps them inside a path this checkout resolves normally on every
+    // platform the desktop tests run on, and each test gets a fresh copy.
+    fn tmp(name: &str) -> PathBuf {
+        let dir = Path::new(env!("OUT_DIR")).join("login-tests").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn executable(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o111)).unwrap();
+    }
+
+    fn entry(share: &Path, exec: &str) {
+        fs::create_dir_all(share.join("applications")).unwrap();
+        fs::write(
+            share.join("applications").join(ENTRY),
+            format!("[Desktop Entry]\nType=Application\nName=Papertoy Settings\nExec={exec}\n"),
+        )
+        .unwrap();
+    }
+
+    // Fabric joins the package into a profile and rewrites the desktop entry to
+    // the profile wrapper. Lookup accepts that wrapper and keeps the stable
+    // profile spelling in Exec, because the store target changes on upgrade.
+    #[test]
+    fn accepts_profile_share_sibling_bin_and_writes_stable_exec() {
+        let dir = tmp("profile");
+        executable(&dir.join("store/real-package/bin/papertoy-desktop"));
+        let profile = dir.join("profile");
+        std::os::unix::fs::symlink(dir.join("store/real-package"), &profile).unwrap();
+        let root = profile.join("share");
+        let launcher_path = profile.join("bin/papertoy-desktop");
+        entry(&root, launcher_path.to_str().unwrap());
+        assert_eq!(launcher(std::iter::once(root)), Some(launcher_path.clone()));
+        assert_eq!(
+            contents(&launcher_path).unwrap(),
+            format!(
+                "{HEADER}Exec=\"{}\" --background\n",
+                launcher_path.display()
+            ),
+            "Exec must keep the stable profile path so upgrades do not break it"
+        );
+    }
+
+    // The installed entry can name a symlink chain that reaches the launcher
+    // through a different spelling than the sibling `bin` path. Lookup must
+    // compare resolved paths, and return the stable sibling spelling.
+    #[test]
+    fn accepts_exec_canonicalized_through_symlinks() {
+        let dir = tmp("symlinks");
+        let root = dir.join("share");
+        let real = dir.join("store/real-package/bin");
+        executable(&real.join("papertoy-desktop"));
+        std::os::unix::fs::symlink(&real, dir.join("bin")).unwrap();
+        // A per-file link, so this fails if either side is compared as text
+        // instead of resolved, and if a store upgrade replaces the file.
+        let installed = dir.join("installed");
+        fs::create_dir_all(&installed).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("bin/papertoy-desktop"),
+            installed.join("papertoy-desktop"),
+        )
+        .unwrap();
+        entry(&root, &installed.join("papertoy-desktop").to_string_lossy());
+        assert_eq!(
+            launcher(std::iter::once(root)),
+            Some(dir.join("bin/papertoy-desktop"))
+        );
+    }
+
+    #[test]
+    fn rejects_absent_share_root_or_entry() {
+        let dir = tmp("absent");
+        let root = dir.join("share");
+        let stable = dir.join("bin/papertoy-desktop");
+        executable(&stable);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(launcher(std::iter::once(root.clone())), None, "no entry");
+        assert_eq!(
+            launcher(std::iter::once(dir.join("missing/share"))),
+            None,
+            "share root absent"
+        );
+        entry(&root, stable.to_str().unwrap());
+        assert_eq!(launcher(std::iter::once(root)), Some(stable));
+    }
+
+    #[test]
+    fn rejects_mismatched_entry_relative_or_store_roots() {
+        let dir = tmp("mismatch");
+        let root = dir.join("share");
+        let stable = dir.join("bin/papertoy-desktop");
+        executable(&stable);
+        let other = dir.join("other/bin/papertoy-desktop");
+        executable(&other);
+        // Run from this test's directory, so the relative spellings below
+        // resolve here; rejecting them then shows the absolute-path rule.
+        env::set_current_dir(&dir).unwrap();
+        fs::create_dir_all("share").unwrap();
+        fs::create_dir_all("bin").unwrap();
+        for exec in [
+            other.to_str().unwrap(),
+            "papertoy-desktop",
+            "./bin/papertoy-desktop",
+            "/nix/store/00-real-package/bin/papertoy-desktop",
+            "",
+        ] {
+            entry(&root, exec);
+            assert_eq!(
+                launcher(std::iter::once(root.clone())),
+                None,
+                "Exec={exec:?}"
+            );
+        }
+        // A launcher spelled through a relative path: its own text still
+        // matches what `contents` would write, so only the absolute-path rule
+        // rejects it.
+        entry(&root, "bin/papertoy-desktop");
+        assert_eq!(
+            launcher(std::iter::once(root.clone())),
+            None,
+            "relative Exec"
+        );
+        entry(&root, stable.to_str().unwrap());
+        assert_eq!(
+            launcher(std::iter::once(root.clone())),
+            Some(stable.clone()),
+            "control: a valid entry passes"
+        );
+        assert_eq!(
+            launcher(std::iter::once(PathBuf::from("share"))),
+            None,
+            "relative root, even with a valid entry in it"
+        );
+        assert_eq!(
+            launcher(std::iter::once(PathBuf::from(
+                "/nix/store/00-package/share"
+            ))),
+            None,
+            "store roots change on upgrade"
+        );
+    }
+
+    #[test]
+    fn rejects_launcher_that_is_not_an_executable_file() {
+        let dir = tmp("mode");
+        let root = dir.join("share");
+        let stable = dir.join("bin/papertoy-desktop");
+        executable(&stable);
+        entry(&root, stable.to_str().unwrap());
+        assert_eq!(
+            launcher(std::iter::once(root.clone())),
+            Some(stable.clone())
+        );
+        fs::set_permissions(&stable, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            launcher(std::iter::once(root.clone())),
+            None,
+            "not executable"
+        );
+        fs::remove_file(&stable).unwrap();
+        fs::create_dir(&stable).unwrap();
+        assert_eq!(launcher(std::iter::once(root)), None, "directory, not file");
+
+        // A profile's `bin` is a link to the package, so the launcher reached
+        // through it is a link too; the mode that counts is the file's own.
+        let dir = tmp("mode-link");
+        let root = dir.join("share");
+        executable(&dir.join("store/package/bin/papertoy-desktop"));
+        std::os::unix::fs::symlink(dir.join("store/package/bin"), dir.join("bin")).unwrap();
+        let linked = dir.join("bin/papertoy-desktop");
+        entry(&root, linked.to_str().unwrap());
+        assert_eq!(
+            launcher(std::iter::once(root.clone())),
+            Some(linked.clone())
+        );
+        let real = dir.join("store/package/bin/papertoy-desktop");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            launcher(std::iter::once(root)),
+            None,
+            "the target behind a link must be executable too"
+        );
+    }
+
+    // XDG_DATA_DIRS can list several roots. One that has no usable entry must
+    // not hide a later root that does.
+    #[test]
+    fn skips_unusable_roots_and_retries_a_later_match() {
+        let dir = tmp("roots");
+        let empty = dir.join("empty/share");
+        fs::create_dir_all(&empty).unwrap();
+        let stale = dir.join("stale/share");
+        executable(&dir.join("stale/bin/papertoy-desktop"));
+        entry(&stale, "/nix/store/00-old/bin/papertoy-desktop");
+        let good = dir.join("good/share");
+        let good_launcher = dir.join("good/bin/papertoy-desktop");
+        executable(&good_launcher);
+        entry(&good, good_launcher.to_str().unwrap());
+        assert_eq!(
+            launcher(vec![empty, stale, good].into_iter()),
+            Some(good_launcher)
+        );
+    }
+
+    #[test]
+    fn managed_autostart_contents_must_match_the_stable_scheme() {
+        let dir = tmp("managed");
+        let file = dir.join("autostart").join(ENTRY);
+        // Keep the fixture root out of the long Exec below, or it repeats
+        // itself along with the padding.
+        let link = dir.join("m");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let exe = link.join("bin/papertoy-desktop");
+        let good = contents(&exe).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // At 8192 bytes the file is over the cap; one byte less is under it.
+        // Both are still a valid entry as text, so the cap is the only thing
+        // that can tell them apart.
+        let entry_of = |len: usize| {
+            let (head, tail) = good.split_once("Exec=\"").unwrap();
+            let path = tail.strip_suffix("\" --background\n").unwrap();
+            let pad = len - good.len();
+            format!("{head}Exec=\"{path}{}\" --background\n", " ".repeat(pad))
+        };
+        let write = |s: &str| {
+            fs::write(&file, s).unwrap();
+            Login::managed(&file)
+        };
+        assert_eq!(entry_of(8191).len(), 8191);
+        assert!(write(&entry_of(8191)), "under the cap");
+        assert_eq!(entry_of(8192).len(), 8192);
+        assert!(!write(&entry_of(8192)), "at the cap");
+        assert!(write(&good), "canonical stable entry");
+        for bad in [
+            good.replace(" --background\n", "\n"),
+            good.replace("Terminal=false", "Terminal=true"),
+            good.replace("Exec=\"", "Exec="),
+            good.replace("X-Papertoy-Managed=true\n", ""),
+            format!("{good}Exec=/tmp/other\n"),
+            // Long, but under the cap: rejected for its text, not its size.
+            format!("{good}{}", "x".repeat(8191 - good.len())),
+            "# custom\n".into(),
+        ] {
+            assert!(!write(&bad), "rejected variant {bad:?}");
+        }
+        // An entry filed here that names a launcher through a relative path:
+        // its own text still matches what `contents` would write for that
+        // path, so only the absolute-path rule rejects it.
+        assert!(!write(
+            &contents(Path::new("bin/papertoy-desktop")).unwrap()
+        ));
+
+        // Control: an entry that names another absolute launcher is still
+        // managed, so the loop above is not rejecting because of the fixture.
+        let control = contents(&dir.join("other/bin/papertoy-desktop")).unwrap();
+        assert!(write(&control), "control: another absolute launcher passes");
+        fs::write(&file, &good).unwrap();
+        let link = dir.join("link.desktop");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(!Login::managed(&link), "symlinked entries are refused");
+        assert!(
+            !Login::managed(&dir.join("missing.desktop")),
+            "absent entry"
+        );
+    }
+
     #[test]
     fn never_overwrites_other_entries_or_removes_hand_edits() {
         let dir = tempfile::tempdir().unwrap();
