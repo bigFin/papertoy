@@ -397,6 +397,11 @@ impl Settings {
             _ => StatusKind::Pending,
         };
         let is_apply = matches!(action, Action::Apply(..));
+        let message = match action {
+            Action::LoadDraft => "Reading saved wallpaper…",
+            Action::Retry => "Retrying…",
+            _ => "Waiting for renderer…",
+        };
         if worker.try_send(Job(id, action)).is_err() {
             self.status("Worker unavailable. Restart Settings.".into());
             return;
@@ -407,7 +412,7 @@ impl Settings {
                 .insert(id, self.preference_draft.current);
         }
         self.generation = id;
-        self.set_status(pending, "Waiting for renderer…".into());
+        self.set_status(pending, message.into());
     }
     pub fn report(&mut self, r: Report) {
         if r.id != self.generation {
@@ -970,22 +975,6 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         })
         .or_else(|| s.confirmed_shader.as_deref().map(name))
         .unwrap_or("None");
-    let login_control = button(
-        k,
-        if s.login.enabled {
-            "Disable login restore"
-        } else {
-            "Enable login restore"
-        },
-        ButtonVariant::Neutral,
-        |s, _| {
-            s.login_notice = s
-                .login
-                .toggle()
-                .map(str::to_owned)
-                .unwrap_or_else(|e| format!("Login restore: {e}"));
-        },
-    );
     let mut actions = row().gap(space::S2).flex_wrap();
     if s.playback != Playback::Paused {
         actions = actions.child(
@@ -1006,13 +995,41 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     }
     let window_actions = window_actions(k);
     let section = || col().w_full().gap(space::S1);
+    let startup = section().child(heading("Startup"));
+    let startup = if s.login.managed_tray {
+        startup.child(caption(crate::login::MANAGED_TRAY_NOTICE))
+    } else {
+        startup
+            .child(button(
+                k,
+                if s.login.enabled {
+                    "Disable login restore"
+                } else {
+                    "Enable login restore"
+                },
+                ButtonVariant::Neutral,
+                |s, _| {
+                    s.login_notice = s
+                        .login
+                        .toggle()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|e| format!("Login restore: {e}"));
+                },
+            ))
+            .child(
+                text(&s.login_notice)
+                    .wrap()
+                    .live_region(LiveRegion::Polite)
+                    .font(k.ty.ui)
+                    .color(k.c.text_base),
+            )
+    };
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
         .child(brightness)
         .child(section().child(heading("Audio")).child(audio_controls(s, k))
             .child(caption("System playback uses output audio, never a microphone. Capture may be unavailable.")))
-        .child(section().child(heading("Startup")).child(login_control)
-            .child(text(&s.login_notice).wrap().live_region(LiveRegion::Polite).font(k.ty.ui).color(k.c.text_base)));
+        .child(startup);
     let content = if s.page == Page::Library {
         library.w_full().min_w(0.).px(gutter).py(space::S3)
     } else {

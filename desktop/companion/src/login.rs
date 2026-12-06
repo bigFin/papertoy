@@ -7,13 +7,17 @@ use std::{
 };
 
 const ENTRY: &str = "io.github.bigFin.PapertoyDesktop.desktop";
+const TRAY_MARKER: &str = "papertoy-desktop/start-in-tray-managed";
 const HEADER: &str = "[Desktop Entry]\nType=Application\nName=Restore Papertoy wallpaper\nTerminal=false\nStartupNotify=false\nX-Papertoy-Managed=true\n";
+pub const MANAGED_TRAY_NOTICE: &str =
+    "Your configuration manages startup. Papertoy starts in the tray without restoring wallpaper.";
 
 #[derive(Default)]
 pub struct Login {
     file: PathBuf,
     launcher: Option<PathBuf>,
     pub enabled: bool,
+    pub managed_tray: bool,
 }
 
 // Keep the profile symlink spelling in Exec; its store target changes on upgrade.
@@ -41,16 +45,19 @@ fn contents(exe: &Path) -> io::Result<String> {
     Ok(format!("{HEADER}Exec=\"{s}\" --background\n"))
 }
 impl Login {
-    pub fn discover(config: PathBuf, data: PathBuf) -> Self {
+    pub fn discover(config: PathBuf, data: PathBuf) -> io::Result<Self> {
+        // This is per user and deliberately independent of --profile-dir.
+        let managed_tray = config.join(TRAY_MARKER).try_exists()?;
         let dirs = env::var_os("XDG_DATA_DIRS")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let file = config.join("autostart").join(ENTRY);
-        Self {
+        Ok(Self {
             enabled: Self::managed(&file),
             file,
             launcher: launcher(std::iter::once(data).chain(env::split_paths(&dirs))),
-        }
+            managed_tray,
+        })
     }
     fn managed(path: &Path) -> bool {
         // Refuse links or hand-edited entries, even if they use our desktop ID.
@@ -67,6 +74,9 @@ impl Login {
         })
     }
     pub fn toggle(&mut self) -> io::Result<&'static str> {
+        if self.managed_tray {
+            return Err(io::Error::other(MANAGED_TRAY_NOTICE));
+        }
         if self.enabled {
             if !Self::managed(&self.file) {
                 return Err(io::Error::other(
@@ -98,7 +108,9 @@ impl Login {
             }
         })?;
         self.enabled = true;
-        Ok("Login restore enabled. Your saved wallpaper will start without opening Settings.")
+        Ok(
+            "Login restore enabled. If your desktop runs XDG autostart entries, PaperToy can restore your saved wallpaper without opening Settings.",
+        )
     }
 }
 
@@ -384,7 +396,7 @@ mod tests {
         let mut login = Login {
             file: file.clone(),
             launcher: Some("/test profile/bin/papertoy-desktop".into()),
-            enabled: false,
+            ..Login::default()
         };
         login.toggle().unwrap();
         assert!(Login::managed(&file));
@@ -394,5 +406,33 @@ mod tests {
         assert!(login.toggle().is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "# custom\n");
         assert!(contents(Path::new("/test/%u/bin/papertoy-desktop")).is_err());
+    }
+
+    #[test]
+    fn managed_tray_disables_toggle_without_touching_legacy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let data = dir.path().join("data");
+        let file = config.join("autostart").join(ENTRY);
+        let marker = config.join(TRAY_MARKER);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let existing = contents(Path::new("/test profile/bin/papertoy-desktop")).unwrap();
+        fs::write(&file, &existing).unwrap();
+        fs::write(&marker, "").unwrap();
+
+        let mut policy = Login::discover(config.clone(), data.clone()).unwrap();
+        assert!(policy.managed_tray && policy.enabled);
+        assert_eq!(
+            policy.toggle().unwrap_err().to_string(),
+            MANAGED_TRAY_NOTICE
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), existing);
+
+        fs::remove_file(marker).unwrap();
+        let mut policy = Login::discover(config, data).unwrap();
+        assert!(!policy.managed_tray && policy.enabled);
+        policy.toggle().unwrap();
+        assert!(!file.exists());
     }
 }

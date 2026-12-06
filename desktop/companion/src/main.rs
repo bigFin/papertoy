@@ -24,7 +24,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings and restore the saved wallpaper. --background restores without opening Settings and leaves an existing controller alone. Login restore is off by default; enable or disable it in Settings.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings and restore the saved wallpaper. --background restores without opening Settings. --tray-only starts in the tray without restoring wallpaper, even when Settings opens later. A managed tray startup configuration also suppresses automatic restore. Both flags leave an existing controller alone. App-managed login restore is off by default.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -37,6 +37,13 @@ fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
             .join(fallback),
     )
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Settings,
+    Background,
+    TrayOnly,
+}
+
 #[derive(Debug)]
 struct Options {
     renderer: PathBuf,
@@ -44,7 +51,7 @@ struct Options {
     output: Option<String>,
     dir: Option<PathBuf>,
     library: Option<PathBuf>,
-    background: bool,
+    launch: Launch,
 }
 
 fn parse_options(
@@ -55,11 +62,19 @@ fn parse_options(
     let mut output = None;
     let mut dir = None;
     let mut library = None;
-    let mut background = false;
+    let mut launch = Launch::Settings;
 
     while let Some(key) = args.next() {
-        if key == "--background" {
-            background = true;
+        let mode = match key.to_str() {
+            Some("--background") => Some(Launch::Background),
+            Some("--tray-only") => Some(Launch::TrayOnly),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            if launch != Launch::Settings && launch != mode {
+                return Err("--background and --tray-only are mutually exclusive".into());
+            }
+            launch = mode;
             continue;
         }
         if matches!(key.to_str(), Some("--help" | "-h")) {
@@ -95,7 +110,7 @@ fn parse_options(
         output,
         dir,
         library,
-        background,
+        launch,
     }))
 }
 
@@ -106,7 +121,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         output,
         dir,
         library,
-        background,
+        launch,
     }) = parse_options(env::args_os().skip(1))?
     else {
         println!("{HELP}");
@@ -118,14 +133,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !fs::metadata(runtime.join(&display)).is_ok_and(|m| m.file_type().is_socket()) {
         return Err("WAYLAND_DISPLAY does not name a Wayland session socket".into());
     }
-    let Some(primary) = session::claim(&runtime, &display, !background)? else {
+    let Some(primary) = session::claim(&runtime, &display, launch == Launch::Settings)? else {
         return Ok(());
     };
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let dir = dir.unwrap_or(config.join("papertoy"));
     let library = library.unwrap_or(data.join("papertoy/shaders"));
-    let login = login::Login::discover(config, data);
+    let login = login::Login::discover(config, data)?;
     let folders = folders::Folders::load(&dir, &library);
     let roots = folders.roots(&library);
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
@@ -170,9 +185,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             login,
             ..Default::default()
         };
-        if background {
+        if launch == Launch::TrayOnly || settings.login.managed_tray {
+            settings.send(controller::Action::LoadDraft);
+        } else if launch == Launch::Background {
             settings.send(controller::Action::LoginRestore);
         }
+        // Ordinary Settings launches restore on the first window-ready event.
         settings
     })
     .args([])
@@ -194,7 +212,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s.validator.take();
         s.tray.take();
     });
-    let app = if background { app.windowless() } else { app };
+    let app = if launch == Launch::Settings {
+        app
+    } else {
+        app.windowless()
+    };
     let opener = app.handle();
     let listener = primary.listener.try_clone()?;
     std::thread::Builder::new()
@@ -299,6 +321,28 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn launch_flags_are_idempotent_but_mutually_exclusive() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(parse(&[]).unwrap().unwrap().launch, Launch::Settings);
+        for (flag, mode) in [
+            ("--background", Launch::Background),
+            ("--tray-only", Launch::TrayOnly),
+        ] {
+            assert_eq!(parse(&[flag]).unwrap().unwrap().launch, mode);
+            assert_eq!(parse(&[flag, flag]).unwrap().unwrap().launch, mode);
+        }
+        for args in [
+            ["--background", "--tray-only"],
+            ["--tray-only", "--background"],
+        ] {
+            assert_eq!(
+                parse(&args).unwrap_err().to_string(),
+                "--background and --tray-only are mutually exclusive"
+            );
+        }
+    }
 
     #[test]
     fn validator_option_is_optional_and_single_use() {
