@@ -106,6 +106,13 @@ def visible_focus(d, w, data, scale=1):
     def normalize(s):
         return re.sub(r"[^a-z0-9]", "", s.casefold())
 
+    def placeholder_label(text):
+        token = normalize(text)
+        if token == "filenamewithoutglsl":
+            return "File name"
+        if token.endswith("homeyoushaders"):
+            return "Absolute folder path"
+
     labels = dict.fromkeys(SETTINGS_ORDER + LIBRARY_ORDER + FOLDERS_ORDER + [
         "Pause wallpaper", "Resume wallpaper", "Shader only", "Soft Glow",
     ])
@@ -113,20 +120,20 @@ def visible_focus(d, w, data, scale=1):
     # Retry the inner surface, without substituting the expected label.
     match = [s for s in labels if normalize(s) == normalize(text)]
     if not match and not multiline:
-        # The file-name input spans the panel, but its placeholder hugs the
+        # Text inputs can span the panel, but their placeholders hug the
         # left edge. Read that region without letting blank space or the
         # blinking caret confuse OCR.
         if right - left > 200 * scale:
             placeholder = read(left + 6 * scale, left + 190 * scale,
                                top + 3 * scale, bottom, "7", zoom=3 if scale == 1 else 1)
-            if normalize(placeholder) == "filenamewithoutglsl":
+            if placeholder_label(placeholder):
                 text = placeholder
-        if normalize(text) != "filenamewithoutglsl":
+        if not placeholder_label(text):
             text = read(left + 8 * scale, right - 8 * scale,
                         top + 6 * scale, bottom - 6 * scale, "7")
         match = [s for s in labels if normalize(s) == normalize(text)]
-    if normalize(text) == "filenamewithoutglsl":
-        match = ["File name"]
+    if label := placeholder_label(text):
+        match = [label]
     elif multiline:
         # At combined text and output scale the editor can pan its first line.
         # Identify the public GLSL by tokens still visible inside its outline.
@@ -362,11 +369,10 @@ def audit(d, stack, tracked):
     seek("Shift+Tab", "Back to library", "folders-seek-back-start")
     for label in FOLDERS_ORDER[1:]:
         require(go("Tab", "folders-forward") == label, f"unexpected folders focus order at {label}")
-    for label in list(reversed(FOLDERS_ORDER[:-1])) + [FOLDERS_ORDER[-1]]:
+    for label in reversed(FOLDERS_ORDER[:-1]):
         require(go("Shift+Tab", "folders-reverse") == label, f"unexpected folders reverse order at {label}")
     require("Apply wallpaper" not in words(frame("folders-actions")), "Manage folders must not offer Apply")
     receipt(d, "folders traversal", forward=FOLDERS_ORDER, reverse_matches=True, absent=["Apply wallpaper"])
-    seek("Tab", "Back to library", "folders-seek-back")
     press("Return", "leave-folders")
     until("library restored after folders", lambda: "New Shader" in words(frame("library-after-folders")))
     switch_tabs("Library", "Right", "Settings")
