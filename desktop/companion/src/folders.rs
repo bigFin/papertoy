@@ -339,7 +339,11 @@ pub fn view(s: &Settings, k: &Kit, gutter: f32) -> El {
             body(s.folders.load_error.as_deref().unwrap_or(&s.folders.notice))
                 .key("folder-notice")
                 .live_region(LiveRegion::Polite),
-        );
+        )
+        // Hide and Quit stay reachable here like on Library and Settings, so a
+        // person managing folders isn't stuck. This page never applies a
+        // wallpaper, so it shows no Apply control.
+        .child(crate::settings::window_actions(k));
     col()
         .key("folders-page")
         .w_full()

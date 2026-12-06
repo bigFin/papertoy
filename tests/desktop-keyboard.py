@@ -55,6 +55,13 @@ LIBRARY_ORDER = [
     "Format GLSL", "Back to library", "Apply wallpaper", "Hide settings",
     "Quit Papertoy Desktop",
 ]
+# Manage folders has no Apply (it never changes the wallpaper), but keeps the
+# same window actions as the Library page. Traversal begins at Back to library,
+# which is the first focusable control below the toolbar tabs.
+FOLDERS_ORDER = [
+    "Back to library", "Add bundled shaders", "Choose folder…",
+    "Absolute folder path", "Add folder", "Hide settings", "Quit Papertoy Desktop",
+]
 EVDEV_CODES = {"Tab": 15, "Shift+Tab": 15, "Return": 28, "Space": 57, "Left": 105, "Right": 106}
 RING = bytes.fromhex("92d2ca")  # Osaka Jade's solid dark focus outline.
 
@@ -99,7 +106,7 @@ def visible_focus(d, w, data, scale=1):
     def normalize(s):
         return re.sub(r"[^a-z0-9]", "", s.casefold())
 
-    labels = dict.fromkeys(SETTINGS_ORDER + LIBRARY_ORDER + [
+    labels = dict.fromkeys(SETTINGS_ORDER + LIBRARY_ORDER + FOLDERS_ORDER + [
         "Pause wallpaper", "Resume wallpaper", "Shader only", "Soft Glow",
     ])
     # Rounded corners can be misread as letters, especially at high DPI.
@@ -342,6 +349,26 @@ def audit(d, stack, tracked):
         require(focus(data) == label, f"unexpected reverse focus order at {label}")
     require(not profile.exists() and not wallpaper_children(app.pid), "traversal changed wallpaper")
     receipt(d, "idle traversal", forward=LIBRARY_ORDER, reverse_matches=True, untouched_profile=True)
+
+    # Manage folders replaces the Library page, so the window actions only stay
+    # reachable there if that page renders them too. Tab through an untouched
+    # page from Back to library: this proves the same Hide/Quit controls appear,
+    # in the same order, and that no Apply is offered (folders never change the
+    # wallpaper). Activation of Hide and the dirty Quit guard are shared code
+    # already exercised by desktop-library.py; this case guards the page itself.
+    seek("Tab", "Manage folders", "seek-folders-entry")
+    press("Return", "open-folders-clean")
+    until("folders page visible", lambda: "Back to library" in words(frame("folders-open")))
+    seek("Shift+Tab", "Back to library", "folders-seek-back-start")
+    for label in FOLDERS_ORDER[1:]:
+        require(go("Tab", "folders-forward") == label, f"unexpected folders focus order at {label}")
+    for label in list(reversed(FOLDERS_ORDER[:-1])) + [FOLDERS_ORDER[-1]]:
+        require(go("Shift+Tab", "folders-reverse") == label, f"unexpected folders reverse order at {label}")
+    require("Apply wallpaper" not in words(frame("folders-actions")), "Manage folders must not offer Apply")
+    receipt(d, "folders traversal", forward=FOLDERS_ORDER, reverse_matches=True, absent=["Apply wallpaper"])
+    seek("Tab", "Back to library", "folders-seek-back")
+    press("Return", "leave-folders")
+    until("library restored after folders", lambda: "New Shader" in words(frame("library-after-folders")))
     switch_tabs("Library", "Right", "Settings")
     for label in order[1:]:
         require(go("Tab", "settings-forward") == label, "unexpected Settings focus order")

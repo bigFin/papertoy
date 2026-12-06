@@ -550,6 +550,26 @@ fn button(
         .key(label)
         .press_on_return()
 }
+// Hide and Quit belong to the window, not one page. Keep one definition so the
+// footer, the folder manager, and any future page expose the same controls,
+// keys, and behavior.
+pub(super) fn window_actions(k: &Kit) -> El {
+    row()
+        .gap(space::S2)
+        .flex_wrap()
+        .child(button(
+            k,
+            "Hide settings",
+            ButtonVariant::GhostMuted,
+            |_, tx| tx.close_window(),
+        ))
+        .child(button(
+            k,
+            "Quit Papertoy Desktop",
+            ButtonVariant::GhostMuted,
+            crate::editor::request_quit,
+        ))
+}
 fn audio_controls(s: &Settings, k: &Kit) -> El {
     let mut modes = row().flex_wrap().gap(space::S2);
     for (label, mode) in [
@@ -984,21 +1004,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             s.send(Action::Retry)
         }));
     }
-    let window_actions = row()
-        .gap(space::S2)
-        .flex_wrap()
-        .child(button(
-            k,
-            "Hide settings",
-            ButtonVariant::GhostMuted,
-            |_, tx| tx.close_window(),
-        ))
-        .child(button(
-            k,
-            "Quit Papertoy Desktop",
-            ButtonVariant::GhostMuted,
-            crate::editor::request_quit,
-        ));
+    let window_actions = window_actions(k);
     let section = || col().w_full().gap(space::S1);
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
