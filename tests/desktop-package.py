@@ -61,11 +61,12 @@ def test(d, stack, profile):
     cli = Path('bin/papertoy-desktop')
     validator = Path('libexec/validate-glsl')
     icon = Path('share/icons/hicolor/scalable/apps') / (APP + '.svg')
+    symbolic = icon.with_name(APP + '-symbolic.svg')
     root = Path(__file__).resolve().parents[1]
     notices = Path('share/licenses/papertoy-desktop')
     expected_notices = {notices / p.name: p for p in (root / 'desktop/companion/notices').iterdir()}
     expected_notices[notices / 'PaperToy-GPL-3.0.txt'] = root / 'LICENSE'
-    installed = (entry, cli, validator, icon, *expected_notices)
+    installed = (entry, cli, validator, icon, symbolic, *expected_notices)
     nix = shutil.which('nix')
     def profile_cmd(*words):
         cmd = [nix, 'profile', words[0], '--offline', '--profile', str(profile), *map(str, words[1:])]
@@ -79,6 +80,10 @@ def test(d, stack, profile):
     require(f'Icon={APP}' in (profile / entry).read_text().splitlines()
             and (profile / icon).read_bytes() == (root / 'desktop/companion/src/art/papertoy.svg').read_bytes(),
             'app menu entry does not reference the branded icon')
+    require((profile / symbolic).read_bytes() == b''.join(
+                line for line in (profile / icon).read_bytes().splitlines(keepends=True)
+                if b'id="launcher-background"' not in line),
+            'symbolic tray icon does not match the launcher dots')
     files = sorted(p.relative_to(a.package) for p in a.package.rglob('*') if not p.is_dir())
     require(files == sorted(installed), f'unexpected package files, autostart or services: {files}')
     def manifest():
@@ -101,7 +106,32 @@ def test(d, stack, profile):
         require(json.loads(d.run(*bus, 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
                 'org.freedesktop.DBus', 'NameHasOwner', 's', name))['data'] == [False], 'unexpected watcher')
     if a.with_tray:
-        stack.enter_context(d.process('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK']))
+        if a.quickshell:
+            qml = d.root / 'tray.qml'
+            qml.write_text('''import QtQuick
+import Quickshell
+import Quickshell.Services.SystemTray
+PanelWindow {
+    screen: Quickshell.screens.find(screen => screen.name === "HEADLESS-1")
+    anchors { top: true; left: true }
+    implicitWidth: 64
+    implicitHeight: 40
+    exclusiveZone: 0
+    color: "#314159"
+    Image {
+        anchors.centerIn: parent
+        width: 24
+        height: 24
+        source: SystemTray.items.values[0]?.icon ?? ""
+    }
+}
+''')
+            stack.enter_context(d.process('quickshell', a.quickshell, '-p', qml, extra={
+                'QT_QPA_PLATFORM': 'wayland', 'QT_QUICK_BACKEND': 'software',
+                'XDG_DATA_DIRS': str(d.root / 'empty-themes'),
+            }))
+        else:
+            stack.enter_context(d.process('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK']))
         until('empty private tray', lambda: items() == [])
     lib = Path(d.env['XDG_DATA_HOME']) / 'papertoy/shaders'
     lib.mkdir(parents=True)
@@ -184,12 +214,24 @@ def test(d, stack, profile):
             sni = (*bus, 'get-property', svc, '/' + (obj or 'StatusNotifierItem'), 'org.kde.StatusNotifierItem')
             name = json.loads(d.run(*sni, 'IconName'))['data']
             (width, height, argb), = json.loads(d.run(*sni, 'IconPixmap'))['data']
-            require(not name and (width, height) == (24, 24) and len(argb) == 24 * 24 * 4,
-                    'missing branded tray pixmap or icon theme would override it')
+            require(name == '' and (width, height) == (24, 24) and len(argb) == 24 * 24 * 4,
+                    'tray must publish pixels without asking the panel to look up an icon name')
             pixels = {tuple(argb[i:i + 4]) for i in range(0, len(argb), 4)}
-            tips = {(255, 146, 210, 202), (255, 101, 200, 170), (255, 249, 166, 105)}
-            require(argb[0] == 0 and tips <= pixels,
-                    'tray pixmap is missing the transparent margin or flow field colors')
+            require(argb[0] == 0 and any(a >= 220 for a, _, _, _ in pixels)
+                    and all(a == 0 or r == g == b == 255 for a, r, g, b in pixels),
+                    'tray pixmap is missing the white dots or transparent background')
+            if a.quickshell:
+                def tray_drawn():
+                    stride, _, rgb, _ = F['frame'](d, F['TARGET'])
+                    panel = b''.join(rgb[3 * stride * y:3 * (stride * y + 64)] for y in range(40))
+                    dots = sum(min(p) > 120 and max(p) - min(p) < 30
+                               for p in (panel[i:i + 3] for i in range(0, len(panel), 3)))
+                    return (panel.count(b'\x31\x41\x59') > 1500 and dots > 5
+                            and b'\xd9\x00\xd8' not in panel)
+                try:
+                    until('Quickshell draws the PaperToy logo without the app icon theme', tray_drawn)
+                finally:
+                    (d.logs / 'quickshell-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             (d.logs / 'branded-tray.png').write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
             receipt(d, 'branded tray icon', width=width, height=height, uses_theme_name=bool(name))
         F['push'](d, 'target', F['PEER'])
@@ -234,6 +276,7 @@ def main():
         p.add_argument('--'+k, type=lambda s: Path(s).resolve(strict=True), required=k in ('package', 'renderer'))
     p.add_argument('--evidence', type=Path, required=True)
     p.add_argument('--with-tray', action='store_true')
+    p.add_argument('--quickshell', type=Path, help='use Quickshell instead of Swaybar with --with-tray')
     a = p.parse_args()
     logs = a.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)

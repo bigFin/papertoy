@@ -1,4 +1,4 @@
-//! Linux SNI: send the icon pixels directly so the tray doesn't need an installed icon theme.
+//! Linux SNI: send portable symbolic-style pixels directly to the panel.
 use crate::controller::{Action, Playback};
 use crate::settings::Settings;
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -32,6 +32,9 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
         "Papertoy Desktop",
         TrayIcon::rgba(pixmap.width(), pixmap.height(), pixmap.into_raw()),
     )
+    // Some hosts (including Quickshell) prefer any nonempty IconName, even
+    // when the application-specific name is missing from their icon theme.
+    // The transparent pixels also let panels such as Sitka recolor the dots.
     .tooltip("Papertoy: Idle — no renderer started.")
     .menu(menu(Playback::Idle));
     Tray::new(spec, move |evt| match evt {
@@ -65,17 +68,16 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn embedded_icon_has_a_transparent_margin_and_branded_colors() {
+    fn embedded_icon_has_white_dots_on_transparency() {
         let icon = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png")).unwrap();
         assert_eq!((icon.width(), icon.height()), (24, 24));
         let pixels = icon.into_raw();
         assert_eq!(pixels[3], 0);
-        for color in [
-            [0x92, 0xd2, 0xca, 255],
-            [0x65, 0xc8, 0xaa, 255],
-            [0xf9, 0xa6, 0x69, 255],
-        ] {
-            assert!(pixels.chunks_exact(4).any(|pixel| pixel == color));
-        }
+        assert!(pixels.chunks_exact(4).any(|p| p[3] >= 220));
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|p| p[3] == 0 || p[..3] == [255, 255, 255])
+        );
     }
 }

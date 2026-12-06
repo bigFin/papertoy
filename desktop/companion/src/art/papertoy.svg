@@ -1,13 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" shape-rendering="crispEdges">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
   <!-- Original PaperToy mark. SPDX-License-Identifier: GPL-3.0-only -->
-  <!-- Three streams shear up and to the right. Every edge is on the tray's pixel grid. -->
-  <path fill="#0a1818" d="M1 1h22v22H1z"/>
-  <path fill="#32736d" d="M2 3h1v2H2zM3 19h2v2H3zM19 19h2v1h-2z
-                               M4 9h2v1H4zM18 6h2v1h-2z"/>
-  <path fill="#418a79" d="M3 11h5v-2h3V7h3v2h-2v2H9v2H3z"/>
-  <path fill="#92d2ca" d="M13 5h4V3h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1V7h-4z"/>
-  <path fill="#237e78" d="M3 16h5v-2h4v-2h3v3h-2v2H9v2H3z"/>
-  <path fill="#65c8aa" d="M12 12h3v-2h3V8h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1v-3h-2v3h-4z"/>
-  <path fill="#815840" d="M7 21h4v-2h4v-2h2v2h-1v2h-4v1H7z"/>
-  <path fill="#f9a669" d="M14 17h4v-2h1v1h1v1h1v1h1v1h-1v1h-1v1h-1v1h-1v-3h-4z"/>
+  <title>PaperToy logo</title>
+  <rect id="launcher-background" width="24" height="24" fill="#000"/>
+  <g fill="#fff">
+    <circle cx="21.500" cy="19.400" r="0.710"/>
+    <circle cx="7.760" cy="20.686" r="0.647"/>
+    <circle cx="14.667" cy="6.989" r="0.647"/>
+    <circle cx="9.758" cy="11.833" r="0.646"/>
+    <circle cx="10.493" cy="10.310" r="0.639"/>
+    <circle cx="13.981" cy="5.571" r="0.638"/>
+    <circle cx="5.000" cy="20.800" r="0.632"/>
+    <circle cx="15.363" cy="8.402" r="0.612"/>
+    <circle cx="9.003" cy="13.347" r="0.605"/>
+    <circle cx="20.690" cy="18.048" r="0.604"/>
+    <circle cx="10.518" cy="20.540" r="0.596"/>
+    <circle cx="11.212" cy="8.779" r="0.588"/>
+    <circle cx="16.074" cy="9.807" r="0.544"/>
+    <circle cx="8.230" cy="14.851" r="0.540"/>
+    <circle cx="19.885" cy="16.694" r="0.536"/>
+    <circle cx="11.895" cy="20.448" r="0.531"/>
+    <circle cx="13.300" cy="4.150" r="0.522"/>
+    <circle cx="11.917" cy="7.240" r="0.521"/>
+    <circle cx="18.760" cy="19.753" r="0.521"/>
+    <circle cx="16.801" cy="11.204" r="0.480"/>
+    <circle cx="7.439" cy="16.347" r="0.472"/>
+    <circle cx="13.270" cy="20.339" r="0.353"/>
+    <circle cx="19.091" cy="15.334" r="0.472"/>
+    <circle cx="17.389" cy="19.919" r="0.347"/>
+    <circle cx="12.611" cy="5.696" r="0.461"/>
+    <circle cx="5.820" cy="19.319" r="0.328"/>
+    <circle cx="17.546" cy="12.590" r="0.440"/>
+    <circle cx="3.450" cy="19.100" r="0.328"/>
+    <circle cx="14.645" cy="20.214" r="0.326"/>
+    <circle cx="6.635" cy="17.835" r="0.436"/>
+    <circle cx="16.018" cy="20.074" r="0.326"/>
+    <circle cx="18.310" cy="13.967" r="0.436"/>
+    <circle cx="10.222" cy="7.898" r="0.356"/>
+    <circle cx="17.572" cy="18.329" r="0.298"/>
+    <circle cx="19.136" cy="18.167" r="0.296"/>
+    <circle cx="14.262" cy="9.019" r="0.350"/>
+    <circle cx="9.441" cy="9.337" r="0.346"/>
+    <circle cx="10.989" cy="6.451" r="0.340"/>
+    <circle cx="16.007" cy="18.481" r="0.279"/>
+    <circle cx="13.414" cy="7.687" r="0.321"/>
+    <circle cx="4.349" cy="17.731" r="0.313"/>
+    <circle cx="8.643" cy="10.765" r="0.313"/>
+    <circle cx="14.441" cy="18.618" r="0.253"/>
+    <circle cx="5.242" cy="16.358" r="0.279"/>
+    <circle cx="7.824" cy="12.182" r="0.278"/>
+    <circle cx="8.166" cy="18.981" r="0.233"/>
+    <circle cx="12.874" cy="18.737" r="0.227"/>
+    <circle cx="6.983" cy="13.585" r="0.256"/>
+    <circle cx="6.121" cy="14.977" r="0.256"/>
+    <circle cx="9.737" cy="18.918" r="0.215"/>
+    <circle cx="10.450" cy="4.600" r="0.254"/>
+    <circle cx="11.306" cy="18.837" r="0.213"/>
+    <circle cx="3.499" cy="16.521" r="0.229"/>
+    <circle cx="12.075" cy="17.732" r="0.229"/>
+    <circle cx="14.433" cy="12.369" r="0.229"/>
+    <circle cx="2.650" cy="17.800" r="0.226"/>
+    <circle cx="4.342" cy="15.238" r="0.225"/>
+    <circle cx="13.419" cy="17.654" r="0.225"/>
+    <circle cx="13.722" cy="11.100" r="0.225"/>
+    <circle cx="9.739" cy="5.961" r="0.223"/>
+    <circle cx="10.730" cy="17.792" r="0.223"/>
+    <circle cx="15.166" cy="13.626" r="0.219"/>
+    <circle cx="14.763" cy="17.562" r="0.211"/>
+    <circle cx="5.171" cy="13.947" r="0.210"/>
+    <circle cx="13.033" cy="9.819" r="0.210"/>
+    <circle cx="9.022" cy="7.318" r="0.205"/>
+    <circle cx="9.384" cy="17.833" r="0.205"/>
+    <circle cx="15.916" cy="14.874" r="0.201"/>
+    <circle cx="5.983" cy="12.646" r="0.190"/>
+    <circle cx="12.366" cy="8.526" r="0.190"/>
+    <circle cx="8.038" cy="17.855" r="0.189"/>
+    <circle cx="8.291" cy="8.667" r="0.186"/>
+    <circle cx="16.680" cy="16.114" r="0.184"/>
+    <circle cx="7.543" cy="10.006" r="0.177"/>
+    <circle cx="6.774" cy="11.332" r="0.177"/>
+    <circle cx="8.013" cy="13.693" r="0.123"/>
+    <circle cx="18.163" cy="15.038" r="0.104"/>
+    <circle cx="7.140" cy="15.148" r="0.102"/>
+  </g>
 </svg>

@@ -12,10 +12,14 @@ Only these exact shader bytes identify this still. If the example changes, gener
 
 ## PaperToy app and tray icon
 
-`papertoy.svg` is an original pixel-art flow field on a 24×24 grid. The desktop package installs the
-SVG for app menus. The tray sends a 24×24 PNG raster directly so it also works
-without an installed icon theme. Regenerate it from this directory:
+`papertoy.svg` is the PaperToy logo: a white dot-matrix triangle with smaller dots
+trailing behind it. The desktop package installs the SVG with its black
+background for app menus and also ships a symbolic SVG without the tile.
+The tray sends the dots directly as a transparent white 24×24 pixmap, so
+panels don't need the app's icon theme on their search path. Panels with tray
+recoloring can use the pixmap's alpha mask. Regenerate the PNG from here:
 
 ```sh
-rsvg-convert --width 24 --height 24 --output papertoy-tray.png papertoy.svg
+rsvg-convert --stylesheet papertoy-tray.css --width 24 --height 24 \
+  --output papertoy-tray.png papertoy.svg
 ```
