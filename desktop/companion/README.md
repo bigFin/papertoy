@@ -74,7 +74,7 @@ Select **All Displays** to use one shader across outputs, or select a named Wayl
 
 All Displays launches one managed child with `--all-displays`, any enabled `--resolution WxH` / `--frame-rate N`, one private `--render-override SIZE:CAP:NAME` argument pair per assignment, the selected audio flag, then the shader snapshot. Empty SIZE or CAP inherits its global value; the rest is the literal connector name. A named target keeps the original argv: audio flag, `--output NAME`, enabled overrides, then the snapshot. Another connector with the same geometry never inherits a named selection. The companion does not enumerate a connector list to simulate All Displays.
 
-Changing the output, resolution, or cap stops the owned renderer before starting its replacement; a visible gap or failure is possible. A failed launch does not replace the saved profile; Retry can restore that profile from its original source snapshot. Unchanged display and audio settings allow shader-only Apply to use the existing managed process. Successful restores do not rewrite the profile. Older profiles without render preferences use Native and Display rate.
+Changing the output, resolution, or cap stops the owned renderer before starting its replacement; a visible gap or failure is possible. A failed launch does not replace the saved profile; Retry can restore that profile from its original source snapshot. Recovery refreshes settings you haven’t edited and leaves your unapplied edits in the draft. Unchanged display and audio settings allow shader-only Apply to use the existing managed process. Successful restores do not rewrite the profile. Older profiles without render preferences use Native and Display rate.
 
 ## Audio
 

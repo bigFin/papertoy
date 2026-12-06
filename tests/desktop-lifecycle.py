@@ -320,6 +320,7 @@ def run(d, stack, case):
         until("tray Quit", lambda: app.poll() == 0 and not any(map(live, second)) and items() == [])
         bar.close()
     else:
+        s.press("startup-settings", "Settings")
         s.press("explicit-opt-in", "Enable login restore")
         require(
             auto.is_file() and str(launcher) in auto.read_text() and "--background" in auto.read_text(),
@@ -402,6 +403,7 @@ def run(d, stack, case):
             )
             time.sleep(0.05)
         still_manual("manual-after-login")
+        s.press("disable-settings", "Settings")
         s.press("disable", "Disable login restore")
         require(not auto.exists(), "disable left login entry")
         s.press("quit-login", "Quit Papertoy Desktop")

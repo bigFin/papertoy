@@ -151,7 +151,7 @@ def audit(d, stack, pids):
 
     order = K["LIBRARY_ORDER"]
 
-    def traverse(app, label, dpi, settings=False, stop_at_source=False):
+    def traverse(app, label, dpi, settings=False):
         def step(key, expected, name):
             keys.tap(key)
             _, w, rgb = capture(f"{label}-{name}")
@@ -168,8 +168,6 @@ def audit(d, stack, pids):
             controls = order[1:]
         for i, expected in enumerate(controls, 1):
             step("Tab", expected, f"tab-{i:02d}")
-            if stop_at_source and expected == "Shader source":
-                return
         require(not K["wallpaper_children"](app.pid) and not (d.config / "papertoy/launcher.toml").exists(),
                 "navigation applied wallpaper")
         keys.tap("Return")
@@ -212,10 +210,15 @@ def audit(d, stack, pids):
     traverse(settings, "settings", 1, settings=True)
     compact_app, con = open_settings("compact", 2.0)
     geometry(con, 1)
-    traverse(compact_app, "compact-editor", 1, stop_at_source=True)
-    require(not K["wallpaper_children"](compact_app.pid), "compact traversal applied wallpaper")
-    compact_app.terminate()
-    until("compact probe closed", lambda: compact_app.poll() is not None and not F["toplevels"](d))
+    rect = F["window"](d, compact_app.pid)["rect"]
+    require(rect["width"] / 2 < 520 or rect["height"] / 2 < 300,
+            "enlarged window does not exercise the compact layout")
+    # The solid cyan shader must actually be visible before traversing the
+    # pinned footer. A pending or failed preview takes a different layout.
+    cyan = bytes(F["COLORS"]["Cyan"])
+    until("cyan preview arrived in compact layout",
+          lambda: F["frame"](d, F["TARGET"])[2].count(cyan) > 1024)
+    traverse(compact_app, "compact-editor", 1)
     set_text(1.0)
     dpi_app, con = open_settings("dpi", 1.0)
     geometry(con, 2)

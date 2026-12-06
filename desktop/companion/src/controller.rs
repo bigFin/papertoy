@@ -54,11 +54,14 @@ type RestoredDraft = (
     OutputOverrides,
     PathBuf,
 );
+#[derive(Default)]
 pub struct Report {
     pub id: u64,
     pub text: String,
     pub restored: Option<RestoredDraft>,
     pub restored_brightness: Option<u8>,
+    pub confirmed_apply: Option<u64>,
+    pub waiting_apply: Option<u64>,
     pub retry: bool,
     pub playback: Playback,
 }
@@ -68,6 +71,7 @@ struct Candidate {
     expected: Option<i64>,
     restore: bool,
     initialize_draft: bool,
+    apply_id: Option<u64>,
 }
 pub struct Controller {
     bin: PathBuf,
@@ -78,6 +82,7 @@ pub struct Controller {
     revision: Option<i64>,
     restored: Option<RestoredDraft>,
     restored_brightness: Option<u8>,
+    confirmed_apply: Option<u64>,
     waiting: Option<Candidate>,
     recovery: bool,
     retry: bool,
@@ -126,6 +131,7 @@ impl Controller {
             revision: None,
             restored: None,
             restored_brightness: None,
+            confirmed_apply: None,
             waiting: None,
             recovery: false,
             retry: false,
@@ -186,6 +192,7 @@ impl Controller {
                 expected: Some(saved.revision),
                 restore: true,
                 initialize_draft,
+                apply_id: None,
             },
         )
     }
@@ -269,6 +276,7 @@ impl Controller {
                         expected: self.revision,
                         restore: false,
                         initialize_draft: false,
+                        apply_id: Some(id),
                     },
                 )
             }
@@ -405,6 +413,7 @@ impl Controller {
                 if trial {
                     self.decide(2, id, wire::FINALIZED)?;
                 }
+                self.confirmed_apply = c.apply_id;
                 Ok(format!(
                     "Confirmed {title} on {} (revision {revision}).{gain}",
                     c.profile.selected_output.label()
@@ -491,6 +500,8 @@ impl Controller {
                 text,
                 restored: self.restored.take(),
                 restored_brightness: self.restored_brightness.take(),
+                confirmed_apply: self.confirmed_apply.take(),
+                waiting_apply: self.waiting.as_ref().and_then(|c| c.apply_id),
                 retry: self.retry,
                 playback: if self.renderer.is_some() {
                     Playback::Running

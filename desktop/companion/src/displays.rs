@@ -1,5 +1,5 @@
 //! Target membership is independent of the connector whose preferences are being edited.
-use crate::settings::Settings;
+use crate::settings::{Preference, Settings};
 use papertoy_profile_store::{DisplayTarget, RenderPreferences};
 use rune::tok::space;
 use rune::{El, TextEdit, col, row, text};
@@ -94,6 +94,31 @@ fn active(s: &mut Settings) -> &mut Draft {
         None => &mut s.display_draft,
     }
 }
+fn mark_render_edit(s: &mut Settings) {
+    s.edit_preference(if s.editing_name.is_some() {
+        Preference::Overrides
+    } else {
+        Preference::Render
+    });
+}
+fn set_target(s: &mut Settings, target: DisplayTarget) {
+    if s.output.as_ref() != Some(&target) {
+        s.edit_preference(Preference::Target);
+        s.output = Some(target);
+    }
+}
+fn set_custom(s: &mut Settings, value: bool) {
+    if active(s).custom != value {
+        mark_render_edit(s);
+        active(s).custom = value;
+    }
+}
+fn set_capped(s: &mut Settings, value: bool) {
+    if active(s).capped != value {
+        mark_render_edit(s);
+        active(s).capped = value;
+    }
+}
 
 pub fn view(s: &Settings, k: &Kit) -> El {
     let caption = |v: &str| text(v).font(k.ty.ui).color(k.c.text_muted).wrap();
@@ -110,7 +135,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 output
             },
             Some(&target) == s.output.as_ref(),
-            move |s| s.output = Some(target.clone()),
+            move |s| set_target(s, target.clone()),
         ));
     }
     if let Some(DisplayTarget::Named(target)) = &s.output
@@ -129,9 +154,9 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 "Native"
             },
             !d.custom,
-            |s| active(s).custom = false,
+            |s| set_custom(s, false),
         ))
-        .child(choice(k, "Custom", d.custom, |s| active(s).custom = true));
+        .child(choice(k, "Custom", d.custom, |s| set_custom(s, true)));
     if d.custom {
         sizes = sizes.child(
             TextInput::new(&d.size)
@@ -139,6 +164,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .placeholder("1280x720")
                 .width(Some(120.))
                 .on_edit(|s: &mut Settings| &mut active(s).size)
+                .on_change(|s: &mut Settings, _| mark_render_edit(s))
                 .build(k)
                 .key("render-size"),
         );
@@ -154,9 +180,9 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 "Display rate"
             },
             !d.capped,
-            |s| active(s).capped = false,
+            |s| set_capped(s, false),
         ))
-        .child(choice(k, "FPS cap", d.capped, |s| active(s).capped = true));
+        .child(choice(k, "FPS cap", d.capped, |s| set_capped(s, true)));
     if d.capped {
         rates = rates.child(
             TextInput::new(&d.rate)
@@ -164,6 +190,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                 .placeholder("1 to 360")
                 .width(Some(110.))
                 .on_edit(|s: &mut Settings| &mut active(s).rate)
+                .on_change(|s: &mut Settings, _| mark_render_edit(s))
                 .build(k)
                 .key("fps-cap"),
         );
@@ -206,7 +233,7 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                     k,
                     "All Displays",
                     s.output == Some(DisplayTarget::All),
-                    |s| s.output = Some(DisplayTarget::All),
+                    |s| set_target(s, DisplayTarget::All),
                 )
                 .key("display-policy:all"),
             )
