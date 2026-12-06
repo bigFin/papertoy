@@ -102,7 +102,17 @@ def run(d, stack, args):
         prefs = profile.with_name('library.toml')
         prefs.write_text(f'version = 1\nroots = [{json.dumps(str(watched))}]\n')
     launch = package / 'bin/papertoy-desktop'
-    require(not profile.exists(), 'expected no confirmed wallpaper')
+    if args.case == 'saved-cue':
+        source = library / 'Cyan.glsl'
+        saved = ('version = 1\nrevision = 1\n[last_confirmed]\n'
+                 f'shader_path = {json.dumps(str(source))}\n'
+                 f'shader_source = {json.dumps(source.read_text())}\n'
+                 'selected_output = {policy = "all"}\n').encode()
+        profile.parent.mkdir(mode=0o700)
+        profile.write_bytes(saved)
+        source.write_bytes((library / 'Magenta.glsl').read_bytes())
+    else:
+        require(not profile.exists(), 'expected no confirmed wallpaper')
     options = ['--shader-dir', library] if args.case == 'editor' or validating else []
     if args.case == 'validate-stall':
         # First stall both a writer and reader. Subsequent checks hold an
@@ -161,6 +171,20 @@ def run(d, stack, args):
 
     def capture(label):
         (d.logs / (label + '.png')).write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
+
+    if args.case == 'saved-cue':
+        def notice():
+            return next((r['name'] for r in tree() if
+                         r['name'].startswith('Apply keeps the saved version of Cyan.')), None)
+
+        text = until('Library explains the restored shader', notice)
+        require('use the current file instead' in text, 'the cue does not explain how to switch versions')
+        until('restored wallpaper is running', lambda: 'Pause wallpaper' in buttons(tree()))
+        capture('saved-shader-cue')
+        press('Cyan')
+        until('reselecting the shader clears the saved-version cue', lambda: not notice())
+        require(profile.read_bytes() == saved, 'restoring or selecting rewrote the profile')
+        return True
 
     def scroll_library_top():
         rect = F['window'](d, app.pid)['rect']
@@ -958,7 +982,7 @@ def main():
     for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
         p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
     p.add_argument('--evidence', required=True, type=Path)
-    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):
