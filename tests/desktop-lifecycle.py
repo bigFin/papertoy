@@ -393,7 +393,15 @@ def run(d, stack, case):
             require(not children(app.pid), "launcher implicitly resumed wallpaper")
         s.press("resume", "Resume wallpaper")
         S["status"](d, "resumed", "Restored Magenta")
-        S["status"](d, "draft-preserved", "Draft: Cyan Display: " + S["DISPLAY"])
+        # On Library the display name only appears in the footer or the
+        # renderer report, not in the list of available display choices.
+        s.press("draft-library", "Library")
+        S["status"](d, "draft-library-visible", "Shader library")
+        S["status"](d, "draft-shader-preserved", "Draft: Cyan")
+        S["status"](d, "draft-display-preserved", S["DISPLAY"])
+        s.press("leave-preview-before-recorder-check", "Settings")
+        S["status"](d, "settings-after-draft-check", "Display settings")
+        until("wallpaper only, with preview stopped", lambda: len(children(app.pid)) == 1)
         F["pixels"](d, "resumed-snapshot", target, F["COLORS"]["Magenta"])
         second = recorder(app)
         require(set(first).isdisjoint(second), "resume retained previous processes")
