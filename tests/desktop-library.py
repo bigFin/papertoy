@@ -499,13 +499,16 @@ def run(d, stack, args):
         def tray_quit():
             sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
 
-        press('Manage folders')
-        until('folders open', lambda: 'Back to library' in buttons(tree()))
-        tray_quit()
-        until('dirty quit confirmation above folders', lambda: 'Discard and quit' in buttons(tree()))
-        until('safe quit default above folders', lambda: buttons(tree()).get('Keep editing', {}).get('focused'))
-        keys.tap('Return')
-        until('source retained after folders quit request', edited)
+        for quit_from_folders in (tray_quit, lambda: press('Quit Papertoy Desktop')):
+            press('Manage folders')
+            rows = until('folders open', lambda: r if 'Back to library' in buttons(r := tree()) else None)
+            require('Hide settings' in buttons(rows) and 'Apply wallpaper' not in buttons(rows),
+                    'folder manager is missing Hide or contains Apply')
+            quit_from_folders()
+            until('dirty quit confirmation above folders', lambda: 'Discard and quit' in buttons(tree()))
+            until('safe quit default above folders', lambda: buttons(tree()).get('Keep editing', {}).get('focused'))
+            keys.tap('Return')
+            until('source retained after folders quit request', edited)
 
         d.run('wtype','-M','alt','-k','F4','-m','alt')
         until('WM close hides editor',lambda:not F['toplevels'](d))
