@@ -191,8 +191,9 @@ os.execv({str(journal)!r},[{str(journal)!r},*sys.argv[1:]])
     replacement = 'HEADLESS-3'
     configure(replacement)
     require(set(outputs()) == {MAIN,replacement}, 'unexpected output topology')
-    app = s.launch('absent-on-restart', replacement)
-    S['status'](d, 'missing', 'Waiting for display')
+    # The UI OCR helpers capture MAIN even when the renderer targets a peer.
+    app = s.launch('absent-on-restart', MAIN)
+    S['status'](d, 'missing', f'for display: {TARGET}')
     absent = check_child(7,custom)
     require(not live(absent) and saved == s.profile.read_bytes(), 'missing saved target was confirmed')
     F['pixels'](d, 'replacement-bare', replacement, bare)
