@@ -25,9 +25,15 @@ pub struct Primary {
     _runtime_fd: File,
     _lock: File,
 }
+impl Primary {
+    /// Stop accepting new activations while still holding the lifetime lock.
+    pub fn remove_endpoint(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 impl Drop for Primary {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        self.remove_endpoint();
     }
 }
 

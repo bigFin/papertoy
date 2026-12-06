@@ -1,8 +1,43 @@
 # Papertoy Settings and tray
 
-The optional Linux Nix package `.#desktop` adds **Papertoy Settings** and a tray item to control its own wallpaper. The default, audio (`.#audio`) and portable (`.#foreign`) renderer packages do not need Rune or the desktop package. The desktop candidate was installed, upgraded, rolled back and removed in disposable `x86_64-linux` profiles; that is not a production install or a test of other architectures. [Human desktop and physical reconnect checks](../../docs/desktop-dogfood.md) are separate.
+The Linux Wayland package `.#desktop` adds **Papertoy Settings** and a tray item. The standalone renderer packages (`.#default`, `.#audio`, and `.#foreign`) do not need Rune or the desktop package. The desktop package was tested in disposable `x86_64-linux` profiles; [human desktop and physical reconnect checks](../../docs/desktop-dogfood.md) are separate.
 
-**Using the package:** The package provides `bin/papertoy-desktop` and the application-menu entry **Papertoy Settings**. With the package already available, put a `.glsl` file in `${XDG_DATA_HOME:-$HOME/.local/share}/papertoy/shaders` before opening Settings from the menu. No tray is needed. On first launch select a shader and display, leave audio **Off**, then choose **Apply wallpaper**. Login restore is off by default. The only other audio choice is **System playback**, which monitors the default playback output, not the microphone. Closing Settings hides it without stopping the wallpaper; launch Settings again to reopen it. The controller never takes over a manually started renderer.
+## Install
+
+1. **Home Manager:** Add `papertoy.url = "github:bigFin/papertoy";` to your
+   flake inputs. Import the module in your Home Manager configuration, with
+   `inputs` in scope:
+
+   ```nix
+   {
+     imports = [ inputs.papertoy.homeManagerModules.default ];
+     programs.papertoy.enable = true;
+     # programs.papertoy.startInTray = false;
+   }
+   ```
+
+   Enabling the module installs the flake's desktop package. Set
+   `programs.papertoy.package` to use a different package or a wrapper that
+   provides `bin/papertoy-desktop` and forwards `--tray-only`. The module
+   installs that package for you; don't also add the default desktop package
+   to `home.packages` if you're using a wrapper.
+
+   The `papertoy-tray.service` user unit runs at graphical sign-in, not at
+   boot. Home Manager may also start it when enabling it in an already
+   active graphical session. Your Wayland session must
+   import its Wayland environment into the user systemd manager and start
+   `graphical-session.target`. PaperToy starts without opening Settings or
+   restoring wallpaper. Quit leaves the service stopped until the next sign-in;
+   you can still open Settings from the menu. Set `programs.papertoy.startInTray = false`
+   to keep Settings but remove the unit and its managed-startup marker. The
+   module never edits an app-created autostart entry, so a previously enabled
+   entry can take effect again after opting out.
+2. **Manual:** From this checkout, run `nix profile add .#desktop` and open
+   **Papertoy Settings** from the application menu. This installs the desktop
+   without a tray-at-sign-in service. Manual login restore is separate and is
+   off by default; it can be enabled from Settings if you want it.
+
+**Using the package:** Put a `.glsl` file in `${XDG_DATA_HOME:-$HOME/.local/share}/papertoy/shaders`, open **Papertoy Settings** and select a shader and display. Leave audio **Off**, then choose **Apply wallpaper**. **System playback** monitors the default playback output, not the microphone. Closing Settings hides it without stopping the wallpaper; launch Settings again to reopen it. The controller never takes over a manually started renderer.
 
 On a compositor without wallpaper layer-shell, the Settings window still opens, but Apply cannot start a wallpaper. On Weston 16, Settings reported the missing protocol and left the profile unconfirmed. Use a compositor with layer-shell support such as Sway; changing the shader will not fix a missing protocol.
 
@@ -47,18 +82,25 @@ The validation worker gives each compile four seconds from when it starts the he
 
 ## Pause and login restore
 
+With Home Manager tray startup enabled, PaperToy uses the existence of
+`$XDG_CONFIG_HOME/papertoy-desktop/start-in-tray-managed` to suppress automatic
+wallpaper restore, including calls from a leftover app-created autostart entry.
+You can still apply wallpaper explicitly from Settings. Home Manager does not
+manage the writable wallpaper profile. The login restore controls below apply
+to manual installations or when `startInTray` is off.
+
 - **Pause wallpaper** stops this controller's wallpaper surfaces and recorder without changing the shader, profile, or draft. **Resume wallpaper** starts from the confirmed profile on disk, not the draft or the original shader file; shader time restarts. The same control is at the top of the window on every page, and the tray offers a shortcut when available. Closing or reopening Settings does not resume a paused wallpaper. **Quit Papertoy Desktop** stops the owned wallpaper and controller, without changing the login preference.
 - **Enable login restore** is an explicit opt-in. It creates `$XDG_CONFIG_HOME/autostart/io.github.bigFin.PapertoyDesktop.desktop` (`~/.config/autostart/…` by default). It does not launch a session or change the wallpaper when clicked. This requires the desktop package installed in a stable profile: its `share` directory must be in the XDG application search path, with the matching `bin/papertoy-desktop` in that prefix. A store-only `nix run` is not a stable login command. A conflicting custom entry is not overwritten.
-- An XDG-autostart-capable desktop runs the installed profile's `bin/papertoy-desktop` with **`--background`**. The entry keeps the profile symlink path rather than pinning the current store generation. It restores saved source, display and audio preferences without opening Settings or taking focus. Desktops that do not process XDG autostart entries need their own equivalent session-start rule; do not enable both mechanisms. A second background invocation leaves an existing session alone, including a paused session. A normal launcher invocation opens Settings on that controller.
+- An XDG-autostart-capable desktop runs the installed profile's `bin/papertoy-desktop` with **`--background`**. The entry keeps the profile symlink path rather than pinning the current store generation. When Home Manager is not managing tray startup, this restores saved source, display and audio preferences without opening Settings or taking focus. Desktops that do not process XDG autostart entries need their own equivalent session-start rule. A second background invocation leaves an existing session alone, including a paused session. A normal launcher invocation opens Settings on that controller.
 - A missing or damaged profile leaves the controller idle: no wallpaper, capture, profile rewrite or focus change. Open **Papertoy Settings** to see why. If there is no usable Wayland session, the command exits with a diagnostic. On Wayland without wallpaper layer-shell support, Settings remains usable and explains the renderer failure.
 - **Disable login restore** removes the app-created entry without stopping a running wallpaper. Before removing or reverting the desktop package, disable login restore, then Quit. To clean up after an uninstall, inspect that single autostart file and remove it if it is the Papertoy entry. Do not delete the shader library or `papertoy/launcher.toml`.
 
 ## Back up, roll back or uninstall
 
 1. **Before upgrading**, quit the controller and copy `${XDG_CONFIG_HOME:-$HOME/.config}/papertoy/launcher.toml` to a private backup location if it exists. Keep the exact file labeled with the working package generation. It contains the last confirmed settings and shader source, not the whole shader library. Keep the original `.glsl` files too.
-2. **To revert an installed package**, disable login restore (and any separately configured session-start rule), then quit. For a dedicated Nix profile, `nix profile rollback --profile "$profile"` switches the **whole Nix profile** to its previous generation; `profile` must name that specific profile. It does not roll back the user's `launcher.toml`. Do not roll back a shared profile unless you intend to revert its other changes too.
+2. **To revert an installed package**, turn off the configured startup method, then quit. For Home Manager, set `startInTray = false` before switching to a package that does not support `--tray-only`. For a manual install, disable login restore in Settings. In a dedicated Nix profile, `nix profile rollback --profile "$profile"` switches the **whole Nix profile** to its previous generation; `profile` must name that specific profile. It does not roll back the user's `launcher.toml`. Do not roll back a shared profile unless you intend to revert its other changes too.
 3. **If the older app shows “Recovery needed,”** quit without applying anything. In the tested downgrade, the old version refused the newer `overrides` field, launched no renderer and left the file untouched. **Copy the newer `launcher.toml` separately and verify the copy before restoring anything.** Then copy the known-good older backup into the original location and reopen Settings. With no compatible backup, return to the version that wrote the file rather than deleting it or stripping fields. Never delete shaders or clear the config directory as a recovery step.
-4. **To uninstall instead**, disable login restore first, quit, then remove just the desktop package from the profile that contains it. The package removal tested here removed the wrapper and launcher; it did not delete the saved profile, backup or shaders.
+4. **To uninstall instead**, quit and set `programs.papertoy.enable = false` if you installed with Home Manager. For a manual install, disable login restore first, quit, then remove just the desktop package from its profile. Removing the package does not delete the saved profile, backup or shaders.
 
 ## Displays
 

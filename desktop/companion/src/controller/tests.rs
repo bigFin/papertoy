@@ -10,6 +10,69 @@ fn seed(target: &str) -> String {
 }
 
 #[test]
+fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+
+    assert_eq!(
+        c.work(Job(1, Action::LoadDraft)).unwrap(),
+        "Idle. Choose a shader and apply it."
+    );
+    assert!(!dir.exists());
+    assert!(c.revision.is_none() && c.renderer.is_none());
+
+    private_dir(&dir).unwrap();
+    let corrupt = b"version = [\n";
+    fs::write(&disk, corrupt).unwrap();
+    assert!(
+        c.work(Job(2, Action::Retry))
+            .unwrap_err()
+            .contains("Recovery needed")
+    );
+    assert!(c.retry && c.renderer.is_none());
+    assert_eq!(fs::read(&disk).unwrap(), corrupt);
+
+    let repaired = seed("'new-output'") + "brightness = 27\n";
+    fs::write(&disk, &repaired).unwrap();
+    assert!(
+        c.work(Job(3, Action::Retry))
+            .unwrap()
+            .contains("Use Apply wallpaper")
+    );
+    assert!(!c.retry && c.renderer.is_none() && !root.join("argv").exists());
+    assert_eq!(c.revision, Some(7));
+    assert_eq!(c.restored_brightness, Some(27));
+    assert_eq!(
+        c.restored.take().unwrap().0,
+        DisplayTarget::Named("new-output".into())
+    );
+    assert_eq!(fs::read_to_string(&disk).unwrap(), repaired);
+
+    let apply = Action::Apply(
+        ShaderSource::Confirmed,
+        DisplayTarget::Named("new-output".into()),
+        Default::default(),
+        AudioMode::Off,
+        AudioRecipe::ShaderOnly,
+        Default::default(),
+        27,
+    );
+    assert!(c.work(Job(4, apply)).unwrap().contains("revision 8"));
+    assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "seed");
+    assert_eq!(
+        fs::read_to_string(root.join("argv")).unwrap(),
+        "--no-audio\n--output\nnew-output\n--brightness\n27"
+    );
+    assert!(c.renderer.is_some());
+}
+
+#[test]
 fn settings_only_apply_keeps_the_confirmed_source_even_if_the_file_is_gone() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

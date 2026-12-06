@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Pause and optional login restore on private Sway, D-Bus and PipeWire only."""
+"""Playback and login startup on private Sway, D-Bus and PipeWire only."""
 
 import argparse
 import contextlib
 import json
 import os
-from pathlib import Path
 import runpy
 import signal
 import subprocess as sp
 import sys
 import tempfile
 import time
+import tomllib
+from pathlib import Path
 
 S = runpy.run_path(str(Path(__file__).with_name("desktop-session.py")))
 A = runpy.run_path(str(Path(__file__).with_name("audio-privacy.py")))
@@ -21,6 +22,10 @@ APP = "io.github.bigFin.PapertoyDesktop"
 
 def run(d, stack, case):
     s = S["Session"](d, stack)
+    if case == "tray-only":
+        # The Home Manager marker is not relative to the active profile.
+        s.dir = s.dir.rename(d.root / "alternate-profile")
+        s.profile = s.dir / s.profile.name
     (s.library / "Cyan.glsl").write_bytes(s.cyan)
     entry_name = APP + ".desktop"
     # Model an installed package's immutable entry and a stable profile symlink.
@@ -146,7 +151,10 @@ def run(d, stack, case):
         + '\naudio = "system-playback"\n'
     ).encode()
     s.profile.write_bytes(saved)
-    s.source.write_bytes(b"broken origin; restore must use snapshot")
+    if case == "tray-only":
+        s.source.unlink()  # Only the confirmed snapshot can supply Magenta.
+    else:
+        s.source.write_bytes(b"broken origin; restore must use snapshot")
     check = S["no_writes"](s.dir, stack)
     bar = stack.enter_context(contextlib.ExitStack())
     bus = ("busctl", "--address=" + d.env["DBUS_SESSION_BUS_ADDRESS"], "--auto-start=no", "--json=short")
@@ -164,7 +172,7 @@ def run(d, stack, case):
         )
         return json.loads(raw)["data"] if raw.strip() else None
 
-    if case in ("tray", "services"):
+    if case in ("tray", "services", "tray-only"):
         bar.enter_context(d.process("swaybar", "swaybar", "-b", "smoke", "-s", d.env["SWAYSOCK"]))
         until("private tray host", lambda: items() == [])
     else:
@@ -185,6 +193,172 @@ def run(d, stack, case):
                 == [False],
                 "unexpected tray host",
             )
+
+    def action(label):
+        (item,) = until("registered tray item", items)
+        service, _, obj = item.partition("/")
+        menu = json.loads(d.run(*bus, "get-property", service, "/" + obj, "org.kde.StatusNotifierItem", "Menu"))["data"]
+
+        def entry():
+            layout = json.loads(
+                d.run(
+                    *bus, "call", service, menu, "com.canonical.dbusmenu", "GetLayout", "iias", "0", "1", "1", "label"
+                )
+            )
+            return next(
+                (
+                    i
+                    for c in layout["data"][1][2]
+                    for i, props, _ in [c["data"]]
+                    if props.get("label", {}).get("data") == label
+                ),
+                None,
+            )
+
+        i = until("exported " + label, entry)
+        d.run(
+            *bus,
+            "--expect-reply=no",
+            "call",
+            service,
+            menu,
+            "com.canonical.dbusmenu",
+            "Event",
+            "isvu",
+            str(i),
+            "clicked",
+            "i",
+            "0",
+            "0",
+        )
+        receipt(d, "exported menu action", label=label, id=i, service=service)
+
+    if case == "tray-only":
+
+        def assert_idle(label, app, *, hidden=False):
+            tray = until("registered tray item", items)
+            require(len(tray) == 1 and app.poll() is None, "more than one controller or missing tray process")
+            service = tray[0].partition("/")[0]
+            owner = json.loads(
+                d.run(
+                    *bus,
+                    "call",
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    "s",
+                    service,
+                )
+            )["data"]
+            require(owner == [app.pid], "registered tray item is not owned by the controller")
+            require(not children(app.pid), "idle controller started a child")
+            require(
+                not any(
+                    n["info"]["props"].get("media.class") == "Stream/Input/Audio"
+                    for n in json.loads(d.run("pw-dump", "Node"))
+                ),
+                "idle controller started capture",
+            )
+            if hidden:
+                require(not F["toplevels"](d), "tray-only launch mapped Settings")
+                trace = (d.logs / (label + ".log")).read_bytes()
+                require(
+                    b"wl_registry" in trace and b"get_toplevel(" not in trace,
+                    "missing trace or transient Settings window",
+                )
+            F["pixels"](d, label, target, bare)
+            require(s.profile.read_bytes() == saved, "idle controller changed confirmed bytes")
+            check()
+            receipt(d, "idle tray", stage=label, owner=app.pid, tray=tray, hidden=hidden)
+
+        def quit_tray(app):
+            action("Quit Papertoy Desktop")
+            code = app.wait(timeout=12)
+            require(code == 0, f"tray controller exited with {code}")
+            until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
+            sockets = list(d.runtime.glob("papertoy-*.sock"))
+            require(not sockets, f"session activation endpoint leaked: {sockets}")
+
+        custom_profile = ("--profile-dir", s.dir)
+        app = launch("tray-only", "--tray-only", *custom_profile)
+        until("read-only bootstrap", lambda: "Idle. Use Apply wallpaper" in (d.logs / "tray-only.log").read_text())
+        d.run(launcher, "--tray-only")
+        d.run(launcher, "--background")
+        assert_idle("tray-only", app, hidden=True)
+        action("Open settings")
+        s.window(app.pid)
+        S["status"](d, "open-from-tray", "Idle. Use Apply wallpaper")
+        assert_idle("open-from-tray", app)
+        d.run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")
+        until("Settings hidden", lambda: not F["toplevels"](d))
+        d.run("gio", "launch", profile / "share/applications" / entry_name)
+        s.window(app.pid)
+        assert_idle("open-from-launcher", app)
+        quit_tray(app)
+        check()
+        require(
+            s.profile.read_bytes() == saved and not auto.parent.exists(), "quitting idle changed startup or profile"
+        )
+        receipt(d, "quit idle without profile writes", sha256=S["digest"](saved))
+
+        marker = d.config / "papertoy-desktop/start-in-tray-managed"
+        marker.parent.mkdir()
+        marker_target = d.root / "managed-tray-marker"
+        marker_target.touch()
+        marker.symlink_to(marker_target)
+        auto.parent.mkdir()
+        auto.write_text(
+            "[Desktop Entry]\nType=Application\nName=Restore Papertoy wallpaper\nTerminal=false\n"
+            'StartupNotify=false\nX-Papertoy-Managed=true\nExec="' + str(launcher) + '" --background\n'
+        )
+        legacy = auto.read_bytes()
+        check_autostart = S["no_writes"](auto.parent, stack)
+        app = launch("managed-background", "--background", *custom_profile)
+        until(
+            "managed read-only bootstrap",
+            lambda: "Idle. Use Apply wallpaper" in (d.logs / "managed-background.log").read_text(),
+        )
+        assert_idle("managed-background", app, hidden=True)
+        quit_tray(app)
+
+        app = launch("managed-foreground", *custom_profile)
+        s.window(app.pid)
+        S["status"](d, "managed-foreground-idle", "Idle. Use Apply wallpaper")
+        assert_idle("managed-foreground-idle", app)
+        s.press("managed-startup-settings", "Settings")
+        S["status"](d, "managed-startup-notice", "Your configuration manages startup")
+        quit_tray(app)
+        require(auto.read_bytes() == legacy, "managed startup modified the old login entry")
+        check_autostart()
+        check()
+
+        marker.unlink()
+        app = launch("tray-apply", "--tray-only", *custom_profile)
+        action("Open settings")
+        s.window(app.pid)
+        S["status"](d, "tray-apply-idle", "Idle. Use Apply wallpaper")
+        assert_idle("tray-apply-idle", app)
+        s.press("manual-apply", "Apply wallpaper")
+        S["status"](d, "manual-confirmed", "Confirmed Magenta")
+        F["pixels"](d, "wallpaper-after-apply", target, F["COLORS"]["Magenta"])
+        first = recorder(app)
+        updated = tomllib.loads(s.profile.read_text())
+        require(
+            updated["revision"] == 8 and updated["last_confirmed"]["shader_source"] == s.original.decode(),
+            "Apply did not confirm the saved snapshot",
+        )
+        quit_tray(app)
+        until("Apply's renderer and recorder exited", lambda: not any(map(live, first)))
+        require(auto.read_bytes() == legacy, "Apply or Quit modified the old login entry")
+        check_autostart()
+        bar.close()
+        F["pixels"](d, "wallpaper-released", target, bare)
+        still_manual("manual-after-quit")
+        if d.args.package:
+            remove_package(d, profile, package, launcher)
+        return [sentinel.pid, *first]
+
     app = launch("foreground")
     s.window(app.pid)
     S["status"](d, "initial-status", "Restored Magenta")
@@ -193,6 +367,7 @@ def run(d, stack, case):
     require(not auto.parent.exists(), "ordinary opening enabled autostart")
     if case == "pause":
         s.press("draft-shader", "Cyan")
+        s.press("draft-display-settings", "Settings")
         s.press("draft-display", S["DISPLAY"])
         s.press("pause", "Pause wallpaper")
         S["status"](d, "paused", "Paused")
@@ -218,7 +393,15 @@ def run(d, stack, case):
             require(not children(app.pid), "launcher implicitly resumed wallpaper")
         s.press("resume", "Resume wallpaper")
         S["status"](d, "resumed", "Restored Magenta")
-        S["status"](d, "draft-preserved", "Draft: Cyan Display: " + S["DISPLAY"])
+        # On Library the display name only appears in the footer or the
+        # renderer report, not in the list of available display choices.
+        s.press("draft-library", "Library")
+        S["status"](d, "draft-library-visible", "Shader library")
+        S["status"](d, "draft-shader-preserved", "Draft: Cyan")
+        S["status"](d, "draft-display-preserved", S["DISPLAY"])
+        s.press("leave-preview-before-recorder-check", "Settings")
+        S["status"](d, "settings-after-draft-check", "Display settings")
+        until("wallpaper only, with preview stopped", lambda: len(children(app.pid)) == 1)
         F["pixels"](d, "resumed-snapshot", target, F["COLORS"]["Magenta"])
         second = recorder(app)
         require(set(first).isdisjoint(second), "resume retained previous processes")
@@ -255,57 +438,6 @@ def run(d, stack, case):
     elif case == "tray":
         d.run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")
         until("Settings hidden", lambda: not F["toplevels"](d))
-        (item,) = until("registered tray item", items)
-        service, _, obj = item.partition("/")
-        menu = json.loads(d.run(*bus, "get-property", service, "/" + obj, "org.kde.StatusNotifierItem", "Menu"))[
-            "data"
-        ]
-
-        def action(label):
-            def entry():
-                layout = json.loads(
-                    d.run(
-                        *bus,
-                        "call",
-                        service,
-                        menu,
-                        "com.canonical.dbusmenu",
-                        "GetLayout",
-                        "iias",
-                        "0",
-                        "1",
-                        "1",
-                        "label",
-                    )
-                )
-                return next(
-                    (
-                        i
-                        for c in layout["data"][1][2]
-                        for i, props, _ in [c["data"]]
-                        if props.get("label", {}).get("data") == label
-                    ),
-                    None,
-                )
-
-            i = until("exported " + label, entry)
-            d.run(
-                *bus,
-                "--expect-reply=no",
-                "call",
-                service,
-                menu,
-                "com.canonical.dbusmenu",
-                "Event",
-                "isvu",
-                str(i),
-                "clicked",
-                "i",
-                "0",
-                "0",
-            )
-            receipt(d, "exported menu action", label=label, id=i, service=service)
-
         action("Pause wallpaper")
         until("tray stopped capture and rendering", lambda: not children(app.pid) and not any(map(live, first)))
         F["pixels"](d, "paused-by-tray", target, bare)
@@ -322,6 +454,7 @@ def run(d, stack, case):
     else:
         s.press("startup-settings", "Settings")
         s.press("explicit-opt-in", "Enable login restore")
+        until("login entry persisted", auto.is_file)
         require(
             auto.is_file() and str(launcher) in auto.read_text() and "--background" in auto.read_text(),
             "opt-in did not retain stable package wrapper path",
@@ -405,7 +538,7 @@ def run(d, stack, case):
         still_manual("manual-after-login")
         s.press("disable-settings", "Settings")
         s.press("disable", "Disable login restore")
-        require(not auto.exists(), "disable left login entry")
+        until("login entry removed", lambda: not auto.exists())
         s.press("quit-login", "Quit Papertoy Desktop")
         until("background controller and descendants stopped", lambda: not any(map(live, (owner, child, rec))))
         receipt(
@@ -444,14 +577,15 @@ def run(d, stack, case):
                 "bad restore mutated profile",
             )
     if d.args.package:
-        sp.run(
-            ["nix", "profile", "remove", "--offline", "--profile", str(profile), str(package)],
-            check=True,
-            timeout=40,
-        )
-        require(not launcher.exists() and not auto.exists(), "package removal or autostart cleanup failed")
-        receipt(d, "temporary package removed", package=str(package))
+        remove_package(d, profile, package, launcher)
+        require(not auto.exists(), "autostart cleanup failed")
     return [sentinel.pid, *first]
+
+
+def remove_package(d, profile, package, launcher):
+    sp.run(["nix", "profile", "remove", "--offline", "--profile", str(profile), str(package)], check=True, timeout=40)
+    require(not launcher.exists(), "package removal failed")
+    receipt(d, "temporary package removed", package=str(package))
 
 
 def main():
@@ -460,10 +594,10 @@ def main():
         p.add_argument(
             "--" + key, type=lambda s: Path(s).resolve(strict=True), required=key in ("renderer", "companion")
         )
-    p.add_argument("--case", choices=["pause", "login", "tray", "services"], required=True)
+    p.add_argument("--case", choices=["pause", "login", "tray", "services", "tray-only"], required=True)
     p.add_argument("--evidence", type=Path, required=True)
     args = p.parse_args()
-    args.with_tray = args.case in ("tray", "services")
+    args.with_tray = args.case in ("tray", "services", "tray-only")
     logs = args.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)
     P = runpy.run_path(str(Path(__file__).with_name("desktop-package.py")))

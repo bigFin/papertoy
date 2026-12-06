@@ -38,11 +38,18 @@ You'll most likely have these installed if you have a Wayland compositor anyway.
 
 ## Install
 
-For **Papertoy Settings** and the tray, see the [optional desktop package](desktop/companion/README.md). It was tested on `x86_64-linux` in isolated Wayland sessions. The release download and CLI instructions below are for the standalone renderer; neither Settings nor login restore is required.
+1. **Desktop (Linux Wayland):** Import `inputs.papertoy.homeManagerModules.default`
+   and set `programs.papertoy.enable = true` to install Settings and start
+   the tray at graphical sign-in without restoring wallpaper. To install it
+   without Home Manager, use `nix profile add .#desktop` from this checkout.
+   See [desktop setup and the tray opt-out](desktop/companion/README.md).
+2. **Renderer only:** Use `nix profile add .#default` from this checkout, or
+   `nix profile add .#audio` on Linux to include the PipeWire command-line
+   tools. Both provide the `papertoy` CLI without Settings or a tray service.
 
-Either [download the latest release](https://github.com/sin-ack/papertoy/releases/latest) or follow the [build instructions below](#build).
-
-Place `papertoy` somewhere in your `PATH` (e.g. `.local/bin`).
+Without Nix, [download the latest renderer release](https://github.com/sin-ack/papertoy/releases/latest)
+or [build it from source](#build), then place `papertoy` somewhere in your
+`PATH` (for example, `~/.local/bin`).
 
 Once I'm happy with the stability I'll probably go for system packages.
 

@@ -25,6 +25,7 @@ pub enum ShaderSource {
 pub enum Action {
     Restore,
     LoginRestore,
+    LoadDraft,
     Pause,
     Resume,
     Apply(
@@ -87,6 +88,7 @@ pub struct Controller {
     recovery: bool,
     retry: bool,
     paused: bool,
+    defer_restore: bool,
 }
 pub fn name(path: &Path) -> &str {
     path.file_stem()
@@ -94,10 +96,14 @@ pub fn name(path: &Path) -> &str {
         .unwrap_or("shader")
 }
 pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    prepare_private_dir(dir, true)
+}
+
+fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
     if !dir.is_absolute() {
         return Err(io::Error::other("profile directory must be absolute"));
     }
-    if !dir.exists() {
+    if create && !dir.exists() {
         let parent = dir
             .parent()
             .ok_or_else(|| io::Error::other("missing profile parent"))?;
@@ -136,12 +142,16 @@ impl Controller {
             recovery: false,
             retry: false,
             paused: false,
+            defer_restore: false,
         }
     }
     fn load(&mut self) -> Result<Option<SavedProfile>, String> {
-        private_dir(&self.dir)
-            .map_err(|e| e.to_string())
-            .and_then(|_| store::load(&self.dir).map_err(|e| e.to_string()))
+        let saved = match prepare_private_dir(&self.dir, !self.defer_restore) {
+            Ok(()) => store::load(&self.dir).map_err(|e| e.to_string()),
+            Err(e) if self.defer_restore && e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        saved
             .inspect(|s| {
                 self.revision = s.as_ref().map(|s| s.revision);
                 self.recovery = false;
@@ -154,6 +164,27 @@ impl Controller {
                     self.dir.join(store::PROFILE_FILENAME).display()
                 )
             })
+    }
+    fn set_draft(&mut self, profile: &ConfirmedProfile) {
+        self.restored = Some((
+            profile.selected_output.clone(),
+            profile.render,
+            profile.audio,
+            profile.recipe,
+            profile.overrides.clone(),
+            PathBuf::from(&profile.shader_path),
+        ));
+    }
+    fn load_draft(&mut self) -> Result<String, String> {
+        let saved = self.load()?;
+        self.retry = false;
+        if let Some(saved) = saved {
+            self.set_draft(&saved.profile);
+            self.restored_brightness = Some(saved.profile.brightness);
+            Ok("Idle. Use Apply wallpaper to start the saved wallpaper.".into())
+        } else {
+            Ok("Idle. Choose a shader and apply it.".into())
+        }
     }
     fn restore(
         &mut self,
@@ -175,16 +206,9 @@ impl Controller {
         };
         // Preserve the saved connector/overrides in the editor even when a
         // disconnected output cannot start. Brightness is reported on READY.
-        self.restored = initialize_draft.then(|| {
-            (
-                saved.profile.selected_output.clone(),
-                saved.profile.render,
-                saved.profile.audio,
-                saved.profile.recipe,
-                saved.profile.overrides.clone(),
-                PathBuf::from(&saved.profile.shader_path),
-            )
-        });
+        if initialize_draft {
+            self.set_draft(&saved.profile);
+        }
         self.submit(
             id,
             Candidate {
@@ -200,6 +224,10 @@ impl Controller {
         match action {
             Action::Restore => self.restore(id, false, true),
             Action::LoginRestore => self.restore(id, true, true),
+            Action::LoadDraft => {
+                self.defer_restore = true;
+                self.load_draft()
+            }
             Action::Pause => {
                 if self.renderer.take().is_none() {
                     return Err("No running wallpaper to pause.".into());
@@ -216,6 +244,8 @@ impl Controller {
             Action::Retry => {
                 if let Some(c) = self.waiting.take() {
                     self.submit(id, c)
+                } else if self.defer_restore {
+                    self.load_draft()
                 } else {
                     self.restore(id, false, true)
                 }
@@ -268,6 +298,12 @@ impl Controller {
                     render,
                     overrides,
                 };
+                // Until Apply there is no reason to create a missing profile
+                // directory, and Retry must only reload the draft.
+                if self.defer_restore {
+                    private_dir(&self.dir).map_err(|e| format!("Cannot prepare profile: {e}"))?;
+                    self.defer_restore = false;
+                }
                 self.waiting = None;
                 self.submit(
                     id,
