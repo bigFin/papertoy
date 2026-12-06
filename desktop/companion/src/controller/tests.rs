@@ -217,19 +217,25 @@ fn single_child_routes_policy_change_then_applies_transactionally() {
     // Missing at startup retains precisely the new requested source and settings.
     fs::write(root.join("absent"), "").unwrap();
     apply(7, "all-three", all, render, AudioMode::SystemPlayback);
+    let waiting = report();
     assert_eq!(
-        report().text,
+        waiting.text,
         "Waiting for display. Connect a display, then Retry."
     );
+    assert_eq!(waiting.waiting_apply, Some(7));
+    assert_eq!(waiting.confirmed_apply, None);
     assert_eq!(fs::read(&disk).unwrap(), bytes);
     fs::remove_file(root.join("absent")).unwrap();
     fs::remove_file(&path).unwrap();
     jobs.send(Job(8, Action::Retry)).unwrap();
+    let confirmed = report();
     assert!(
-        report()
+        confirmed
             .text
             .contains("Confirmed next on All Displays (revision 10)")
     );
+    assert_eq!(confirmed.confirmed_apply, Some(7));
+    assert_eq!(confirmed.waiting_apply, None);
     assert_eq!(
         read("argv"),
         "--all-displays\n--resolution\n320x240\n--frame-rate\n24\n--audio-reactive"

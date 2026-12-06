@@ -74,6 +74,23 @@ impl BrightnessDraft {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Preference {
+    Target,
+    Render,
+    Overrides,
+    Audio,
+    Brightness,
+}
+type PreferenceEdits = [u64; 5];
+
+#[derive(Default)]
+pub(super) struct PreferenceDraftState {
+    current: PreferenceEdits,
+    confirmed: PreferenceEdits,
+    submitted: std::collections::BTreeMap<u64, PreferenceEdits>,
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub(super) page: Page,
@@ -103,6 +120,7 @@ pub struct Settings {
     pub editing_name: Option<String>,
     pub audio: AudioMode,
     pub recipe: AudioRecipe,
+    pub(super) preference_draft: PreferenceDraftState,
     pub(super) listing: Arc<Listing>,
     pub tidelines_still: Option<rune::Pixels>,
     pub library: PathBuf,
@@ -124,6 +142,16 @@ pub struct Settings {
     pub login_notice: String,
 }
 impl Settings {
+    pub(super) fn edit_preference(&mut self, field: Preference) {
+        let edit = &mut self.preference_draft.current[field as usize];
+        *edit = edit.wrapping_add(1);
+    }
+
+    fn preference_edited(&self, field: Preference) -> bool {
+        self.preference_draft.current[field as usize]
+            != self.preference_draft.confirmed[field as usize]
+    }
+
     pub fn catalog_command(&self, command: Command) {
         if let Some(tx) = &self.catalog_worker {
             let _ = tx.send(command);
@@ -368,9 +396,15 @@ impl Settings {
             Action::Pause | Action::Resume => StatusKind::PlaybackPending,
             _ => StatusKind::Pending,
         };
+        let is_apply = matches!(action, Action::Apply(..));
         if worker.try_send(Job(id, action)).is_err() {
             self.status("Worker unavailable. Restart Settings.".into());
             return;
+        }
+        if is_apply {
+            self.preference_draft
+                .submitted
+                .insert(id, self.preference_draft.current);
         }
         self.generation = id;
         self.set_status(pending, "Waiting for renderer…".into());
@@ -389,17 +423,38 @@ impl Settings {
         };
         self.retry = r.retry;
         self.playback = r.playback;
-        if let Some(brightness) = r.restored_brightness {
+        // Retry may finish a previously parked Apply. Acknowledge the edits
+        // it actually saved, not any typing that happened while it waited.
+        if let Some(edits) = r
+            .confirmed_apply
+            .and_then(|id| self.preference_draft.submitted.remove(&id))
+        {
+            self.preference_draft.confirmed = edits;
+        }
+        self.preference_draft
+            .submitted
+            .retain(|id, _| Some(*id) == r.waiting_apply);
+        if let Some(brightness) = r.restored_brightness
+            && !self.preference_edited(Preference::Brightness)
+        {
             self.brightness = BrightnessDraft(rune::TextEdit::new(brightness.to_string()));
         }
         if let Some((target, prefs, audio, recipe, overrides, shader)) = r.restored {
-            self.output = Some(target);
-            self.display_draft = prefs.into();
-            self.editing_overrides = false;
-            self.editing_name = None;
-            self.override_drafts = overrides.into_iter().map(|(n, p)| (n, p.into())).collect();
-            self.audio = audio;
-            self.recipe = recipe;
+            if !self.preference_edited(Preference::Target) {
+                self.output = Some(target);
+            }
+            if !self.preference_edited(Preference::Render) {
+                self.display_draft = prefs.into();
+            }
+            if !self.preference_edited(Preference::Overrides) {
+                self.editing_overrides = false;
+                self.editing_name = None;
+                self.override_drafts = overrides.into_iter().map(|(n, p)| (n, p.into())).collect();
+            }
+            if !self.preference_edited(Preference::Audio) {
+                self.audio = audio;
+                self.recipe = recipe;
+            }
             if !self.draft_explicit {
                 self.reset_preview();
                 self.draft = None;
@@ -503,6 +558,10 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
     ] {
         modes = modes.child(
             crate::displays::choice(k, label, s.audio == mode, move |s| {
+                if s.audio == mode {
+                    return;
+                }
+                s.edit_preference(Preference::Audio);
                 s.audio = mode;
                 if mode == AudioMode::Off {
                     s.recipe = AudioRecipe::ShaderOnly;
@@ -523,8 +582,13 @@ fn audio_controls(s: &Settings, k: &Kit) -> El {
         ("Soft Glow", AudioRecipe::SoftGlow),
     ] {
         recipes = recipes.child(
-            crate::displays::choice(k, label, s.recipe == recipe, move |s| s.recipe = recipe)
-                .key(format!("recipe-choice:{label}")),
+            crate::displays::choice(k, label, s.recipe == recipe, move |s| {
+                if s.recipe != recipe {
+                    s.edit_preference(Preference::Audio);
+                    s.recipe = recipe;
+                }
+            })
+            .key(format!("recipe-choice:{label}")),
         );
     }
     controls
@@ -840,6 +904,9 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                             .label("Wallpaper brightness percent")
                             .width(Some(72.))
                             .on_edit(|s: &mut Settings| &mut s.brightness.0)
+                            .on_change(|s: &mut Settings, _| {
+                                s.edit_preference(Preference::Brightness)
+                            })
                             .build(k)
                             .key("brightness-percent"),
                     )
@@ -847,7 +914,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                         k,
                         "Reset to 100%",
                         ButtonVariant::Neutral,
-                        |s, _| s.brightness = Default::default(),
+                        |s, _| {
+                            if s.brightness.0.text != "100" {
+                                s.edit_preference(Preference::Brightness);
+                                s.brightness = Default::default();
+                            }
+                        },
                     )),
             );
     }
@@ -1161,6 +1233,7 @@ mod tests {
             restored_brightness: Some(100),
             retry: false,
             playback: Playback::Running,
+            ..Default::default()
         });
         s.brightness = BrightnessDraft(rune::TextEdit::new("50"));
         s.apply(&mut Tx::default());
@@ -1168,6 +1241,85 @@ mod tests {
             rx.try_recv(),
             Ok(Job(2, Action::Apply(ShaderSource::Confirmed, .., 50)))
         ));
+    }
+
+    #[test]
+    fn restore_updates_untouched_preferences_without_resetting_edits() {
+        let mut s = Settings {
+            output: Some(DisplayTarget::All),
+            audio: AudioMode::SystemPlayback,
+            recipe: AudioRecipe::SoftGlow,
+            brightness: BrightnessDraft(rune::TextEdit::new("not a number")),
+            ..Default::default()
+        };
+        for field in [
+            Preference::Target,
+            Preference::Audio,
+            Preference::Brightness,
+        ] {
+            s.edit_preference(field);
+        }
+        let prefs = papertoy_profile_store::RenderPreferences {
+            fps_cap: Some(24),
+            ..Default::default()
+        };
+        s.report(Report {
+            restored: Some((
+                DisplayTarget::Named("saved".into()),
+                prefs,
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                "/saved.glsl".into(),
+            )),
+            ..Default::default()
+        });
+        // READY may arrive on a later Retry after the saved display reconnects.
+        s.report(Report {
+            restored_brightness: Some(27),
+            ..Default::default()
+        });
+        assert!(s.output == Some(DisplayTarget::All));
+        assert!(s.audio == AudioMode::SystemPlayback && s.recipe == AudioRecipe::SoftGlow);
+        assert_eq!(s.brightness.0.text, "not a number");
+        assert_eq!(s.display_draft.preferences().unwrap().fps_cap, Some(24));
+    }
+
+    #[test]
+    fn retry_confirms_parked_apply_without_consuming_newer_edits() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(tx),
+            ..Default::default()
+        };
+        s.edit_preference(Preference::Render);
+        s.edit_preference(Preference::Brightness);
+        s.send(Action::Apply(
+            ShaderSource::Confirmed,
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            40,
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..)))));
+        s.report(Report {
+            id: 1,
+            waiting_apply: Some(1),
+            ..Default::default()
+        });
+        s.edit_preference(Preference::Brightness);
+        s.send(Action::Retry);
+        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Retry))));
+        s.report(Report {
+            id: 2,
+            confirmed_apply: Some(1),
+            ..Default::default()
+        });
+        assert!(!s.preference_edited(Preference::Render));
+        assert!(s.preference_edited(Preference::Brightness));
+        assert!(s.preference_draft.submitted.is_empty());
     }
 
     #[test]
@@ -1237,6 +1389,7 @@ mod tests {
                 restored_brightness: None,
                 retry: false,
                 playback,
+                ..Default::default()
             });
             assert!(!s.status_kind.pending());
             assert_eq!(
@@ -1274,6 +1427,7 @@ mod tests {
             restored_brightness: None,
             retry: true,
             playback: Playback::Idle,
+            ..Default::default()
         });
         assert!(s.status_kind == StatusKind::Pending && !s.retry && s.status != "stale");
         s.report(Report {
@@ -1283,6 +1437,7 @@ mod tests {
             restored_brightness: None,
             retry: false,
             playback: Playback::Running,
+            ..Default::default()
         });
         assert!(
             !s.status_kind.pending()
