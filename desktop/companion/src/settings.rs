@@ -351,11 +351,7 @@ impl Settings {
         eprintln!("Papertoy: {value}");
         if let Some(tray) = &self.tray {
             tray.set_tooltip(format!("Papertoy: {value}"));
-            tray.set_menu(crate::tray::menu(if kind.pending() {
-                Playback::Idle
-            } else {
-                self.playback
-            }));
+            tray.set_menu(crate::tray::menu(self.playback, kind.pending()));
         }
         self.status = value;
     }

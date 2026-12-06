@@ -10,11 +10,15 @@ pub fn raise(app: &AppHandle<Settings>, token: Option<String>) {
         app.open();
     }
 }
-pub fn menu(playback: Playback) -> Vec<TrayItem> {
+pub fn menu(playback: Playback, pending: bool) -> Vec<TrayItem> {
     let mut items = vec![TrayItem::action("open", "Open settings")];
     match playback {
-        Playback::Running => items.push(TrayItem::action("pause", "Pause wallpaper")),
-        Playback::Paused => items.push(TrayItem::action("resume", "Resume wallpaper")),
+        Playback::Running => {
+            items.push(TrayItem::action("pause", "Pause wallpaper").enabled(!pending))
+        }
+        Playback::Paused => {
+            items.push(TrayItem::action("resume", "Resume wallpaper").enabled(!pending))
+        }
         Playback::Idle => (),
     }
     items.extend([
@@ -36,7 +40,7 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
     // when the application-specific name is missing from their icon theme.
     // The transparent pixels also let panels such as Sitka recolor the dots.
     .tooltip("Papertoy: Idle — no renderer started.")
-    .menu(menu(Playback::Idle));
+    .menu(menu(Playback::Idle, false));
     Tray::new(spec, move |evt| match evt {
         TrayEvent::Activate { token } => raise(&app, token),
         TrayEvent::Menu(id) if id == "open" => raise(&app, None),
@@ -67,6 +71,21 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_playback_keeps_its_menu_item_but_disables_it() {
+        for (playback, id, label) in [
+            (Playback::Running, "pause", "Pause wallpaper"),
+            (Playback::Paused, "resume", "Resume wallpaper"),
+        ] {
+            assert!(menu(playback, false).contains(&TrayItem::action(id, label)));
+            let pending = menu(playback, true);
+            assert!(pending.contains(&TrayItem::action(id, label).enabled(false)));
+            assert!(pending.contains(&TrayItem::action("quit", "Quit Papertoy Desktop")));
+        }
+    }
+
     #[test]
     fn embedded_icon_has_white_dots_on_transparency() {
         let icon = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png")).unwrap();
