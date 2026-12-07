@@ -105,6 +105,8 @@ pub struct Settings {
     pub(super) still_attempt: Option<Arc<PathBuf>>,
     pub(super) preview_image: Option<rune::Pixels>,
     pub(super) preview_notice: String,
+    pub(super) screensaver_notice: String,
+    pub(super) screensaver_pending: bool,
     pub(super) saved_shader_notice: String,
     pub(super) copy_request: Option<Arc<PathBuf>>,
     pub(super) copy_focus: bool,
@@ -385,7 +387,7 @@ impl Settings {
         self.status = value;
     }
     pub fn send(&mut self, action: Action) {
-        if self.status_kind.pending() {
+        if self.status_kind.pending() || self.screensaver_pending {
             return;
         }
         let Some(worker) = &self.worker else { return };
@@ -398,13 +400,19 @@ impl Settings {
             _ => StatusKind::Pending,
         };
         let is_apply = matches!(action, Action::Apply(..));
+        let is_screensaver = matches!(action, Action::UseAsScreensaver(_));
         let message = match action {
             Action::LoadDraft => "Reading saved wallpaper…",
             Action::Retry => "Retrying…",
             _ => "Waiting for renderer…",
         };
         if worker.try_send(Job(id, action)).is_err() {
-            self.status("Worker unavailable. Restart Settings.".into());
+            let message = "Worker unavailable. Restart Settings.".into();
+            if is_screensaver {
+                self.screensaver_status(message);
+            } else {
+                self.status(message);
+            }
             return;
         }
         if is_apply {
@@ -412,10 +420,21 @@ impl Settings {
                 .submitted
                 .insert(id, self.preference_draft.current);
         }
-        self.generation = id;
-        self.set_status(pending, message.into());
+        if is_screensaver {
+            self.screensaver_pending = true;
+            self.screensaver_status("Saving screensaver…".into());
+        } else {
+            self.generation = id;
+            self.set_status(pending, message.into());
+        }
     }
     pub fn report(&mut self, r: Report) {
+        if r.screensaver {
+            if std::mem::take(&mut self.screensaver_pending) {
+                self.screensaver_status(r.text);
+            }
+            return;
+        }
         if r.id != self.generation {
             return;
         }
@@ -470,6 +489,31 @@ impl Settings {
         self.sync_editor(false);
         self.sync_live_preview();
         self.set_status(kind, r.text);
+    }
+    fn screensaver_status(&mut self, message: String) {
+        eprintln!("Papertoy: {message}");
+        self.screensaver_notice = message;
+    }
+    pub(super) fn use_as_screensaver(&mut self) {
+        if self.screensaver_pending {
+            return;
+        }
+        if self.editor.open && self.editor.dirty() {
+            self.screensaver_status(
+                "Save a copy and select it, or discard your edits before setting the screensaver."
+                    .into(),
+            );
+            return;
+        }
+        if self.status_kind.pending() {
+            self.screensaver_status(
+                "Wait for the wallpaper request to finish, then try again.".into(),
+            );
+            return;
+        }
+        if let Some(path) = self.available().cloned() {
+            self.send(Action::UseAsScreensaver(path));
+        }
     }
     fn apply(&mut self, _: &mut Tx) {
         // Bootstrap must observe the saved revision before any draft is submitted.
@@ -770,10 +814,31 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let preview = s.preview_image.as_ref().or(bundled_preview);
     let wide_library = width >= LIBRARY_SPLIT_WIDTH;
     let confirmed_notice = library_confirmed_notice(s);
-    let mut viewport = col()
-        .min_w(0.)
-        .gap(space::S1)
-        .child(heading("Shader preview"));
+    let mut viewport = col().min_w(0.).gap(space::S1).child(
+        row()
+            .items_center()
+            .justify_between()
+            .gap(space::S1)
+            .flex_wrap()
+            .child(heading("Shader preview"))
+            .child(
+                Button::new("Use as screensaver")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Large)
+                    .disabled(s.available().is_none())
+                    .on_press(Settings::use_as_screensaver)
+                    .build(k)
+                    .key("Use as screensaver")
+                    .press_on_return(),
+            ),
+    );
+    if !s.screensaver_notice.is_empty() {
+        viewport = viewport.child(
+            caption(&s.screensaver_notice)
+                .key("screensaver-status")
+                .live_region(LiveRegion::Polite),
+        );
+    }
     viewport = if let Some(still) = preview {
         viewport
             .child(

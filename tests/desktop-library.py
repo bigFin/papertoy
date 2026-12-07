@@ -94,6 +94,8 @@ def run(d, stack, args):
             pipes = HERE.parent / 'desktop/companion/examples/Pipes.glsl'
             (library / pipes.name).write_bytes(pipes.read_bytes())
     profile = d.config / 'papertoy/launcher.toml'
+    if args.case == 'screensaver':
+        profile = d.root / 'Custom profile' / 'launcher.toml'
     if args.case == 'copy':
         watched = d.root / 'Watched shaders'
         watched.mkdir()
@@ -114,6 +116,8 @@ def run(d, stack, args):
     else:
         require(not profile.exists(), 'expected no confirmed wallpaper')
     options = ['--shader-dir', library] if args.case == 'editor' or validating else []
+    if args.case == 'screensaver':
+        options += ['--profile-dir', profile.parent]
     if args.case == 'validate-stall':
         # First stall both a writer and reader. Subsequent checks hold an
         # actual compiler verdict until the test changes or discards its input.
@@ -194,6 +198,73 @@ def run(d, stack, args):
         F['wire'](d, 5, 4)
 
     until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'screensaver':
+        action = 'Use as screensaver'
+        snapshot = profile.with_name('screensaver.glsl')
+        default_snapshot = d.config / 'papertoy/screensaver.glsl'
+
+        def notice(phrase):
+            return any(phrase in r['name'] for r in tree())
+
+        press('Magenta')
+        tab('Settings')
+        require(action not in buttons(tree()), 'screensaver action belongs only in Library')
+        press('Apply wallpaper')
+        until('confirmed wallpaper', profile.is_file)
+        until('only wallpaper process', lambda: len(P['direct'](app.pid)) == 1)
+        renderer, = P['direct'](app.pid)
+        saved = profile.read_bytes()
+        require(not snapshot.exists() and not default_snapshot.exists(), 'Apply also set a screensaver')
+
+        tab('Library')
+        press('Cyan')
+        source = library / 'Cyan.glsl'
+        original = source.read_bytes()
+        press('Edit a copy')
+        until('source focused', lambda: any(r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        edit = '// Unsaved draft must not become a screensaver'
+        d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '--', edit)
+        until('dirty editor', lambda: any(r.get('text') == edit for r in tree()))
+        scroll_library_top()
+        until('screensaver action exposed to AT-SPI', lambda: action in buttons(tree()))
+        require(not snapshot.exists(), 'selection or editing set a screensaver')
+        press(action)
+        until('dirty guard explained', lambda: notice('discard your edits before setting the screensaver'))
+        require(not snapshot.exists(), 'dirty guard wrote a snapshot')
+        press('Magenta')
+        until('dirty edit retained and still needs confirmation', lambda: 'Discard and switch' in buttons(tree()))
+        press('Discard and switch')
+        scroll_library_top()
+        until('selection switched safely', lambda: selected(tree(), 'Magenta'))
+        press('Cyan')
+        press(action)
+        until('screensaver save announced', lambda: notice('Saved Cyan as screensaver.'))
+        require(notice('desktop idle manager controls when it runs and manages display power'),
+                'save did not explain idle and power ownership')
+        require(snapshot.read_bytes() == original and not default_snapshot.exists(),
+                'wrong bytes or wrong profile directory')
+        capture('screensaver-success')
+
+        # Reject an unsafe profile directory without replacing the snapshot.
+        press('Magenta')
+        profile.parent.chmod(0o755)
+        press(action)
+        until('failed replacement explained', lambda: notice('No replacement made.'))
+        require(snapshot.read_bytes() == original, 'failed save changed the previous snapshot')
+        profile.parent.chmod(0o700)
+        replacement = (library / 'Magenta.glsl').read_bytes()
+        with snapshot.open('rb') as old:
+            press(action)
+            until('replacement announced', lambda: notice('Saved Magenta as screensaver.'))
+            require(old.read() == original and snapshot.read_bytes() == replacement,
+                    'replacement did not preserve the already open reader')
+        tab('Settings')
+        until('original wallpaper still running', lambda: P['direct'](app.pid) == {renderer})
+        require(profile.read_bytes() == saved and source.read_bytes() == original,
+                'screensaver action changed the wallpaper profile or source')
+        receipt(d, 'screensaver snapshot', renderer=renderer, dirty_guard=True,
+                first_sha256=digest(original), replacement_sha256=digest(replacement))
+        return True
     if args.case == 'compact-editor':
         F['sway'](d, f'[con_id={window["id"]}]', 'resize', 'set', '540', '350')
         until('compact window', lambda: F['window'](d, app.pid)['rect']['height'] <= 370)
@@ -982,7 +1053,7 @@ def main():
     for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
         p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
     p.add_argument('--evidence', required=True, type=Path)
-    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'screensaver', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):
@@ -992,7 +1063,7 @@ def main():
     if a.case == 'validate-stall' and not (a.companion and a.renderer):
         p.error('validate-stall requires --companion and --renderer')
     a.evidence.mkdir(parents=True, exist_ok=False)
-    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case not in ('pace', 'live', 'portal')
+    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case not in ('pace', 'live', 'portal', 'screensaver')
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot own fixture descendants')
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, F['SHARED']['interrupt'])

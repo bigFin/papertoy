@@ -1,5 +1,7 @@
 use super::*;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -7,6 +9,165 @@ fn seed(target: &str) -> String {
     format!(
         "# do not rewrite on restore\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = '/missing/seed.glsl'\nshader_source = 'seed'\nselected_output = {target}\n"
     )
+}
+
+#[test]
+fn screensaver_is_explicit_and_does_not_change_wallpaper_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("custom-profile");
+    let snapshot = dir.join(SCREENSAVER_FILENAME);
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let source = root.join("Library.glsl");
+    let selected = b"// from the library \xc3\xa9\r\nvoid mainImage() {}";
+    fs::write(&source, selected).unwrap();
+    let mut c = Controller::new(bin, root.into(), dir.clone(), Default::default());
+
+    c.work(Job(1, Action::LoadDraft)).unwrap();
+    c.work(Job(2, Action::Retry)).unwrap();
+    assert!(!dir.exists());
+    let save = || Action::UseAsScreensaver(source.clone());
+    assert!(c.work(Job(3, save())).unwrap().contains("Saved Library"));
+    assert_eq!(fs::read(&snapshot).unwrap(), selected);
+    assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(snapshot.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(!disk.exists() && !root.join("argv").exists());
+    assert!(c.defer_restore && c.revision.is_none() && c.renderer.is_none());
+
+    let saved = seed("'new-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &saved).unwrap();
+    c.work(Job(4, Action::Restore)).unwrap();
+    let renderer_pid = fs::read(root.join("pid")).unwrap();
+    let argv = fs::read(root.join("argv")).unwrap();
+    assert_eq!(fs::read(&snapshot).unwrap(), selected);
+    let mut old = File::open(&snapshot).unwrap();
+    let replacement = b"// replacement\n";
+    fs::write(&source, replacement).unwrap();
+    c.work(Job(5, save())).unwrap();
+    let mut old_bytes = Vec::new();
+    old.read_to_end(&mut old_bytes).unwrap();
+    assert_eq!(
+        old_bytes, selected,
+        "reader on the old inode must see old bytes"
+    );
+    assert_eq!(fs::read(&snapshot).unwrap(), replacement);
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        snapshot.metadata().unwrap().ino()
+    );
+    assert_eq!(c.revision, Some(7));
+    assert_eq!(fs::read(root.join("pid")).unwrap(), renderer_pid);
+    assert!(!root.join("apply-source").exists());
+    assert_eq!(
+        c.renderer.as_ref().unwrap().audio,
+        AudioMode::SystemPlayback
+    );
+    assert_eq!(c.renderer.as_ref().unwrap().recipe, AudioRecipe::SoftGlow);
+    assert_eq!(fs::read(&disk).unwrap(), saved.as_bytes());
+    assert_eq!(fs::read(root.join("argv")).unwrap(), argv);
+}
+
+#[test]
+fn screensaver_rejects_bad_sources_and_unsafe_destinations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("profile");
+    let source = root.join("Library.glsl");
+    let snapshot = dir.join(SCREENSAVER_FILENAME);
+    fs::write(&source, "old source").unwrap();
+    save_screensaver(&dir, &source).unwrap();
+    let old_inode = snapshot.metadata().unwrap().ino();
+
+    for bytes in [
+        vec![],
+        vec![0],
+        vec![255],
+        vec![b'x'; store::MAX_SHADER_SOURCE_BYTES + 1],
+    ] {
+        fs::write(&source, bytes).unwrap();
+        assert!(
+            save_screensaver(&dir, &source)
+                .unwrap_err()
+                .contains("Cannot read Library file")
+        );
+    }
+    fs::remove_file(&source).unwrap();
+    assert!(save_screensaver(&dir, &source).is_err());
+    symlink(&snapshot, &source).unwrap();
+    assert!(save_screensaver(&dir, &source).is_err());
+    fs::remove_file(&source).unwrap();
+    fs::write(&source, "new source").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        save_screensaver(&dir, &source)
+            .unwrap_err()
+            .contains("private user-owned directory")
+    );
+    assert_eq!(fs::read(&snapshot).unwrap(), b"old source");
+    assert_eq!(snapshot.metadata().unwrap().ino(), old_inode);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = root.join("profile-alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(save_screensaver(&alias, &source).is_err());
+    let target = root.join("unrelated.glsl");
+    fs::rename(&snapshot, &target).unwrap();
+    symlink(&target, &snapshot).unwrap();
+    assert!(
+        save_screensaver(&dir, &source)
+            .unwrap_err()
+            .contains("not a regular file")
+    );
+    assert_eq!(fs::read_link(&snapshot).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"old source");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_file(&snapshot).unwrap();
+    save_screensaver(&dir, &source).unwrap();
+    assert_eq!(fs::read(&snapshot).unwrap(), b"new source");
+}
+
+#[test]
+fn screensaver_report_does_not_retag_later_renderer_loss() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    fs::write(dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    let shader = root.join("Screen.glsl");
+    fs::write(&shader, "// screensaver").unwrap();
+    let controller = Controller::new(bin, root.into(), dir, Default::default());
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(incoming, |r| {
+            let _ = reports.send(r);
+        })
+    });
+    let report = || responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.send(Job(1, Action::Restore)).unwrap();
+    assert!(report().playback == Playback::Running);
+    jobs.send(Job(2, Action::UseAsScreensaver(shader))).unwrap();
+    let saved = report();
+    assert!(saved.screensaver && saved.text.contains("Saved Screen"));
+
+    let pid = fs::read_to_string(root.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: the fixture wrote its own child PID and the worker still owns it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let loss = report();
+    assert!(!loss.screensaver && loss.retry && loss.id == 1);
+    assert!(loss.text.starts_with("Renderer stopped:"), "{}", loss.text);
+    drop(jobs);
+    worker.join().unwrap();
 }
 
 #[test]

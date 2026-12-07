@@ -7,7 +7,7 @@ use papertoy_profile_store::{
     RenderPreferences, SavedProfile, StoreError,
 };
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -37,6 +37,7 @@ pub enum Action {
         OutputOverrides,
         u8,
     ),
+    UseAsScreensaver(PathBuf),
     Retry,
 }
 pub struct Job(pub u64, pub Action);
@@ -59,6 +60,7 @@ type RestoredDraft = (
 pub struct Report {
     pub id: u64,
     pub text: String,
+    pub screensaver: bool,
     pub restored: Option<RestoredDraft>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
@@ -126,6 +128,49 @@ fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
     }
     Ok(())
 }
+
+const SCREENSAVER_FILENAME: &str = "screensaver.glsl";
+
+fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
+    let path = dir.join(SCREENSAVER_FILENAME);
+    let prepare_and_publish = || -> io::Result<File> {
+        let shader = wire::read_library_source(source).map_err(|e| {
+            io::Error::other(format!(
+                "Cannot read Library file {}: {e}",
+                source.display()
+            ))
+        })?;
+        private_dir(dir)?;
+        let directory = File::open(dir)?;
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(io::Error::other("destination is not a regular file"));
+            }
+            Ok(_) => (),
+        }
+        let mut staging = tempfile::NamedTempFile::with_prefix_in(".screensaver-", dir)?;
+        staging.write_all(shader.as_bytes())?;
+        staging.as_file().sync_all()?;
+        staging.persist(&path)?;
+        Ok(directory)
+    };
+    let directory = prepare_and_publish().map_err(|e| {
+        format!(
+            "Could not save screensaver to {}: {e}. No replacement made.",
+            path.display()
+        )
+    })?;
+    directory.sync_all().map_err(|e| {
+        format!("Screensaver replaced at {}, but syncing its directory failed: {e}. The save might not survive a restart.", path.display())
+    })?;
+    Ok(format!(
+        "Saved {} as screensaver. Your desktop idle manager controls when it runs and manages display power.",
+        name(source)
+    ))
+}
+
 impl Controller {
     pub fn new(bin: PathBuf, runtime: PathBuf, dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
         Self {
@@ -250,6 +295,7 @@ impl Controller {
                     self.restore(id, false, true)
                 }
             }
+            Action::UseAsScreensaver(path) => save_screensaver(&self.dir, &path),
             Action::Apply(shader, output, render, audio, recipe, overrides, brightness) => {
                 self.paused = false;
                 if self.recovery {
@@ -298,8 +344,8 @@ impl Controller {
                     render,
                     overrides,
                 };
-                // Until Apply there is no reason to create a missing profile
-                // directory, and Retry must only reload the draft.
+                // Applying must prepare a missing directory after a draft-only
+                // bootstrap. Retry must still only reload the draft until Apply.
                 if self.defer_restore {
                     private_dir(&self.dir).map_err(|e| format!("Cannot prepare profile: {e}"))?;
                     self.defer_restore = false;
@@ -513,6 +559,17 @@ impl Controller {
         let mut id = 0;
         while !self.stop.load(Ordering::Acquire) {
             let text = match inbox.recv_timeout(Duration::from_millis(150)) {
+                Ok(job) if matches!(job.1, Action::UseAsScreensaver(_)) => {
+                    // A save has its own status and must not retag unsolicited
+                    // renderer events as replies to the screensaver action.
+                    let text = self.work(job).unwrap_or_else(|e| e);
+                    emit(Report {
+                        text,
+                        screensaver: true,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 Ok(job) => {
                     id = job.0;
                     self.work(job).unwrap_or_else(|e| e)
@@ -534,6 +591,7 @@ impl Controller {
             emit(Report {
                 id,
                 text,
+                screensaver: false,
                 restored: self.restored.take(),
                 restored_brightness: self.restored_brightness.take(),
                 confirmed_apply: self.confirmed_apply.take(),

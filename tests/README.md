@@ -71,3 +71,9 @@ Use `desktop-text-scale.py --package "$desktop" --evidence ./text-scale` for
 the 200% text and output scaling checks. Use `desktop-keyboard.py --package
 "$desktop" --require-playback-focus --evidence ./keyboard` to check keyboard
 navigation and focus retention when the shared Pause button becomes Resume.
+
+Use `desktop-library.py --case screensaver` with the package, AT-SPI, and driver
+arguments to verify the **Use as screensaver** action with a private
+`--profile-dir`. It checks that selection, editing, and Apply do not write
+the snapshot, that a dirty editor blocks the action, and that replacement
+preserves both existing readers and the running wallpaper.

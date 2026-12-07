@@ -15,7 +15,8 @@ your wallpaper, edit a copy, and choose what runs on each display. The
 screenshot shows **Pipes** running behind Settings in Osaka Jade Transparent.
 
 [Library and preview pane](docs/images/papertoy-library.png) ·
-[Inline shader copy editor](docs/images/papertoy-editor.png)
+[Inline shader copy editor](docs/images/papertoy-editor.png) ·
+[Screensaver and lock screen integration](docs/screensaver-integration.md)
 
 https://github.com/user-attachments/assets/8d6ae569-8fed-4ae5-aa11-4a3db6d13167
 
