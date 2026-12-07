@@ -131,6 +131,46 @@ fn screensaver_rejects_bad_sources_and_unsafe_destinations() {
 }
 
 #[test]
+fn screensaver_report_does_not_retag_later_renderer_loss() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("config");
+    private_dir(&dir).unwrap();
+    fs::write(dir.join(store::PROFILE_FILENAME), seed("'test-output'")).unwrap();
+    let shader = root.join("Screen.glsl");
+    fs::write(&shader, "// screensaver").unwrap();
+    let controller = Controller::new(bin, root.into(), dir, Default::default());
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        controller.run(incoming, |r| {
+            let _ = reports.send(r);
+        })
+    });
+    let report = || responses.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.send(Job(1, Action::Restore)).unwrap();
+    assert!(report().playback == Playback::Running);
+    jobs.send(Job(2, Action::UseAsScreensaver(shader))).unwrap();
+    let saved = report();
+    assert!(saved.screensaver && saved.text.contains("Saved Screen"));
+
+    let pid = fs::read_to_string(root.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: the fixture wrote its own child PID and the worker still owns it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let loss = report();
+    assert!(!loss.screensaver && loss.retry && loss.id == 1);
+    assert!(loss.text.starts_with("Renderer stopped:"), "{}", loss.text);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
 fn draft_bootstrap_and_retry_do_not_start_or_create_anything_before_apply() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

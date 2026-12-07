@@ -420,20 +420,22 @@ impl Settings {
                 .submitted
                 .insert(id, self.preference_draft.current);
         }
-        self.generation = id;
         if is_screensaver {
             self.screensaver_pending = true;
             self.screensaver_status("Saving screensaver…".into());
         } else {
+            self.generation = id;
             self.set_status(pending, message.into());
         }
     }
     pub fn report(&mut self, r: Report) {
-        if r.id != self.generation {
+        if r.screensaver {
+            if std::mem::take(&mut self.screensaver_pending) {
+                self.screensaver_status(r.text);
+            }
             return;
         }
-        if std::mem::take(&mut self.screensaver_pending) {
-            self.screensaver_status(r.text);
+        if r.id != self.generation {
             return;
         }
         let kind = if self.status_kind == StatusKind::PlaybackPending

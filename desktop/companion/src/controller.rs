@@ -60,6 +60,7 @@ type RestoredDraft = (
 pub struct Report {
     pub id: u64,
     pub text: String,
+    pub screensaver: bool,
     pub restored: Option<RestoredDraft>,
     pub restored_brightness: Option<u8>,
     pub confirmed_apply: Option<u64>,
@@ -558,6 +559,17 @@ impl Controller {
         let mut id = 0;
         while !self.stop.load(Ordering::Acquire) {
             let text = match inbox.recv_timeout(Duration::from_millis(150)) {
+                Ok(job) if matches!(job.1, Action::UseAsScreensaver(_)) => {
+                    // A save has its own status and must not retag unsolicited
+                    // renderer events as replies to the screensaver action.
+                    let text = self.work(job).unwrap_or_else(|e| e);
+                    emit(Report {
+                        text,
+                        screensaver: true,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 Ok(job) => {
                     id = job.0;
                     self.work(job).unwrap_or_else(|e| e)
@@ -579,6 +591,7 @@ impl Controller {
             emit(Report {
                 id,
                 text,
+                screensaver: false,
                 restored: self.restored.take(),
                 restored_brightness: self.restored_brightness.take(),
                 confirmed_apply: self.confirmed_apply.take(),

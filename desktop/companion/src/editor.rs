@@ -500,14 +500,23 @@ mod tests {
             matches!(rx.try_recv(), Ok(Job(2, Action::UseAsScreensaver(path))) if path == current)
         );
         assert!(rx.try_recv().is_err());
+        // A renderer event may arrive while the save is pending. It still
+        // belongs to the current wallpaper request, not the screensaver.
         s.report(Report {
-            id: 2,
+            id: 1,
+            text: "Waiting for display".into(),
+            retry: true,
+            ..Default::default()
+        });
+        assert!(s.screensaver_pending);
+        s.report(Report {
+            screensaver: true,
             text: "Saved result".into(),
             ..Default::default()
         });
         assert_eq!(s.screensaver_notice, "Saved result");
-        assert_eq!(s.status, "Wallpaper paused");
-        assert!(s.playback == Playback::Paused);
+        assert_eq!(s.status, "Waiting for display");
+        assert!(s.retry && s.playback == Playback::Idle);
         assert_eq!(s.confirmed_shader, Some(current));
         s.refresh(Arc::new(Listing::default()));
         s.use_as_screensaver();
