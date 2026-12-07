@@ -67,6 +67,8 @@ Choose **New Shader** to start with a working amber template. Enter a file name 
 
 Edits stay in memory until you save or explicitly discard them. **Validate** checks the current GLSL without a file name, Save or Apply. It reports the compiler backend, keeps driver diagnostics, and distinguishes invalid GLSL from a missing or stalled compiler. Editing the source clears the old result. A successful compile and link does not promise the same result on your wallpaper driver. If Save fails, change the name or fix the folder permissions and try again. Editing existing files is not supported.
 
+In **Library**, choose **Use as screensaver** beside the preview to save a separate copy of the selected file. This replaces `screensaver.glsl` in the companion's private profile directory (the effective `--profile-dir`, or `${XDG_CONFIG_HOME:-$HOME/.config}/papertoy` by default). The action uses the on-disk file, not editor contents or the saved wallpaper. If you have unsaved edits, discard them or save a copy and select it first. The file must meet Library's source limits; saving does not compile the shader or guarantee that it will run. Wallpaper and audio settings stay unchanged. This only supplies the shader: your desktop idle manager controls when it runs and manages display power. PaperToy does not configure idle timing or lock the session.
+
 **Format GLSL** runs `glsl_analyzer` and updates only the editor draft. It does
 not save or apply anything, and it leaves the draft alone if formatting fails
 or you edit the source while it runs. Use **Validate** for compatibility

@@ -468,6 +468,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screensaver_rejects_dirty_editor_and_queues_only_the_selected_library_path() {
+        use crate::catalog::Listing;
+        use crate::controller::{Action, Job, Playback, Report};
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let current = PathBuf::from("/library/Tidelines.glsl");
+        let mut s = Settings {
+            confirmed_shader: Some(current.clone()),
+            worker: Some(tx),
+            generation: 1,
+            status: "Wallpaper paused".into(),
+            playback: Playback::Paused,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec![current.clone()],
+            ..Default::default()
+        }));
+        assert!(rx.try_recv().is_err(), "listing alone cannot queue a save");
+        s.editor.begin_new(Some(current.clone()));
+        s.editor.source = TextEdit::new("// unsaved changes");
+        s.use_as_screensaver();
+        assert!(s.screensaver_notice.contains("discard your edits"));
+        assert!(s.editor.dirty() && s.editor.open);
+        assert_eq!(s.editor.source.text, "// unsaved changes");
+        assert!(rx.try_recv().is_err());
+        s.editor = Default::default();
+        s.use_as_screensaver();
+        s.use_as_screensaver();
+        assert!(
+            matches!(rx.try_recv(), Ok(Job(2, Action::UseAsScreensaver(path))) if path == current)
+        );
+        assert!(rx.try_recv().is_err());
+        s.report(Report {
+            id: 2,
+            text: "Saved result".into(),
+            ..Default::default()
+        });
+        assert_eq!(s.screensaver_notice, "Saved result");
+        assert_eq!(s.status, "Wallpaper paused");
+        assert!(s.playback == Playback::Paused);
+        assert_eq!(s.confirmed_shader, Some(current));
+        s.refresh(Arc::new(Listing::default()));
+        s.use_as_screensaver();
+        assert!(
+            rx.try_recv().is_err(),
+            "missing Library files cannot be saved"
+        );
+    }
+    #[test]
     fn formatting_is_undoable_and_only_replaces_the_requested_draft() {
         let snapshot: Arc<str> = Arc::from("void f(){}");
         let mut editor = Editor {
