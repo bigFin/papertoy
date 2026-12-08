@@ -106,6 +106,8 @@ in
       --set PAPERTOY_PREVIEW_HELPER "$out/libexec/validate-glsl" \
       --add-flags "--validator $out/libexec/validate-glsl" \
       --add-flags '--renderer ${renderer}/bin/papertoy'
+    makeWrapper ${companion}/bin/papertoy-companion "$out/bin/papertoy-screensaver" \
+      --add-flags '--launch-screensaver --renderer ${renderer}/bin/papertoy'
     substitute ${entry}/share/applications/io.github.bigFin.PapertoyDesktop.desktop \
       "$out/share/applications/io.github.bigFin.PapertoyDesktop.desktop" \
       --replace-fail '@launcher@' "$out/bin/papertoy-desktop"

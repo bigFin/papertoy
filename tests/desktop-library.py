@@ -94,7 +94,7 @@ def run(d, stack, args):
             pipes = HERE.parent / 'desktop/companion/examples/Pipes.glsl'
             (library / pipes.name).write_bytes(pipes.read_bytes())
     profile = d.config / 'papertoy/launcher.toml'
-    if args.case == 'screensaver':
+    if args.case in ('screensaver', 'lock-export'):
         profile = d.root / 'Custom profile' / 'launcher.toml'
     if args.case == 'copy':
         watched = d.root / 'Watched shaders'
@@ -116,7 +116,7 @@ def run(d, stack, args):
     else:
         require(not profile.exists(), 'expected no confirmed wallpaper')
     options = ['--shader-dir', library] if args.case == 'editor' or validating else []
-    if args.case == 'screensaver':
+    if args.case in ('screensaver', 'lock-export'):
         options += ['--profile-dir', profile.parent]
     if args.case == 'validate-stall':
         # First stall both a writer and reader. Subsequent checks hold an
@@ -198,6 +198,105 @@ def run(d, stack, args):
         F['wire'](d, 5, 4)
 
     until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'lock-export':
+        png = profile.with_name('lock-screen.png')
+        source = library / 'Magenta.glsl'
+        F['sway'](d, f'[con_id={window["id"]}]', 'resize', 'set', '1150', '740')
+        until('room for both mode controls', lambda: F['window'](d, app.pid)['rect']['height'] >= 700)
+
+        def notice(phrase):
+            return any(phrase in r['name'] for r in tree())
+
+        def press_visible(name):
+            try:
+                until('available control: ' + name, lambda: name in buttons(tree()))
+            except F['Failure']:
+                capture('mode-control-not-visible')
+                (d.logs / 'mode-control-tree.json').write_text(json.dumps(tree(), indent=2))
+                raise
+            press(name)
+
+        def managed_wallpaper():
+            owners = set()
+            for pid in P['direct'](app.pid):
+                try:
+                    env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                except FileNotFoundError:
+                    continue
+                if b'PAPERTOY_MANAGED=1' in env:
+                    owners.add(pid)
+            return owners
+
+        def set_field(label, value):
+            field = until(label + ' in Settings',
+                          lambda: next((r for r in tree() if r['name'] == label), None))
+            require(bus.call(ref[0], field['path'], 'org.a11y.atspi.Component', 'GrabFocus')[0],
+                    label + ' did not focus')
+            until(label + ' is focused',
+                  lambda: any(r['name'] == label and r['focused'] for r in tree()))
+            d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '--', value)
+            until(label + ' edited', lambda: any(
+                r['name'] == label and r.get('text') == value for r in tree()))
+
+        def set_size(value, valid):
+            tab('Settings')
+            label = 'Lock-screen still width x height'
+            if not any(r['name'] == label for r in tree()):
+                press_visible('Lock screen')
+            set_field(label, value)
+            press_visible('Save lock-screen size')
+            if valid:
+                until('lock-screen size saved', lambda: notice('Lock-screen still size saved.'))
+            else:
+                until('oversized export size rejected',
+                      lambda: notice('still export needs positive dimensions'))
+            tab('Library')
+
+        press('Magenta')
+        press('Apply wallpaper')
+        until('wallpaper confirmed', profile.is_file)
+        until('one managed wallpaper process', lambda: len(managed_wallpaper()) == 1)
+        renderer, = managed_wallpaper()
+        saved = profile.read_bytes()
+        local = profile.with_name('render-preferences.toml')
+        tab('Settings')
+        press_visible('Screensaver')
+        press_visible('Use screensaver defaults only')
+        set_field('Screensaver width x height', '333x187')
+        set_field('Screensaver frames per second', '19')
+        press_visible('Save screensaver defaults')
+        until('screensaver defaults saved', lambda: notice('Screensaver defaults saved.'))
+        require(tomllib.loads(local.read_text())['screensaver'] == dict(
+                    policy='override', defaults=dict(resolution=[333, 187], fps_cap=19)),
+                'screensaver defaults not saved separately')
+        press_visible('Screensaver')
+        tab('Library')
+        set_size('4096x4096', valid=False)
+        require(not png.exists(), 'editing the lock-screen size produced an export')
+        set_size('321x181', valid=True)
+        modes = tomllib.loads(local.read_text())
+        require(modes['lock_still'] == dict(resolution=[321, 181])
+                and modes['screensaver']['defaults']['resolution'] == [333, 187],
+                'saving lock-screen size changed another mode')
+        press('Export lock-screen still')
+        until('completed PNG announced', lambda: notice('Exported') and png.is_file(), timeout=30)
+        with Image.open(png) as image:
+            require(image.size == (321, 181), f'wrong PNG size: {image.size}')
+            require(image.convert('RGBA').getpixel((150, 90)) == (255, 0, 255, 255),
+                    'selected shader did not produce a magenta opaque still')
+        previous = png.read_bytes()
+        (d.logs / 'lock-screen.png').write_bytes(previous)
+        capture('lock-export-success')
+        source.write_text('invalid shader!\n')
+        press('Export lock-screen still')
+        until('broken shader failed without replacing the still',
+              lambda: notice('previous image is unchanged'), timeout=30)
+        require(png.read_bytes() == previous, 'broken shader replaced the existing still')
+        require(profile.read_bytes() == saved and managed_wallpaper() == {renderer},
+                'lock export changed the wallpaper or its owner')
+        require(not profile.with_name('screensaver.glsl').exists(), 'lock export selected a screensaver')
+        receipt(d, 'lock-screen still', renderer=renderer, size=[321, 181], sha256=digest(previous))
+        return True
     if args.case == 'screensaver':
         action = 'Use as screensaver'
         snapshot = profile.with_name('screensaver.glsl')
@@ -1053,7 +1152,9 @@ def main():
     for name in ('package', 'atspi-launcher', 'vulkan-icd', 'egl-vendor'):
         p.add_argument('--' + name, required=True, type=lambda v: Path(v).resolve(strict=True))
     p.add_argument('--evidence', required=True, type=Path)
-    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'screensaver', 'copy', 'tabs', 'compact-editor', 'create', 'delete', 'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+    p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'screensaver',
+                                      'lock-export', 'copy', 'tabs', 'compact-editor', 'create', 'delete',
+                                      'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):
@@ -1063,7 +1164,8 @@ def main():
     if a.case == 'validate-stall' and not (a.companion and a.renderer):
         p.error('validate-stall requires --companion and --renderer')
     a.evidence.mkdir(parents=True, exist_ok=False)
-    a.with_tray, a.renderer_only = a.case == 'editor-empty', a.case not in ('pace', 'live', 'portal', 'screensaver')
+    a.with_tray, a.renderer_only = (a.case == 'editor-empty',
+                                  a.case not in ('pace', 'live', 'portal', 'screensaver', 'lock-export'))
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot own fixture descendants')
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, F['SHARED']['interrupt'])

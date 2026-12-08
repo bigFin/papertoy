@@ -10,6 +10,7 @@ const gl = @import("zgl");
 const wayland = @import("wayland");
 const zig_args = @import("zig-args");
 const managed = @import("managed.zig");
+const screensaver = @import("screensaver.zig");
 const Shader = @import("shader.zig").Shader;
 
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
@@ -598,6 +599,15 @@ const WlrSurface = struct {
         }
     }
 
+    /// Paper's own callback paces animation. Avoid a second, driver-owned
+    /// callback that could block a transaction or resume swap while occluded.
+    fn useClientFramePacing(self: *WlrSurface) bool {
+        const display = self.gl_display.egl_display;
+        var minimum: egl.EGLint = undefined;
+        if (egl.eglGetConfigAttrib(display, self.gl_display.egl_config, egl.EGL_MIN_SWAP_INTERVAL, &minimum) != egl.EGL_TRUE or minimum != 0) return false;
+        return egl.eglSwapInterval(display, 0) == egl.EGL_TRUE;
+    }
+
     /// Create a callback object that will be called when it is an appropriate time to render a new
     /// frame.
     fn requestAnimationFrame(self: *WlrSurface) !*wl.Callback {
@@ -960,6 +970,7 @@ const Options = struct {
     brightness: ?[]const u8 = null,
     @"audio-reactive": bool = false,
     @"no-audio": bool = false,
+    screensaver: bool = false,
     @"audio-target": ?[]const u8 = null,
     @"audio-capture": ?[]const u8 = null,
     @"audio-time-reactive": bool = false,
@@ -972,6 +983,45 @@ const Options = struct {
     @"list-effects": bool = false,
     help: bool = false,
 };
+
+// zig-args also accepts --boolean=value. This opt-in has no value spelling.
+// Skip operands just as the parser does so a filename is not mistaken for it.
+fn hasScreensaverValue(argv: []const [*:0]const u8) bool {
+    var skip = false;
+    for (argv) |arg_z| {
+        if (skip) {
+            skip = false;
+            continue;
+        }
+        const arg = std.mem.span(arg_z);
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.startsWith(u8, arg, "--screensaver=")) return true;
+        inline for (@typeInfo(Options).@"struct".fields) |field| {
+            if (field.type != bool and std.mem.eql(u8, arg, "--" ++ field.name)) skip = true;
+        }
+    }
+    return false;
+}
+
+fn validScreensaver(is_managed: bool, no_audio: bool, outputs: []const OutputConfig) bool {
+    if (is_managed or !no_audio or outputs.len == 0) return false;
+    for (outputs) |output| if (output.id == null or output.layer != .overlay) return false;
+    return true;
+}
+
+test "screensaver is a bare opt-in on explicit standalone silent overlays only" {
+    const overlays: []const OutputConfig = &.{ .{ .id = "one", .layer = .overlay }, .{ .id = "two", .layer = .overlay } };
+    try std.testing.expect(validScreensaver(false, true, overlays));
+    try std.testing.expect(!validScreensaver(true, true, overlays));
+    try std.testing.expect(!validScreensaver(false, false, overlays));
+    try std.testing.expect(!validScreensaver(false, true, &.{}));
+    try std.testing.expect(!validScreensaver(false, true, &.{ overlays[0], .{ .id = "two" } }));
+    try std.testing.expect(!hasScreensaverValue(&.{"--screensaver"}));
+    try std.testing.expect(hasScreensaverValue(&.{"--screensaver="}));
+    try std.testing.expect(hasScreensaverValue(&.{"--screensaver=true"}));
+    try std.testing.expect(!hasScreensaverValue(&.{ "--pipeline", "--screensaver=true" }));
+    try std.testing.expect(!hasScreensaverValue(&.{ "--", "--screensaver=true" }));
+}
 
 const RenderInput = union(enum) { demo, pipeline: []const u8, shader: []const u8 };
 
@@ -1225,6 +1275,8 @@ pub fn printUsage() !void {
         \\  --resolution <WxH> Set a default render size in pixels; the result fills the output
         \\  --audio-reactive   Enable audio-reactive shader inputs from PipeWire
         \\  --no-audio         Never open audio capture (overrides demo, pipeline and audio flags)
+        \\  --screensaver      Pause managed backgrounds under these standalone overlays
+        \\                     (requires --no-audio and explicit layer=overlay outputs)
         \\
         \\  --audio-capture <mode> Capture mode: sink (default) or source
         \\  --audio-target <n> Set the PipeWire capture target node name or serial
@@ -1347,6 +1399,26 @@ const FramePacing = struct {
     callback: *wl.Callback,
     target_frame_interval_ns: ?u64 = null,
     next_frame_time: u64 = 0,
+    overlay_gate: screensaver.Gate = .{},
+
+    fn due(self: *FramePacing, now_ns: u64, smallest_sleep: *?u64, render_frame: *bool, first: bool, covered: bool) bool {
+        // Do not consume a callback or advance a deadline while covered. A
+        // compositor may not have delivered a callback for the hidden surface.
+        const decision = self.overlay_gate.step(covered, first);
+        if (decision == .pause) return false;
+        const forced = first or decision == .refresh;
+        if (!forced and !render_frame.*) return false;
+        if (self.target_frame_interval_ns) |interval| {
+            if (!forced and now_ns < self.next_frame_time) {
+                const delay = self.next_frame_time - now_ns;
+                smallest_sleep.* = @min(smallest_sleep.* orelse delay, delay);
+                return false;
+            }
+            self.next_frame_time = now_ns + interval;
+        }
+        render_frame.* = false;
+        return true;
+    }
 };
 
 const Paper = struct {
@@ -1364,6 +1436,9 @@ const Paper = struct {
     render_frame: bool = false,
     /// Frame callback plus optional frame-rate cap for this surface.
     frame_pacing: FramePacing,
+    presented: bool = false,
+    overlay_observer: ?screensaver.File = null,
+    overlay_claim: ?screensaver.File = null,
 
     fn startIfSelected(papers: *std.ArrayListUnmanaged(*Paper), allocator: Allocator, gl_display: *GLDisplay, registry: *const RegistryListener, output: *Output, policy: OutputPolicy, settings: WallpaperSettings) !void {
         const config = (try reservePaper(papers, allocator, output, policy)) orelse return;
@@ -1384,6 +1459,9 @@ const Paper = struct {
         self.allocator = allocator;
 
         self.spare = null;
+        self.presented = false;
+        self.overlay_observer = null;
+        self.overlay_claim = null;
         self.surface = try WlrSurface.createEgl(
             allocator,
             gl_display,
@@ -1422,6 +1500,16 @@ const Paper = struct {
         };
         self.frame_pacing.callback.setListener(*bool, setRenderFrame, &self.render_frame);
 
+        if (!settings.claim_overlay and config.layer == .background) {
+            if (settings.handoff) |handoff| {
+                if (handoff.open(output.global_name)) |observer| {
+                    if (observer.claimed() != null and self.surface.useClientFramePacing()) {
+                        self.overlay_observer = observer;
+                    } else observer.close();
+                }
+            }
+        }
+
         if (config.frame_rate) |fps| {
             std.log.info("Rendering on output: {s} (resolution: {}x{}, frame-rate: {})", .{ output.name.?, self.surface.width, self.surface.height, fps });
         } else {
@@ -1431,30 +1519,47 @@ const Paper = struct {
     }
 
     pub fn destroy(self: *Paper) void {
+        if (self.overlay_observer) |observer| observer.close();
         self.frame_pacing.callback.destroy();
         // Each paper owns an unshared context. Let EGL release all of its GL
         // objects; a retired window may not bind, and a peer may be current.
         self.pipeline.freeStorage(self.allocator);
         if (self.spare) |spare| self.allocator.destroy(spare);
         self.surface.deinit();
+        self.releaseOverlay();
         self.allocator.destroy(self);
+    }
+
+    fn releaseOverlay(self: *Paper) void {
+        if (self.overlay_claim) |claim| claim.close();
+        self.overlay_claim = null;
+    }
+
+    fn claimOverlayAfterSwap(self: *Paper, session: screensaver.Session, display: *wl.Display, papers: []const *Paper) void {
+        const claim = session.open(self.surface.output.global_name) orelse return;
+        // Sync orders the first EGL commit before the claim. It confirms
+        // earlier close/removal events, not that the buffer reached the display.
+        const fenced = display.roundtrip() == .SUCCESS;
+        for (papers) |paper| {
+            if (paper.shouldStop()) paper.releaseOverlay();
+        }
+        if (fenced and !self.shouldStop() and claim.claim()) {
+            self.overlay_claim = claim;
+        } else claim.close();
+    }
+
+    fn overlayClaimed(self: *Paper) bool {
+        const observer = self.overlay_observer orelse return false;
+        if (observer.claimed()) |active| return active;
+        observer.close();
+        self.overlay_observer = null;
+        return false;
     }
 
     fn frameDue(self: *Paper, now_ns: u64, smallest_sleep: *?u64) bool {
         // No first buffer until we can acknowledge this layer's configure.
         if (self.surface.pending_config == null) return false;
-        const first = self.pipeline.frame() == 0;
-        if (!first and !self.render_frame) return false;
-        if (self.frame_pacing.target_frame_interval_ns) |interval| {
-            if (!first and now_ns < self.frame_pacing.next_frame_time) {
-                const delay = self.frame_pacing.next_frame_time - now_ns;
-                smallest_sleep.* = @min(smallest_sleep.* orelse delay, delay);
-                return false;
-            }
-            self.frame_pacing.next_frame_time = now_ns + interval;
-        }
-        self.render_frame = false;
-        return true;
+        return self.frame_pacing.due(now_ns, smallest_sleep, &self.render_frame, !self.presented, self.overlayClaimed());
     }
 
     fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, show_overlay: bool) !void {
@@ -1475,6 +1580,7 @@ const Paper = struct {
         self.frame_pacing.callback = callback;
         callback.setListener(*bool, setRenderFrame, &self.render_frame);
         try self.surface.swapBuffers();
+        self.presented = true;
     }
 
     fn prepare(self: *Paper, source: []const u8) !void {
@@ -1502,6 +1608,37 @@ const Paper = struct {
         return self.surface.closed or self.surface.output.removed;
     }
 };
+
+test "covered pacing preserves callback and deadline, then draws without a callback" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const session = screensaver.Session{ .dir = tmp.dir.fd, .socket = .{ .dev = 2, .ino = 3 } };
+    const observer = session.open(1) orelse return error.NoObserver;
+    defer observer.close();
+    var render_frame = true;
+    var pacing: FramePacing = .{ .callback = undefined, .target_frame_interval_ns = 100 };
+    var sleep: ?u64 = null;
+    {
+        const claim = session.open(1) orelse return error.NoClaim;
+        defer claim.close();
+        try std.testing.expect(claim.claim());
+        try std.testing.expect(pacing.due(10, &sleep, &render_frame, true, observer.claimed().?));
+        render_frame = true;
+        try std.testing.expect(!pacing.due(20, &sleep, &render_frame, false, observer.claimed().?));
+        try std.testing.expect(render_frame);
+        try std.testing.expectEqual(110, pacing.next_frame_time);
+        try std.testing.expectEqual(null, sleep);
+        render_frame = false;
+    }
+    try std.testing.expect(pacing.due(30, &sleep, &render_frame, false, observer.claimed().?));
+    try std.testing.expectEqual(130, pacing.next_frame_time);
+    try std.testing.expect(!pacing.due(40, &sleep, &render_frame, false, false));
+    render_frame = true;
+    try std.testing.expect(!pacing.due(50, &sleep, &render_frame, false, false));
+    try std.testing.expectEqual(@as(?u64, 80), sleep);
+    try std.testing.expect(pacing.due(130, &sleep, &render_frame, false, false));
+}
 
 /// One decision for the renderer, not one trial per surface. Snapshots retain
 /// actual registry records (not reusable connector names/proxy IDs). Check them
@@ -1627,6 +1764,8 @@ const WallpaperSettings = struct {
     time_modulation: TimeModulation,
     visual_modulation: VisualModulation,
     passes: []const PostProcessConfig,
+    handoff: ?screensaver.Session,
+    claim_overlay: bool,
 };
 
 fn reservePaper(papers: anytype, allocator: Allocator, output: *Output, policy: OutputPolicy) !?OutputConfig {
@@ -1654,12 +1793,21 @@ test "a list allocation failure consumes only this output global's attempt" {
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
     // A separate, exact invocation, before managed pipes, audio or Wayland.
+    if (std.os.argv.len > 1 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), "--export-still-glsl")) {
+        if (std.os.argv.len != 4) return 3;
+        return @import("validator.zig").runStill(std.mem.span(std.os.argv[2]), std.mem.span(std.os.argv[3]));
+    }
     if (std.os.argv.len == 2) {
         const arg = std.mem.span(std.os.argv[1]);
         if (std.mem.eql(u8, arg, "--validate-glsl")) return @import("validator.zig").run(.validate);
         if (std.mem.eql(u8, arg, "--preview-glsl")) return @import("validator.zig").run(.preview);
         if (std.mem.eql(u8, arg, "--preview-live-glsl")) return @import("validator.zig").run(.live);
         if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return @import("validator.zig").run(.live_gpu);
+    }
+
+    if (hasScreensaverValue(std.os.argv[1..])) {
+        std.log.err("use the bare --screensaver flag, without a value", .{});
+        return 1;
     }
 
     const options = zig_args.parseForCurrentProcess(Options, allocator, .{ .forward = handleArgsError }) catch |err| switch (err) {
@@ -1695,6 +1843,11 @@ pub fn main() !u8 {
 
     const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
     const all_displays = options.options.@"all-displays";
+    const claim_overlay = options.options.screensaver;
+    if (claim_overlay and !validScreensaver(is_managed, options.options.@"no-audio", global_output_configs.items)) {
+        std.log.err("--screensaver requires standalone --no-audio rendering and explicit --output entries all using layer=overlay", .{});
+        return 1;
+    }
     // No flag preserves both standalone behavior and every pre-recipe managed argv.
     const recipe_passes: []const PostProcessConfig = if (options.options.@"audio-recipe") |id| blk: {
         if (!is_managed or input != .shader or !std.mem.eql(u8, id, "soft-glow") or
@@ -1773,7 +1926,15 @@ pub fn main() !u8 {
 
     // TODO: Investigate all try uses below and make them return a user-friendly error.
 
+    var handoff = if (is_managed or claim_overlay) screensaver.Session.beforeConnect() else null;
+    defer if (handoff) |session| session.close();
     const display = try wl.Display.connect(null);
+    if (handoff) |session| {
+        if (!session.matchesPeer(display.getFd())) {
+            session.close();
+            handoff = null;
+        }
+    }
     const registry = try display.getRegistry();
 
     var registry_listener: RegistryListener = .{
@@ -1993,6 +2154,8 @@ pub fn main() !u8 {
         .time_modulation = effective_time_modulation,
         .visual_modulation = effective_visual_modulation,
         .passes = effective_postprocess_passes,
+        .handoff = handoff,
+        .claim_overlay = claim_overlay,
     };
     var startup = true;
     var shader_validated = false;
@@ -2047,11 +2210,18 @@ pub fn main() !u8 {
         }
 
         var smallest_frame_cap_sleep_time: ?u64 = null;
+        var has_observers = false;
         var rendered = false;
         var i: usize = 0;
         while (i < papers.items.len) {
             const paper = papers.items[i];
+            // A post-swap fence may have retired this output during this pass.
+            if (paper.shouldStop()) {
+                i += 1;
+                continue;
+            }
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
+                const first = !paper.presented;
                 paper.drawFrame(audio_snapshot, options.options.@"audio-overlay") catch |err| {
                     if (is_managed) {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
@@ -2069,10 +2239,17 @@ pub fn main() !u8 {
                     continue;
                 };
                 rendered = true;
+                if (first and claim_overlay) {
+                    if (handoff) |session| {
+                        paper.claimOverlayAfterSwap(session, display, papers.items);
+                    }
+                }
             }
+            has_observers = has_observers or paper.overlay_observer != null;
             i += 1;
         }
 
+        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or (claim_overlay and handoff != null));
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
@@ -2080,9 +2257,8 @@ pub fn main() !u8 {
                 group.ready = true;
                 group.targets.clearRetainingCapacity();
             }
-            const timeout: i32 = if (rendered) 0 else if (smallest_frame_cap_sleep_time) |ns| @intCast(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable) else -1;
             const accept = !group.ready or group.trial != null or group.allStarted(&registry_listener, papers.items);
-            if (try waitManaged(display, timeout, accept)) switch (try reader.read(allocator)) {
+            if (try waitForEvents(display, timeout, accept)) switch (try reader.read(allocator)) {
                 .eof => return 0,
                 .partial => {},
                 .request => |req| {
@@ -2101,6 +2277,10 @@ pub fn main() !u8 {
                     try managed.reply(req.id, status);
                 },
             };
+        } else if (claim_overlay and handoff != null) {
+            // Read and flush Wayland even during capped waits; close/removal
+            // must retire an overlay's claim without waiting for animation.
+            _ = try waitForEvents(display, timeout, null);
         } else if (!rendered) {
             // If nothing was rendered, wait for events or the next capped frame time.
             if (smallest_frame_cap_sleep_time) |sleep_time| {
@@ -2120,6 +2300,23 @@ pub fn main() !u8 {
     return 0;
 }
 
+fn frameTimeout(rendered: bool, sleep_ns: ?u64, bounded: bool) i32 {
+    if (rendered) return 0;
+    if (sleep_ns) |ns| {
+        const ms: i32 = @intCast(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable);
+        return if (bounded) @min(ms, screensaver.recheck_ms) else ms;
+    }
+    return if (bounded) screensaver.recheck_ms else -1;
+}
+
+test "handoff rechecks a stalled compositor without delaying sooner frames or control" {
+    try std.testing.expectEqual(screensaver.recheck_ms, frameTimeout(false, null, true));
+    try std.testing.expectEqual(screensaver.recheck_ms, frameTimeout(false, std.time.ns_per_s, true));
+    try std.testing.expectEqual(2, frameTimeout(false, std.time.ns_per_ms + 1, true));
+    try std.testing.expectEqual(0, frameTimeout(true, null, true));
+    try std.testing.expectEqual(-1, frameTimeout(false, null, false));
+}
+
 /// Order an admission decision after the swap on this connection. The sync
 /// dispatches earlier registry/layer events; it is not presentation feedback
 /// and cannot predict a removal after this boundary. Never fence ordinary frames.
@@ -2135,22 +2332,22 @@ fn lostAtFence(display: *wl.Display, group: *const ManagedSet, registry: *const 
     return false;
 }
 
-/// Flush requests and wait on both sources without ever blocking in a Wayland
-/// dispatch while the only pending work is on the control pipe.
-fn waitManaged(display: *wl.Display, timeout: i32, accept: bool) !bool {
+/// Flush and read Wayland with a timeout. In managed mode also watch the
+/// control pipe, without blocking in dispatch while it has pending work.
+fn waitForEvents(display: *wl.Display, timeout: i32, accept: ?bool) !bool {
     if (!display.prepareRead()) return false;
     var prepared = true;
     defer if (prepared) display.cancelRead();
     var fds = [_]std.posix.pollfd{
         .{ .fd = display.getFd(), .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = std.posix.STDIN_FILENO, .events = if (accept) std.posix.POLL.IN else 0, .revents = 0 },
+        .{ .fd = std.posix.STDIN_FILENO, .events = if (accept orelse false) std.posix.POLL.IN else 0, .revents = 0 },
     };
     switch (display.flush()) {
         .SUCCESS => {},
         .AGAIN => fds[0].events |= std.posix.POLL.OUT,
         else => return error.DisplayFlushFailed,
     }
-    _ = try std.posix.poll(&fds, timeout);
+    _ = try std.posix.poll(fds[0..(if (accept == null) @as(usize, 1) else 2)], timeout);
     if (fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL) != 0) return error.DispatchFailed;
     if (fds[0].revents & std.posix.POLL.IN != 0) {
         prepared = false;

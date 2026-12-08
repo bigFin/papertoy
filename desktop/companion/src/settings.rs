@@ -1,6 +1,7 @@
 use crate::catalog::{Command, Listing};
 use crate::controller::{Action, Job, Playback, Report, ShaderSource, name};
 use crate::live_preview::{Document, Generation};
+use crate::render_preferences::{Policy, Store, Wallpaper};
 use crate::validator::{self, Request};
 use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
 use rune::tok::{space, type_};
@@ -107,6 +108,8 @@ pub struct Settings {
     pub(super) preview_notice: String,
     pub(super) screensaver_notice: String,
     pub(super) screensaver_pending: bool,
+    pub(super) screensaver_settings: crate::screensaver_settings::Draft,
+    pub(super) lock_export: crate::lock_export::Export,
     pub(super) saved_shader_notice: String,
     pub(super) copy_request: Option<Arc<PathBuf>>,
     pub(super) copy_focus: bool,
@@ -117,6 +120,9 @@ pub struct Settings {
     pub output: Option<DisplayTarget>,
     pub outputs: Vec<String>,
     pub display_draft: crate::displays::Draft,
+    pub render_preferences: Store,
+    pub render_policy: Policy,
+    pub shader_preferences: crate::shader_preferences::Editor,
     pub override_drafts: std::collections::BTreeMap<String, crate::displays::Draft>,
     pub editing_overrides: bool,
     pub editing_name: Option<String>,
@@ -468,7 +474,9 @@ impl Settings {
             if !self.preference_edited(Preference::Target) {
                 self.output = Some(target);
             }
-            if !self.preference_edited(Preference::Render) {
+            if self.render_preferences.wallpaper().is_none()
+                && !self.preference_edited(Preference::Render)
+            {
                 self.display_draft = prefs.into();
             }
             if !self.preference_edited(Preference::Overrides) {
@@ -556,18 +564,52 @@ impl Settings {
                 }
             }
         }
-        match self.display_draft.preferences() {
-            Ok(p) => self.send(Action::Apply(
-                shader,
-                output.clone(),
-                p,
-                self.audio,
-                self.recipe,
-                overrides,
-                brightness,
-            )),
-            Err(why) => self.status(why.into()),
+        let defaults = match self.display_draft.preferences() {
+            Ok(p) => p,
+            Err(why) => {
+                self.status(why.into());
+                return;
+            }
+        };
+        if let Some(error) = self.render_preferences.error() {
+            self.status(error.to_owned());
+            return;
         }
+        let recommendation = self
+            .selected()
+            .map(|p| self.render_preferences.recommendation(p))
+            .unwrap_or_default();
+        let policy = self.render_policy;
+        let global = policy.resolve(defaults, recommendation);
+        // All Displays forwards the sparse overrides to the renderer. A
+        // single connector gets the same precedence through its startup args.
+        let effective = match output {
+            DisplayTarget::Named(name) => overrides
+                .get(name)
+                .map_or(global, |p| crate::render_preferences::layer(global, *p)),
+            DisplayTarget::All => global,
+        };
+        // If there is nothing new to store, keep the legacy initialization
+        // path. Otherwise save the *raw* UI defaults before queuing an Apply
+        // that could confirm different effective values (including on Retry).
+        let wallpaper = Wallpaper { policy, defaults };
+        let saved = self.render_preferences.wallpaper();
+        if (saved.is_some() || policy != Policy::default() || effective != defaults)
+            && saved != Some(wallpaper)
+            && let Err(error) = self.render_preferences.save_wallpaper(wallpaper)
+        {
+            self.status(error);
+            return;
+        }
+        self.send(Action::Apply(
+            shader,
+            output.clone(),
+            effective,
+            self.audio,
+            self.recipe,
+            overrides,
+            brightness,
+        ));
     }
     pub fn ready(&mut self) {
         self.window_open = true;
@@ -814,6 +856,23 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let preview = s.preview_image.as_ref().or(bundled_preview);
     let wide_library = width >= LIBRARY_SPLIT_WIDTH;
     let confirmed_notice = library_confirmed_notice(s);
+    let use_as_screensaver = || {
+        Button::new("Use as screensaver")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Large)
+            .disabled(s.available().is_none())
+            .on_press(Settings::use_as_screensaver)
+            .build(k)
+            .key("Use as screensaver")
+            .press_on_return()
+    };
+    let screensaver_status = || {
+        (!s.screensaver_notice.is_empty()).then(|| {
+            caption(&s.screensaver_notice)
+                .key("screensaver-status")
+                .live_region(LiveRegion::Polite)
+        })
+    };
     let mut viewport = col().min_w(0.).gap(space::S1).child(
         row()
             .items_center()
@@ -821,23 +880,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .gap(space::S1)
             .flex_wrap()
             .child(heading("Shader preview"))
-            .child(
-                Button::new("Use as screensaver")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Large)
-                    .disabled(s.available().is_none())
-                    .on_press(Settings::use_as_screensaver)
-                    .build(k)
-                    .key("Use as screensaver")
-                    .press_on_return(),
-            ),
+            .children((!compact).then(|| use_as_screensaver())),
     );
-    if !s.screensaver_notice.is_empty() {
-        viewport = viewport.child(
-            caption(&s.screensaver_notice)
-                .key("screensaver-status")
-                .live_region(LiveRegion::Polite),
-        );
+    if !compact {
+        viewport = viewport
+            .child(crate::lock_export::library(s, k))
+            .children(screensaver_status());
     }
     viewport = if let Some(still) = preview {
         viewport
@@ -862,6 +910,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .child(caption("Select a shader to preview it here.")),
         )
     };
+    if compact {
+        // Large text can put the preview below the fold if the two export
+        // actions wrap above it. Keep their focus order and move them below.
+        viewport = viewport
+            .child(row().flex_wrap().child(use_as_screensaver()))
+            .child(crate::lock_export::library(s, k))
+            .children(screensaver_status());
+    }
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
@@ -924,18 +980,23 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         .max_h(260.)
         .scroll(ScrollSpec::default())
         .child(shader_list.w_full());
+    let picker = col()
+        .min_w(0.)
+        .gap(space::S1)
+        .child(shader_list)
+        .children(crate::shader_preferences::view(s, k));
     library = library.child(if wide_library {
         row()
             .w_full()
             .items_start()
             .gap(space::S3)
-            .child(shader_list.grow(1.))
+            .child(picker.grow(1.))
             .child(viewport.grow(1.))
     } else {
         col()
             .w_full()
             .gap(space::S3)
-            .child(shader_list.w_full())
+            .child(picker.w_full())
             .child(viewport.w_full())
     });
     let mut library_actions = row().gap(space::S2).flex_wrap();
@@ -1092,6 +1153,8 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
+        .child(crate::screensaver_settings::view(s, k))
+        .child(crate::lock_export::settings(s, k))
         .child(brightness)
         .child(section().child(heading("Audio")).child(audio_controls(s, k))
             .child(caption("System playback uses output audio, never a microphone. Capture may be unavailable.")))
@@ -1398,6 +1461,51 @@ mod tests {
         assert!(s.audio == AudioMode::SystemPlayback && s.recipe == AudioRecipe::SoftGlow);
         assert_eq!(s.brightness.0.text, "not a number");
         assert_eq!(s.display_draft.preferences().unwrap().fps_cap, Some(24));
+    }
+
+    #[test]
+    fn confirmed_render_values_never_replace_local_defaults_or_pending_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(&dir.path().join("private"));
+        let defaults = papertoy_profile_store::RenderPreferences {
+            resolution: Some([640, 480]),
+            fps_cap: Some(30),
+        };
+        let effective = papertoy_profile_store::RenderPreferences {
+            resolution: Some([320, 240]),
+            fps_cap: Some(24),
+        };
+        store
+            .save_wallpaper(Wallpaper {
+                policy: Policy::UseShader,
+                defaults,
+            })
+            .unwrap();
+        let mut s = Settings {
+            render_preferences: store,
+            display_draft: defaults.into(),
+            ..Default::default()
+        };
+        let report = || Report {
+            restored: Some((
+                DisplayTarget::All,
+                effective,
+                AudioMode::Off,
+                AudioRecipe::ShaderOnly,
+                Default::default(),
+                "/saved.glsl".into(),
+            )),
+            ..Default::default()
+        };
+        s.report(report());
+        assert_eq!(s.display_draft.preferences().unwrap(), defaults);
+        s.render_policy = Policy::Override;
+        s.display_draft = Default::default();
+        s.edit_preference(Preference::Render);
+        s.report(report());
+        assert_eq!(s.display_draft.preferences().unwrap(), Default::default());
+        assert_eq!(s.render_policy, Policy::Override);
+        assert_eq!(s.render_preferences.wallpaper().unwrap().defaults, defaults);
     }
 
     #[test]

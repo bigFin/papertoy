@@ -1,4 +1,5 @@
 //! Target membership is independent of the connector whose preferences are being edited.
+use crate::render_preferences::{self, Policy};
 use crate::settings::{Preference, Settings};
 use papertoy_profile_store::{DisplayTarget, RenderPreferences};
 use rune::tok::space;
@@ -37,29 +38,10 @@ impl From<RenderPreferences> for Draft {
 }
 impl Draft {
     pub fn preferences(&self) -> Result<RenderPreferences, &'static str> {
-        let number = |s: &str| {
-            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| s.parse::<u32>().ok())
-                .flatten()
-        };
-        let resolution = if self.custom {
-            let err = "Enter a render size as width x height, for example 1280x720.";
-            let (w, h) = self.size.text.split_once('x').ok_or(err)?;
-            Some([number(w.trim()).ok_or(err)?, number(h.trim()).ok_or(err)?])
-        } else {
-            None
-        };
-        let fps_cap = if self.capped {
-            Some(number(self.rate.text.trim()).ok_or("Enter a whole FPS cap from 1 to 360.")?)
-        } else {
-            None
-        };
-        let p = RenderPreferences {
-            resolution,
-            fps_cap,
-        };
-        p.validate()?;
-        Ok(p)
+        render_preferences::parse(
+            self.custom.then_some(&self.size.text),
+            self.capped.then_some(&self.rate.text),
+        )
     }
 }
 pub(crate) fn choice(
@@ -280,9 +262,19 @@ pub fn view(s: &Settings, k: &Kit) -> El {
                         .child(rates),
                 ),
         )
-        .child(caption(
-            "Render resolution does not change the monitor mode.",
-        ))
+        .children(editing.is_none().then(|| {
+            col().gap(space::S1)
+                .child(
+                    row().flex_wrap().gap(space::S2)
+                        .child(choice(k, "Use shader preferences", s.render_policy == Policy::UseShader, |s| {
+                            s.render_policy = Policy::UseShader;
+                        }))
+                        .child(choice(k, "Override with display defaults", s.render_policy == Policy::Override, |s| {
+                            s.render_policy = Policy::Override;
+                        })),
+                )
+                .child(caption("Missing shader preferences use the display defaults. Per-display overrides take priority. Resolution does not change the monitor mode."))
+        }))
 }
 
 #[cfg(test)]

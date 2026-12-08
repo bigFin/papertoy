@@ -101,7 +101,7 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     prepare_private_dir(dir, true)
 }
 
-fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
+pub(crate) fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
     if !dir.is_absolute() {
         return Err(io::Error::other("profile directory must be absolute"));
     }
@@ -119,7 +119,10 @@ fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let m = dir.symlink_metadata()?;
+    validate_profile_directory(&dir.symlink_metadata()?)
+}
+
+pub(crate) fn validate_profile_directory(m: &fs::Metadata) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
         return Err(io::Error::other(
@@ -129,11 +132,11 @@ fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
     Ok(())
 }
 
-const SCREENSAVER_FILENAME: &str = "screensaver.glsl";
+use crate::screensaver::SNAPSHOT as SCREENSAVER_FILENAME;
 
 fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
     let path = dir.join(SCREENSAVER_FILENAME);
-    let prepare_and_publish = || -> io::Result<File> {
+    let prepare_and_publish = || -> io::Result<(File, bool)> {
         let shader = wire::read_library_source(source).map_err(|e| {
             io::Error::other(format!(
                 "Cannot read Library file {}: {e}",
@@ -152,11 +155,12 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
         }
         let mut staging = tempfile::NamedTempFile::with_prefix_in(".screensaver-", dir)?;
         staging.write_all(shader.as_bytes())?;
+        let has_source_key = crate::screensaver::stamp(staging.as_file(), source)?;
         staging.as_file().sync_all()?;
         staging.persist(&path)?;
-        Ok(directory)
+        Ok((directory, has_source_key))
     };
-    let directory = prepare_and_publish().map_err(|e| {
+    let (directory, has_source_key) = prepare_and_publish().map_err(|e| {
         format!(
             "Could not save screensaver to {}: {e}. No replacement made.",
             path.display()
@@ -166,8 +170,13 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
         format!("Screensaver replaced at {}, but syncing its directory failed: {e}. The save might not survive a restart.", path.display())
     })?;
     Ok(format!(
-        "Saved {} as screensaver. Your desktop idle manager controls when it runs and manages display power.",
-        name(source)
+        "Saved {} as screensaver. Your desktop idle manager controls when it runs and manages display power.{}",
+        name(source),
+        if has_source_key {
+            ""
+        } else {
+            " This profile cannot link the Library recommendations; the screensaver will use its display defaults."
+        },
     ))
 }
 

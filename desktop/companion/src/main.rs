@@ -5,9 +5,15 @@ mod displays;
 mod editor;
 mod folders;
 mod live_preview;
+mod lock_export;
+mod lock_still;
 mod login;
+mod render_preferences;
+mod screensaver;
+mod screensaver_settings;
 mod session;
 mod settings;
+mod shader_preferences;
 mod tray;
 mod validator;
 mod wire;
@@ -115,6 +121,11 @@ fn parse_options(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--launch-screensaver") {
+        args.next();
+        return screensaver::launch(args).map_err(Into::into);
+    }
     let Some(Options {
         renderer,
         validator,
@@ -122,7 +133,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dir,
         library,
         launch,
-    }) = parse_options(env::args_os().skip(1))?
+    }) = parse_options(args)?
     else {
         println!("{HELP}");
         return Ok(());
@@ -144,6 +155,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let library = library.unwrap_or(data.join("papertoy/shaders"));
     let login = login::Login::discover(config, data)?;
     let folders = folders::Folders::load(&dir, &library);
+    let render_preferences = render_preferences::Store::load(&dir);
     let roots = folders.roots(&library);
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
     let catalog_stop = catalog_tx.clone();
@@ -157,6 +169,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|path| path.is_absolute());
     let preview_enabled = preview_helper.is_some();
     let (validate_tx, validate_rx) = sync_channel::<validator::Request>(1);
+    let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
+    let export_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let (tx, rx) = sync_channel(1);
     let app = App::new(AppSpec {
@@ -184,6 +198,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             catalog_worker: Some(catalog_tx),
             library,
             folders,
+            display_draft: render_preferences
+                .wallpaper()
+                .map(|w| w.defaults.into())
+                .unwrap_or_default(),
+            render_policy: render_preferences
+                .wallpaper()
+                .map(|w| w.policy)
+                .unwrap_or_default(),
+            screensaver_settings: render_preferences.screensaver().into(),
+            render_preferences,
             login,
             session_endpoint: Some(session_endpoint),
             ..Default::default()
@@ -193,6 +217,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if launch == Launch::Background {
             settings.send(controller::Action::LoginRestore);
         }
+        settings.lock_export.sender = preview_enabled.then_some(export_tx);
+        settings
+            .lock_export
+            .load_size(settings.render_preferences.lock_still());
         // Ordinary Settings launches restore on the first window-ready event.
         settings
     })
@@ -205,11 +233,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .keep_running()
     .release_gpu_when_closed()
     .on_close(|s, _| {
+        s.lock_export.cancel();
         s.editor.invalidate();
         s.preview_window_closed();
         s.catalog_command(catalog::Command::Close);
     })
     .on_quit(|s, _| {
+        s.lock_export.cancel();
         s.stop.store(true, Ordering::Release);
         s.worker.take();
         s.validator.take();
@@ -261,6 +291,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let updates = app.handle();
+    let still_updates = app.handle();
+    let still_helper = preview_helper.clone();
+    let stopping_export = stop.clone();
+    let still_export = std::thread::Builder::new()
+        .name("papertoy-lock-still".into())
+        .spawn(move || {
+            while !stopping_export.load(Ordering::Acquire) {
+                match export_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(request) => {
+                        let result = still_helper
+                            .as_ref()
+                            .ok_or_else(|| {
+                                io::Error::other("still export needs the packaged sandbox")
+                            })
+                            .and_then(|helper| lock_export::run(helper, &export_dir, &request));
+                        still_updates
+                            .update(move |s, _| s.lock_export.finish(&request.cancelled, result));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            }
+        })?;
     let stopping = stop.clone();
     let validation = std::thread::Builder::new()
         .name("papertoy-validator".into())
@@ -307,6 +360,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = catalog_stop.send(catalog::Command::Stop);
     catalog.join().map_err(|_| "library worker panicked")?;
     validation.join().map_err(|_| "validator worker panicked")?;
+    still_export
+        .join()
+        .map_err(|_| "still export worker panicked")?;
     if let Some(worker) = live {
         worker.join().map_err(|_| "live preview worker panicked")?;
     }

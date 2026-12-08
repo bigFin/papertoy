@@ -12,12 +12,15 @@ p.add_argument('evidence', type=Path)
 a = p.parse_args()
 a.evidence.mkdir(parents=True, exist_ok=False)
 good = (Path(__file__).resolve().parents[1]/'desktop/companion/src/new-shader.glsl').read_bytes()
-for label, source, code in [('good', good, 0), ('bad', good.replace(b'0.6', b'unknownColor'), 2),
-                            ('preview', good, 0)]:
-    mode = 'preview' if label == 'preview' else 'validate'
+for label, source, code, mode, flags in [
+    ('good', good, 0, 'validate', ['--validate-glsl']),
+    ('bad', good.replace(b'0.6', b'unknownColor'), 2, 'validate', ['--validate-glsl']),
+    ('preview', good, 0, 'preview', ['--preview-glsl']),
+    ('still', good, 0, 'still', ['--export-still-glsl', '321', '181']),
+]:
     trace = a.evidence/(label+'.trace')
     result = subprocess.run(['strace','-f','-qq','-s','256','-e','trace=connect,openat,execve',
-                              '-o', trace, a.helper.resolve(),f'--{mode}-glsl'], input=source,
+                              '-o', trace, a.helper.resolve(), *flags], input=source,
                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8)
     (a.evidence/(label+'.stderr')).write_bytes(result.stderr)
     rows = trace.read_text().splitlines()
@@ -27,6 +30,9 @@ for label, source, code in [('good', good, 0), ('bad', good.replace(b'0.6', b'un
     if mode == 'preview':
         header = b'papertoy-preview/1 384 216 rgba8\n'
         assert result.stdout.startswith(header) and len(result.stdout) == len(header) + 384 * 216 * 4
+    elif mode == 'still':
+        header = b'papertoy-still/1 321 181 rgba8\n'
+        assert result.stdout.startswith(header) and len(result.stdout) == len(header) + 321 * 181 * 4
     else:
         assert not result.stdout
     # glibc can check for the absent name-service socket. Reject all other

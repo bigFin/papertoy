@@ -63,6 +63,15 @@ Each selection renders a silent 384×216 frame of the file at a fixed shader
 time of 0.75 seconds. Neither preview uses your display settings, starts audio
 capture, or changes the running wallpaper.
 
+Open **Shader render preferences** for the selected Library item to recommend
+a resolution, an FPS cap, or both. A blank field leaves that choice to
+Wallpaper defaults. **Save preferences** and **Clear preferences** only write
+to your private profile directory; they do not edit the source or watched
+folder, change the preview, or apply the wallpaper. Two files with the same
+name in different folders have separate preferences. Moving or renaming a file
+does not carry its old recommendation to the new path. Unsaved text stays with
+that item while Settings is running.
+
 Choose **New Shader** to start with a working amber template. Enter a file name without an extension, then edit the GLSL source. Tab and Shift+Tab move into and out of the code editor. **Save** creates a new `.glsl` in the default library (or `--shader-dir`), not in another watched folder. It never overwrites an existing file. The new row appears without selecting it or changing the wallpaper. Select it yourself and use **Apply wallpaper** when ready.
 
 Edits stay in memory until you save or explicitly discard them. **Validate** checks the current GLSL without a file name, Save or Apply. It reports the compiler backend, keeps driver diagnostics, and distinguishes invalid GLSL from a missing or stalled compiler. Editing the source clears the old result. A successful compile and link does not promise the same result on your wallpaper driver. If Save fails, change the name or fix the folder permissions and try again. Editing existing files is not supported.
@@ -114,11 +123,60 @@ In **Manage folders → Add bundled shaders**, try **Pipes**, a retro screensave
 
 Applying a changed brightness stops the old renderer before starting its replacement. Expect a brief interruption and a restart of shader time. If the new shader fails to start, Settings attempts to restore the saved wallpaper, including its old brightness, and reports the outcome. It never confirms the failed draft. If the saved profile itself needs recovery, follow the backup instructions above.
 
-Select **All Displays** to use one shader across outputs, or select a named Wayland output. **Native** or **Custom** (`widthxheight`) sets the render buffer, not the monitor mode. **Display rate** follows compositor pacing; **FPS cap** limits it to 1–360. These are the defaults. With All Displays selected, open **Overrides**, choose a connector, and set **Custom** or **FPS cap** for that connector. **Inherit size** and **Inherit rate** independently follow the defaults; selecting both removes the saved assignment on Apply. **Defaults** returns to global editing. Editing an override never selects or excludes a display. The assignment is kept for a disconnected name; a different name at the same geometry inherits defaults.
+Select **All Displays** to use one shader across outputs, or select a named Wayland output. **Native** or **Custom** (`widthxheight`) sets the render buffer, not the monitor mode. **Display rate** follows compositor pacing; **FPS cap** limits it to 1–360. These are the Wallpaper defaults.
 
-All Displays launches one managed child with `--all-displays`, any enabled `--resolution WxH` / `--frame-rate N`, one private `--render-override SIZE:CAP:NAME` argument pair per assignment, the selected audio flag, then the shader snapshot. Empty SIZE or CAP inherits its global value; the rest is the literal connector name. A named target keeps the original argv: audio flag, `--output NAME`, enabled overrides, then the snapshot. Another connector with the same geometry never inherits a named selection. The companion does not enumerate a connector list to simulate All Displays.
+1. **Use shader preferences** (the default) uses the selected shader's saved
+   recommendation independently for size and rate. Each missing field uses the
+   corresponding Wallpaper default.
+2. **Override with display defaults** ignores the shader recommendations.
+3. For either choice, explicit per-display assignments take priority for that
+   connector. With All Displays selected, open **Overrides**, choose a
+   connector, and set **Custom** or **FPS cap**. **Inherit size** and **Inherit
+   rate** independently follow the effective global values; selecting both
+   removes the saved assignment on Apply. **Defaults** returns to global
+   editing. Editing an override never selects or excludes a display. The
+   assignment is kept for a disconnected name; a different name at the same
+   geometry gets no assignment.
+
+Only **Apply wallpaper** passes the resolved preferences to the renderer. All Displays launches one managed child with `--all-displays`, any effective global `--resolution WxH` / `--frame-rate N`, one private `--render-override SIZE:CAP:NAME` argument pair per assignment, the selected audio flag, then the shader snapshot. Empty SIZE or CAP inherits its global value; the rest is the literal connector name. A named target uses the original argument shape: audio flag, `--output NAME`, effective `--resolution` and `--frame-rate` flags, then the snapshot. Another connector with the same geometry never inherits a named selection. The companion does not enumerate a connector list to simulate All Displays.
 
 Changing the output, resolution, or cap stops the owned renderer before starting its replacement; a visible gap or failure is possible. A failed launch does not replace the saved profile; Retry can restore that profile from its original source snapshot. Recovery refreshes settings you haven’t edited and leaves your unapplied edits in the draft. Unchanged display and audio settings allow shader-only Apply to use the existing managed process. Successful restores do not rewrite the profile. Older profiles without render preferences use Native and Display rate.
+
+### Local render preferences format
+
+`render-preferences.toml` lives beside, but is independent of, `launcher.toml`
+in the private profile directory. An example:
+
+```toml
+version = 1
+
+[shaders."/home/example/shared/Tidelines.glsl"]
+fps_cap = 30
+
+[wallpaper]
+policy = "use-shader" # or "override"
+
+[wallpaper.defaults]
+resolution = [1280, 720]
+```
+
+The shader keys are exact absolute UTF-8 source paths, not basenames or file
+contents. Both `resolution = [width, height]` and `fps_cap` are optional and
+use the same limits as Display settings. Clearing both fields removes that
+entry. `wallpaper` is optional: until needed, Wallpaper defaults are seeded
+from the existing confirmed profile. Apply saves the Wallpaper policy and raw
+defaults here before submitting an effective render choice that would otherwise
+replace those defaults, or when changing a policy/defaults record that already
+exists. These UI choices can persist even when the renderer fails; the
+launcher revision and snapshot do not advance unless the wallpaper is
+confirmed. Restore and Retry use the exact resolved render values in the
+confirmed launcher (or the already resolved, parked Apply when waiting for
+an output), not the latest recommendations.
+
+Other modes can add independent optional top-level tables and use the
+field-by-field resolver in `desktop/companion/src/render_preferences.rs` with
+their own defaults. Unsupported or malformed preferences are not overwritten.
+An older reader that does not recognize a new table refuses to edit the file.
 
 ## Audio
 
@@ -156,6 +214,11 @@ The native gate clicks real Rune buttons, samples Grim pixels outside Settings, 
 Run `python3 tests/desktop-audio.py` with the same arguments and a fresh evidence directory to test the actual Settings controls against a private PipeWire server, WirePlumber policy, synthetic stereo sinks and synthetic sources. The fixture monitors node and link events throughout, including switching Off with a stalled recorder; it does not use a real microphone or the user's audio configuration. It needs the PipeWire and WirePlumber CLI tools, SPA audiotestsrc and `stdbuf` in addition to the native GUI fixture tools.
 
 Run `python3 tests/desktop-displays.py` with the same four executable/driver flags and its own fresh `--evidence` path. This test additionally needs `wtype`. It selects a real second output in Settings, verifies native and custom attached `wl_shm` buffers on mixed scales, measures capped attach intervals, checks same-PID shader switching, and retries both a failed replacement and a missing saved name after restart. A new connector at identical geometry models a rename; this is not physical hotplug, loss of every output, or disconnect during an in-flight Apply.
+
+`python3 tests/desktop-render-preferences.py` takes the same flags and needs
+`wtype`. It exercises Library Save and Clear, duplicate shader names, both
+Wallpaper policies, per-output precedence, explicit Apply, and restoring the
+last confirmed choices after restart and a failed renderer replacement.
 
 `tests/desktop-output-loss.py` uses the same flags plus the private audio fixture tools. It removes the named output before releasing a real candidate EGL swap, and separately removes every virtual output while idle. `--case after-save` removes the target after a real profile directory sync but before FINALIZE. The expected Retry pixels and saved revision differ on the two sides of the disk decision.
 

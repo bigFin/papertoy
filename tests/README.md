@@ -45,18 +45,45 @@ This separate Linux fixture runs a **private headless Sway** with two outputs, p
 
 The fixture also verifies that invalid base GLSL is fatal with outputs present at launch or when the first output appears later. In the deferred case, it also checks custom post-process compile and link failures. The script prints the package path, test PIDs, and evidence directory. This tests compositor hotplug events, not physical cable detection or reconnecting to a restarted compositor.
 
+## Screensaver and wallpaper handoff
+
+```sh
+python3 tests/screensaver-handoff.py ./result/bin/papertoy --evidence ./handoff-evidence
+```
+
+Use the private headless Sway prerequisites above, plus `cc`. The test uses
+Wayland traces to count actual buffer submissions on two displays. A
+translucent overlay lets Sway continue compositing the wallpaper, so normal
+occlusion cannot make the pause check pass. The test covers one and both
+displays, overlapping screensavers, a failed shader, death before the first
+swap, normal stop, `SIGKILL`, explicit shader rollback, and an output
+replacement. `--baseline` omits the pause handshake as a negative control.
+This does not test physical presentation, AC detection, the idle timer, or
+authentication.
+
 ## Library previews
 
 ```sh
 desktop=$(nix build --no-link --print-out-paths .#desktop)
 python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
 python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" ./preview-trace
 ```
 
-The first check verifies the packaged helper's exact still frame, fixed time,
-silent audio uniforms, and GLSL formatter. The second uses `strace` to verify
-that still preview and validation do not connect to desktop services or open
-audio or GPU devices.
+The preview check verifies the packaged helper's exact still frame, fixed
+time, silent audio uniforms, and GLSL formatter. The lock still check renders
+explicit landscape, portrait, and 4K frames without a playback rate. The
+isolation check uses `strace` to verify that preview, validation, and lock
+still rendering do not connect to desktop services or open audio or GPU devices.
+To exercise the Rust PNG export against the actual packaged helper, run the
+following from a companion build environment:
+
+```sh
+PAPERTOY_TEST_STILL_HELPER="$desktop/libexec/validate-glsl" \
+  cargo test --locked --manifest-path desktop/companion/Cargo.toml \
+  lock_still::tests::packaged_helper_to_png -- --ignored
+```
+
 The private desktop fixture `desktop-library.py --case preview` additionally
 checks that preview leaves the existing wallpaper process and saved profile
 unchanged. `--case live` verifies animation, selection changes, and preview

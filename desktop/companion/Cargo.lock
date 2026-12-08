@@ -2113,6 +2113,7 @@ dependencies = [
  "blake3",
  "libc",
  "papertoy-profile-store",
+ "png",
  "rune",
  "rune-kit",
  "rune-theme-opencode",

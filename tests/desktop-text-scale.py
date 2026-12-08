@@ -154,9 +154,23 @@ def audit(d, stack, pids):
     def traverse(app, label, dpi, settings=False):
         def step(key, expected, name):
             keys.tap(key)
-            _, w, rgb = capture(f"{label}-{name}")
-            require(K["visible_focus"](d, w, rgb, 2 * dpi) == expected,
-                    f"enlarged traversal did not reach {expected}")
+            # Some controls scroll into view on the next compositor frame.
+            # Wait for the settled visible focus, without sending another key.
+            def settled():
+                w, h, rgb, _ = F["frame"](d, F["TARGET"])
+                try:
+                    actual = K["visible_focus"](d, w, rgb, 2 * dpi)
+                except F["Failure"]:
+                    return False
+                if actual != expected:
+                    return False
+                (d.logs / f"{label}-{name}.png").write_bytes(K["png"](w, h, rgb))
+                return True
+            try:
+                until(f"enlarged traversal reached {expected}", settled, timeout=4)
+            except F["Failure"]:
+                capture(f"{label}-{name}-failed")
+                raise
 
         step("Tab", "Library", "initial-tab")
         if settings:
@@ -182,15 +196,37 @@ def audit(d, stack, pids):
             quit_exit=app.returncode,
         )
 
-    app, con = open_settings("live", 1.0)
-    geometry(con, 1)
-    base = measure("baseline")
-
     def set_text(factor):
         d.run(
             *bus, A["DEST"], A["PPATH"], "org.papertoy.Test", "Set", "ssv",
             A["GNOME"], "text-scaling-factor", "d", str(factor),
         )
+
+    def compact():
+        compact_app, con = open_settings("compact", 2.0)
+        geometry(con, 1)
+        rect = F["window"](d, compact_app.pid)["rect"]
+        require(rect["width"] / 2 < 520 or rect["height"] / 2 < 300,
+                "enlarged window does not exercise the compact layout")
+        # The solid cyan shader must actually be visible before traversing the
+        # pinned footer. A pending or failed preview takes a different layout.
+        cyan = bytes(F["COLORS"]["Cyan"])
+        try:
+            until("cyan preview arrived in compact layout",
+                  lambda: F["frame"](d, F["TARGET"])[2].count(cyan) > 1024)
+        except F["Failure"]:
+            capture("compact-preview-not-visible")
+            raise
+        traverse(compact_app, "compact-editor", 1)
+
+    if d.args.compact_only:
+        set_text(2.0)
+        compact()
+        return
+
+    app, con = open_settings("live", 1.0)
+    geometry(con, 1)
+    base = measure("baseline")
 
     # Test live text without a preceding fullscreen/DPI transition. Otherwise
     # Sway can still be configuring the floating window when we scan its pixels.
@@ -208,17 +244,7 @@ def audit(d, stack, pids):
     settings, con = open_settings("settings", 2.0)
     geometry(con, 1)
     traverse(settings, "settings", 1, settings=True)
-    compact_app, con = open_settings("compact", 2.0)
-    geometry(con, 1)
-    rect = F["window"](d, compact_app.pid)["rect"]
-    require(rect["width"] / 2 < 520 or rect["height"] / 2 < 300,
-            "enlarged window does not exercise the compact layout")
-    # The solid cyan shader must actually be visible before traversing the
-    # pinned footer. A pending or failed preview takes a different layout.
-    cyan = bytes(F["COLORS"]["Cyan"])
-    until("cyan preview arrived in compact layout",
-          lambda: F["frame"](d, F["TARGET"])[2].count(cyan) > 1024)
-    traverse(compact_app, "compact-editor", 1)
+    compact()
     set_text(1.0)
     dpi_app, con = open_settings("dpi", 1.0)
     geometry(con, 2)
@@ -231,6 +257,7 @@ def main():
     for arg in ("package", "vulkan-icd"):
         p.add_argument("--" + arg, type=lambda s: Path(s).resolve(strict=True), required=arg == "package")
     p.add_argument("--evidence", type=Path, required=True)
+    p.add_argument("--compact-only", action="store_true")
     args = p.parse_args()
     args.renderer_only, args.with_tray = True, False
     logs = args.evidence.resolve()
