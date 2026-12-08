@@ -43,6 +43,8 @@ SETTINGS_ORDER = [
     "FPS cap",
     "Use shader preferences",
     "Override with display defaults",
+    "Screensaver",
+    "Lock screen",
     "Wallpaper brightness",
     "Off",
     "System playback",
@@ -52,7 +54,8 @@ SETTINGS_ORDER = [
     "Quit Papertoy Desktop",
 ]
 LIBRARY_ORDER = [
-    "Library", "Live preview", "Cyan", "Magenta", "Shader render preferences", "Use as screensaver", "New Shader", "Edit a copy",
+    "Library", "Live preview", "Cyan", "Magenta", "Shader render preferences",
+    "Use as screensaver", "Export lock-screen still", "New Shader", "Edit a copy",
     "Manage folders", "File name", "Shader source", "Save a copy", "Validate",
     "Format GLSL", "Back to library", "Apply wallpaper", "Hide settings",
     "Quit Papertoy Desktop",
@@ -358,6 +361,7 @@ def audit(d, stack, tracked):
         require(focus(data) == label, f"unexpected reverse focus order at {label}")
     require(not profile.exists() and not wallpaper_children(app.pid), "traversal changed wallpaper")
     require(not profile.with_name("screensaver.glsl").exists(), "traversal set a screensaver")
+    require(not profile.with_name("lock-screen.png").exists(), "traversal exported a lock-screen still")
     receipt(d, "idle traversal", forward=LIBRARY_ORDER, reverse_matches=True, untouched_profile=True,
             absent_screensaver=True)
 

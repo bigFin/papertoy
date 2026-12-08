@@ -856,6 +856,23 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     let preview = s.preview_image.as_ref().or(bundled_preview);
     let wide_library = width >= LIBRARY_SPLIT_WIDTH;
     let confirmed_notice = library_confirmed_notice(s);
+    let use_as_screensaver = || {
+        Button::new("Use as screensaver")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Large)
+            .disabled(s.available().is_none())
+            .on_press(Settings::use_as_screensaver)
+            .build(k)
+            .key("Use as screensaver")
+            .press_on_return()
+    };
+    let screensaver_status = || {
+        (!s.screensaver_notice.is_empty()).then(|| {
+            caption(&s.screensaver_notice)
+                .key("screensaver-status")
+                .live_region(LiveRegion::Polite)
+        })
+    };
     let mut viewport = col().min_w(0.).gap(space::S1).child(
         row()
             .items_center()
@@ -863,24 +880,12 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             .gap(space::S1)
             .flex_wrap()
             .child(heading("Shader preview"))
-            .child(
-                Button::new("Use as screensaver")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Large)
-                    .disabled(s.available().is_none())
-                    .on_press(Settings::use_as_screensaver)
-                    .build(k)
-                    .key("Use as screensaver")
-                    .press_on_return(),
-            ),
+            .children((!compact).then(|| use_as_screensaver())),
     );
-    viewport = viewport.child(crate::lock_export::library(s, k));
-    if !s.screensaver_notice.is_empty() {
-        viewport = viewport.child(
-            caption(&s.screensaver_notice)
-                .key("screensaver-status")
-                .live_region(LiveRegion::Polite),
-        );
+    if !compact {
+        viewport = viewport
+            .child(crate::lock_export::library(s, k))
+            .children(screensaver_status());
     }
     viewport = if let Some(still) = preview {
         viewport
@@ -905,6 +910,14 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .child(caption("Select a shader to preview it here.")),
         )
     };
+    if compact {
+        // Large text can put the preview below the fold if the two export
+        // actions wrap above it. Keep their focus order and move them below.
+        viewport = viewport
+            .child(row().flex_wrap().child(use_as_screensaver()))
+            .child(crate::lock_export::library(s, k))
+            .children(screensaver_status());
+    }
     if !s.preview_notice.is_empty() {
         viewport = viewport.child(caption(&s.preview_notice).live_region(LiveRegion::Polite));
     }
