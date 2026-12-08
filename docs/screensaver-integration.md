@@ -45,6 +45,19 @@ lock and suspend actions independent of the screensaver. To run only on
 external power, configure that policy in the idle integration and have it
 stop the overlay on unplug, not just check power before launch.
 
+If you installed PaperToy Settings, its `papertoy-screensaver` command can
+open the saved selection and start the matching renderer without opening
+Settings or the tray. Pass the profile directory and a fallback shader as
+absolute paths, and pass each active output separately:
+
+```sh
+papertoy-screensaver --profile-dir "$HOME/.config/papertoy" \
+  --fallback /path/to/Pipes.glsl --output eDP-1
+```
+
+It uses the fallback only when there is no saved screensaver. It never starts
+wallpaper, changes display power, or locks or unlocks the session.
+
 ## Match the lock screen
 
 For a matching lock background, give the locker a still image from the shader

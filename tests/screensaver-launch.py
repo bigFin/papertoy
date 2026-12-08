@@ -2,9 +2,11 @@
 """Check headless screensaver launch without a tray, compositor, or real profile."""
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess as sp
 import sys
 import tempfile
@@ -12,10 +14,57 @@ import tempfile
 SOURCE_KEY = "user.papertoy.library-path-v1"
 
 
+def native(args, companion):
+    fixture = runpy.run_path(str(Path(__file__).with_name("output-reconnect.py")))
+    Desktop, until = fixture["Desktop"], fixture["until"]
+    args.evidence.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix="pt-") as tmp, contextlib.ExitStack() as stack:
+        d = Desktop(Path(tmp), args.evidence.resolve(), args)
+        fixture["start_sway"](d, stack)
+        fallback = d.root / "fallback.glsl"
+        profile = d.root / "profile"
+        profile.mkdir(mode=0o700)
+        snapshot = profile / "screensaver.glsl"
+        fallback.write_text("void mainImage(out vec4 c, in vec2 p) {c=vec4(0.,1.,0.,1.);}\n")
+        snapshot.write_text(
+            "void mainImage(out vec4 c, in vec2 p) {"
+            "c = iFrameRate == 30. ? vec4(1.,0.,0.,1.) : vec4(0.,0.,1.,1.);}\n"
+        )
+        argv = [
+            companion, "--launch-screensaver", "--renderer", args.renderer.resolve(strict=True),
+            "--profile-dir", profile, "--fallback", fallback,
+            "--output", "HEADLESS-1", "--output", "HEADLESS-2",
+        ]
+        extra = {}
+        if args.egl_vendor:
+            extra["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(args.egl_vendor.resolve(strict=True))
+        if "LD_LIBRARY_PATH" in os.environ:
+            extra["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+
+        def pixels(rgb):
+            return all(fixture["center"](d, output) == rgb
+                       for output in ("HEADLESS-1", "HEADLESS-2"))
+
+        before = snapshot.read_bytes()
+        with d.process("selected", *argv, extra=extra):
+            until("selected shader at 30 FPS paints both displays", lambda: pixels((255, 0, 0)))
+        assert snapshot.read_bytes() == before and list(profile.iterdir()) == [snapshot]
+        snapshot.unlink()
+        with d.process("fallback", *argv, extra=extra):
+            until("bundled fallback paints both displays", lambda: pixels((0, 255, 0)))
+        assert not list(profile.iterdir())
+        print("PASS real renderer paints selected and fallback shaders on both displays")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("companion", type=Path)
+    parser.add_argument("--renderer", type=Path, help="also test the real renderer with private Sway")
+    parser.add_argument("--egl-vendor", type=Path)
+    parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
+    if args.renderer and not args.evidence:
+        parser.error("--renderer requires --evidence")
     companion = args.companion.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="pt-launch-") as temp:
         root = Path(temp)
@@ -94,6 +143,8 @@ def main():
         execute(failure=True)
         assert not list(home.iterdir()), "headless launch touched HOME"
         print("PASS legacy/default, descriptor pin across replacement, read-only profile, unsafe snapshot rejection")
+    if args.renderer:
+        native(args, companion)
 
 
 if __name__ == "__main__":
