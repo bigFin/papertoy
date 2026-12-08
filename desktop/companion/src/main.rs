@@ -8,9 +8,11 @@ mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
+mod render_preferences;
 mod screensaver;
 mod session;
 mod settings;
+mod shader_preferences;
 mod tray;
 mod validator;
 mod wire;
@@ -152,6 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let library = library.unwrap_or(data.join("papertoy/shaders"));
     let login = login::Login::discover(config, data)?;
     let folders = folders::Folders::load(&dir, &library);
+    let render_preferences = render_preferences::Store::load(&dir);
     let roots = folders.roots(&library);
     let (catalog_tx, catalog_rx) = std::sync::mpsc::channel();
     let catalog_stop = catalog_tx.clone();
@@ -194,6 +197,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             catalog_worker: Some(catalog_tx),
             library,
             folders,
+            display_draft: render_preferences
+                .wallpaper()
+                .map(|w| w.defaults.into())
+                .unwrap_or_default(),
+            render_policy: render_preferences
+                .wallpaper()
+                .map(|w| w.policy)
+                .unwrap_or_default(),
+            render_preferences,
             login,
             session_endpoint: Some(session_endpoint),
             ..Default::default()

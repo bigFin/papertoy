@@ -101,7 +101,7 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     prepare_private_dir(dir, true)
 }
 
-fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
+pub(crate) fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
     if !dir.is_absolute() {
         return Err(io::Error::other("profile directory must be absolute"));
     }

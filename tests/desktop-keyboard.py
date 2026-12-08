@@ -41,6 +41,8 @@ SETTINGS_ORDER = [
     "Custom",
     "Display rate",
     "FPS cap",
+    "Use shader preferences",
+    "Override with display defaults",
     "Wallpaper brightness",
     "Off",
     "System playback",
@@ -50,7 +52,7 @@ SETTINGS_ORDER = [
     "Quit Papertoy Desktop",
 ]
 LIBRARY_ORDER = [
-    "Library", "Live preview", "Cyan", "Magenta", "Use as screensaver", "New Shader", "Edit a copy",
+    "Library", "Live preview", "Cyan", "Magenta", "Shader render preferences", "Use as screensaver", "New Shader", "Edit a copy",
     "Manage folders", "File name", "Shader source", "Save a copy", "Validate",
     "Format GLSL", "Back to library", "Apply wallpaper", "Hide settings",
     "Quit Papertoy Desktop",
