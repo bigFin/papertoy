@@ -45,6 +45,22 @@ This separate Linux fixture runs a **private headless Sway** with two outputs, p
 
 The fixture also verifies that invalid base GLSL is fatal with outputs present at launch or when the first output appears later. In the deferred case, it also checks custom post-process compile and link failures. The script prints the package path, test PIDs, and evidence directory. This tests compositor hotplug events, not physical cable detection or reconnecting to a restarted compositor.
 
+## Screensaver and wallpaper handoff
+
+```sh
+python3 tests/screensaver-handoff.py ./result/bin/papertoy --evidence ./handoff-evidence
+```
+
+Use the private headless Sway prerequisites above, plus `cc`. The test uses
+Wayland traces to count actual buffer submissions on two displays. A
+translucent overlay lets Sway continue compositing the wallpaper, so normal
+occlusion cannot make the pause check pass. The test covers one and both
+displays, overlapping screensavers, a failed shader, death before the first
+swap, normal stop, `SIGKILL`, explicit shader rollback, and an output
+replacement. `--baseline` omits the pause handshake as a negative control.
+This does not test physical presentation, AC detection, the idle timer, or
+authentication.
+
 ## Library previews
 
 ```sh

@@ -24,9 +24,17 @@ Replace the output name and shader path. This runs the command-line renderer,
 not the Settings launcher.
 
 ```sh
-papertoy --no-audio --output 'id=eDP-1,layer=overlay,frame-rate=30' \
+papertoy --screensaver --no-audio --output 'id=eDP-1,layer=overlay,frame-rate=30' \
   "$HOME/.config/papertoy/screensaver.glsl"
 ```
+
+`--screensaver` lets PaperToy Settings' managed wallpaper stop drawing
+animation frames on each display after the overlay submits its first frame.
+It keeps the wallpaper's last buffer and resumes the same wallpaper when the
+overlay closes or crashes. Other displays, standalone renderers and ordinary
+overlays are unaffected. Add a separate `--output` argument for each display
+you want to cover. If the renderer cannot share coverage information, the
+screensaver still works and the wallpaper keeps drawing.
 
 For automatic startup, put that command in a **separate user service** that
 your idle manager starts when idle and stops on input. Use the absolute path
