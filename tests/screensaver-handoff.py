@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify renderer-owned screensaver handoff on two private Sway outputs."""
+"""Verify renderer-owned screensaver handoff in private Wayland sessions."""
 
 import argparse
 import contextlib
@@ -260,6 +260,33 @@ def check(d, stack):
     print("PASS standalone wallpaper is not paused", flush=True)
 
 
+def check_niri(d, stack):
+    shader = d.root / "wallpaper.glsl"
+    shader.write_text("void mainImage(out vec4 c, in vec2 p) {c = vec4(1.,0.,0.,1.);}\n")
+    saver = d.root / "saver.glsl"
+    saver.write_text("void mainImage(out vec4 c, in vec2 p) {c = vec4(0.,0.,1.,1.);}\n")
+    managed, trace, _ = wallpaper(d, stack, shader)
+    surface = trace.surfaces()[d.output]
+    until("nested Niri wallpaper painted", lambda: center(d, d.output) == (255, 0, 0))
+    for announce in (False, True):
+        flags = ["--screensaver"] if announce else []
+        with d.process(f"niri-saver-{announce}", d.args.binary, *flags, "--no-audio",
+                       "--opacity", "0.65", "--output",
+                       f"id={d.output},resolution=160x90,frame-rate=15,layer=overlay", saver):
+            until("nested Niri overlay painted", lambda: center(d, d.output)[2] > 80)
+            window(0.45)
+            mark = trace.mark()
+            window(0.6)
+            frames = trace.count(surface, mark)
+            require(frames == 0 if announce else frames >= 3,
+                    f"Niri submitted {frames} wallpaper frames with announcing={announce}")
+            require(managed.poll() is None, "Niri wallpaper process was restarted")
+    mark = trace.mark()
+    until("nested Niri wallpaper drawing after overlay exit",
+          lambda: center(d, d.output) == (255, 0, 0) and trace.count(surface, mark) >= 4)
+    print("PASS nested Niri pauses and resumes managed wallpaper on the original surface", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -267,6 +294,8 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--baseline", action="store_true",
                         help="omit --screensaver to demonstrate the changed assertion fails")
+    parser.add_argument("--niri", action="store_true", help="use the one-output nested Niri case")
+    parser.add_argument("--niri-x11-libs", help="colon-separated X11 library paths for Niri")
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)
     args.evidence.mkdir(parents=True, exist_ok=False)
@@ -274,10 +303,15 @@ def main():
         signal.signal(sig, RECONNECT["smoke"]["interrupt"])
     with tempfile.TemporaryDirectory(prefix="pt-") as tmp, contextlib.ExitStack() as stack:
         d = Desktop(Path(tmp), args.evidence.resolve(), args)
+        if args.niri:
+            d.start(stack)
         if args.egl_vendor:
             d.env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(args.egl_vendor.resolve(strict=True))
-        start_sway(d, stack)
-        check(d, stack)
+        if args.niri:
+            check_niri(d, stack)
+        else:
+            start_sway(d, stack)
+            check(d, stack)
 
 
 if __name__ == "__main__":
