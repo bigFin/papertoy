@@ -15,7 +15,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, RecvTimeoutError},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const QUIET_POLL: Duration = Duration::from_millis(150);
 
 pub enum ShaderSource {
     Library(PathBuf),
@@ -41,7 +43,7 @@ pub enum Action {
     UseAsScreensaver(PathBuf),
     Retry,
 }
-pub struct Job(pub u64, pub Action);
+pub struct Job(pub u64, pub Action, pub u64);
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub enum Playback {
     #[default]
@@ -75,6 +77,73 @@ impl Quiet {
         }
     }
 }
+struct QuietWatch {
+    state: Quiet,
+    identity: Option<(u64, u64)>,
+    record: Option<File>,
+    epoch: u64,
+    next_poll: Instant,
+}
+impl QuietWatch {
+    fn new(dir: &Path) -> Self {
+        let mut watch = Self {
+            state: Quiet::Off,
+            identity: None,
+            record: None,
+            epoch: 0,
+            next_poll: Instant::now(),
+        };
+        watch.refresh(dir, true);
+        watch.epoch = 0; // The UI starts with this snapshot, not an earlier one.
+        watch
+    }
+    fn refresh(&mut self, dir: &Path, force: bool) {
+        let now = Instant::now();
+        if !force && now < self.next_poll {
+            return;
+        }
+        self.next_poll = now + QUIET_POLL;
+        let (state, identity, pin) = match crate::quiet::open_profile(dir)
+            .and_then(|profile| crate::quiet::snapshot_in(profile.as_ref()))
+        {
+            Ok((snapshot, file)) => (
+                if snapshot.enabled {
+                    Quiet::On
+                } else {
+                    Quiet::Off
+                },
+                snapshot.identity,
+                file,
+            ),
+            Err(e) => {
+                if self.state != Quiet::Unavailable {
+                    eprintln!("Papertoy: Cannot read Quiet mode in {}: {e}", dir.display());
+                }
+                (Quiet::Unavailable, None, None)
+            }
+        };
+        if (state, identity) != (self.state, self.identity) {
+            self.state = state;
+            self.identity = identity;
+            self.epoch += 1;
+        }
+        // Pin the observed inode until after the replacement has been opened.
+        // Otherwise a rapid On/Off could reuse the old Off inode number.
+        self.record = pin;
+    }
+    fn guard(&mut self, dir: &Path) -> impl FnMut() -> io::Result<()> {
+        let epoch = self.epoch;
+        let mut first = true;
+        move || {
+            self.refresh(dir, std::mem::take(&mut first));
+            if self.epoch != epoch || self.state.blocks_playback() {
+                Err(io::Error::other("Quiet mode changed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
 type RestoredDraft = (
     DisplayTarget,
     RenderPreferences,
@@ -95,6 +164,8 @@ pub struct Report {
     pub retry: bool,
     pub playback: Playback,
     pub quiet: Quiet,
+    pub quiet_epoch: u64,
+    pub quiet_event: bool,
 }
 #[derive(Clone)]
 struct Candidate {
@@ -119,7 +190,8 @@ pub struct Controller {
     retry: bool,
     paused: bool,
     defer_restore: bool,
-    quiet: Quiet,
+    quiet: QuietWatch,
+    quiet_applied_epoch: u64,
 }
 pub fn name(path: &Path) -> &str {
     path.file_stem()
@@ -211,14 +283,7 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
 
 impl Controller {
     pub fn new(bin: PathBuf, runtime: PathBuf, dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
-        let quiet = match crate::quiet::enabled(&dir) {
-            Ok(true) => Quiet::On,
-            Ok(false) => Quiet::Off,
-            Err(e) => {
-                eprintln!("Papertoy: Cannot read Quiet mode in {}: {e}", dir.display());
-                Quiet::Unavailable
-            }
-        };
+        let quiet = QuietWatch::new(&dir);
         Self {
             bin,
             runtime,
@@ -235,10 +300,11 @@ impl Controller {
             paused: false,
             defer_restore: false,
             quiet,
+            quiet_applied_epoch: 0,
         }
     }
     pub fn quiet(&self) -> Quiet {
-        self.quiet
+        self.quiet.state
     }
     fn load(&mut self) -> Result<Option<SavedProfile>, String> {
         let saved = match prepare_private_dir(&self.dir, !self.defer_restore) {
@@ -277,40 +343,63 @@ impl Controller {
             self.set_draft(&saved.profile);
             self.restored_brightness = Some(saved.profile.brightness);
         }
-        if self.quiet.blocks_playback() {
-            Ok(self.quiet.status().into())
+        if self.quiet().blocks_playback() {
+            Ok(self.quiet().status().into())
         } else if saved.is_some() {
             Ok("Idle. Use Apply wallpaper to start the saved wallpaper.".into())
         } else {
             Ok("Idle. Choose a shader and apply it.".into())
         }
     }
-    fn enter_quiet(&mut self) {
-        self.quiet = Quiet::On;
-        if self.renderer.take().is_some() {
+    fn reconcile_quiet(&mut self) -> Option<String> {
+        if self.quiet.epoch == self.quiet_applied_epoch {
+            return None;
+        }
+        self.quiet_applied_epoch = self.quiet.epoch;
+        // A different Off record can mean we missed a whole On/Off cycle.
+        // Don't keep an old renderer or allow Retry to replay anything parked.
+        if self.renderer.take().is_some() && self.revision.is_some() {
             self.paused = true;
         }
         self.waiting = None;
-        self.retry = false;
+        self.retry = self.quiet() == Quiet::Off && self.recovery;
         self.defer_restore = true;
+        Some(
+            match self.quiet() {
+                Quiet::On => "Quiet mode is on. Wallpaper and automatic previews are stopped.",
+                Quiet::Off => {
+                    "Quiet mode is off. Wallpaper and previews will not restart automatically."
+                }
+                Quiet::Unavailable => {
+                    "Quiet mode status is unavailable. Wallpaper and automatic previews are stopped."
+                }
+            }
+            .into(),
+        )
+    }
+    fn refresh_quiet(&mut self) -> Option<String> {
+        self.quiet.refresh(&self.dir, true);
+        self.reconcile_quiet()
     }
     fn set_quiet(&mut self, enabled: bool) -> Result<String, String> {
-        if let Err(e) = crate::quiet::set_enabled(&self.dir, enabled) {
-            // A directory sync can fail after publication. Honor a visible
-            // inhibit, but don't claim that the requested change was saved.
-            if enabled && crate::quiet::enabled(&self.dir).is_ok_and(|on| on) {
-                self.enter_quiet();
-            }
-            return Err(format!("Could not save Quiet mode: {e}."));
+        self.set_quiet_with(enabled, crate::quiet::set_enabled)
+    }
+    fn set_quiet_with(
+        &mut self,
+        enabled: bool,
+        persist: impl FnOnce(&Path, bool) -> io::Result<()>,
+    ) -> Result<String, String> {
+        let result = persist(&self.dir, enabled);
+        // A directory sync can fail after publication, in either direction.
+        let change = self.refresh_quiet();
+        result.map_err(|e| format!("Could not save Quiet mode: {e}. {}", self.quiet().status()))?;
+        if self.quiet() != if enabled { Quiet::On } else { Quiet::Off } {
+            return Err(format!(
+                "Could not confirm Quiet mode. {}",
+                self.quiet().status()
+            ));
         }
-        if enabled {
-            self.enter_quiet();
-            Ok("Quiet mode is on. Wallpaper and automatic previews are stopped.".into())
-        } else {
-            self.quiet = Quiet::Off;
-            self.retry = self.recovery;
-            Ok("Quiet mode is off. Wallpaper and previews will not restart automatically.".into())
-        }
+        Ok(change.unwrap_or_else(|| self.quiet().status().into()))
     }
     fn restore(
         &mut self,
@@ -346,15 +435,18 @@ impl Controller {
             },
         )
     }
-    fn work(&mut self, Job(id, action): Job) -> Result<String, String> {
-        if self.quiet.blocks_playback() {
+    fn work(&mut self, Job(id, action, quiet_epoch): Job) -> Result<String, String> {
+        self.refresh_quiet();
+        let stale = quiet_epoch != self.quiet.epoch;
+        if self.quiet().blocks_playback() || stale {
             match action {
                 Action::Restore | Action::LoginRestore => {
                     self.defer_restore = true;
                     return self.load_draft();
                 }
                 Action::Apply(..) | Action::Resume | Action::Retry => {
-                    return Err(match self.quiet {
+                    return Err(match self.quiet() {
+                        Quiet::Off => "Quiet mode changed. Start wallpaper again when ready.",
                         Quiet::Unavailable => {
                             "Cannot check Quiet mode. Check the profile directory before starting wallpaper."
                         }
@@ -364,6 +456,12 @@ impl Controller {
                 }
                 _ => (),
             }
+        }
+        if stale && matches!(action, Action::SetQuiet(_)) {
+            return Err(format!(
+                "Quiet mode changed. {} Try again.",
+                self.quiet().status()
+            ));
         }
         match action {
             Action::Restore => self.restore(id, false, true),
@@ -487,12 +585,15 @@ impl Controller {
         Self::waiting_message(&r.output)
     }
     fn control(&mut self, op: u8, id: u64, bytes: &[u8]) -> Result<u8, String> {
-        let status = self
-            .renderer
-            .as_mut()
-            .unwrap()
-            .request(op, id, bytes)
-            .map_err(|e| self.lost(e))?;
+        self.check_quiet_transaction()?;
+        let status = self.renderer.as_mut().unwrap().request(
+            op,
+            id,
+            bytes,
+            &mut self.quiet.guard(&self.dir),
+        );
+        self.check_quiet_transaction()?;
+        let status = status.map_err(|e| self.lost(e))?;
         if status == wire::OUTPUT_LOST {
             return Err(self.output_lost());
         }
@@ -508,6 +609,8 @@ impl Controller {
         // A gain change used to be shader-only: even an invalid shader left the
         // confirmed wallpaper running. Keep that guarantee across replacement
         // by relaunching the saved snapshot, never the failed draft or origin.
+        let epoch = self.quiet.epoch;
+        let was_running = self.renderer.is_some();
         let changed_gain = self
             .renderer
             .as_ref()
@@ -515,6 +618,7 @@ impl Controller {
         match self.submit_once(id, c) {
             Err(why)
                 if changed_gain
+                    && self.quiet.epoch == epoch
                     && self.renderer.is_none()
                     && !self.recovery
                     && !self.stop.load(Ordering::Acquire) =>
@@ -522,10 +626,24 @@ impl Controller {
                 let result = self.restore(id, true, false).unwrap_or_else(|e| e);
                 Err(format!("Wallpaper change failed. {why} {result}"))
             }
+            Err(why) if was_running && self.quiet.epoch != epoch && self.revision.is_some() => {
+                self.paused = true;
+                Err(why)
+            }
             result => result,
         }
     }
+    fn check_quiet_transaction(&mut self) -> Result<(), String> {
+        if let Some(change) = self.refresh_quiet() {
+            return Err(change);
+        }
+        if self.quiet().blocks_playback() {
+            return Err(self.quiet().status().into());
+        }
+        Ok(())
+    }
     fn submit_once(&mut self, id: u64, c: Candidate) -> Result<String, String> {
+        self.check_quiet_transaction()?;
         let title = name(Path::new(&c.profile.shader_path));
         // Display and audio preferences are startup-only. Stop and reap our
         // previous child before launching its replacement, not two surfaces.
@@ -559,8 +677,16 @@ impl Controller {
                 _ => return Err(self.lost("unexpected APPLY reply")),
             }
         } else {
-            let (r, op) = Renderer::start(&self.bin, &self.runtime, &c.profile, self.stop.clone())
-                .map_err(|e| self.lost(e))?;
+            self.check_quiet_transaction()?;
+            let started = Renderer::start(
+                &self.bin,
+                &self.runtime,
+                &c.profile,
+                self.stop.clone(),
+                &mut self.quiet.guard(&self.dir),
+            );
+            self.check_quiet_transaction()?;
+            let (r, op) = started.map_err(|e| self.lost(e))?;
             if matches!(op, wire::WAITING | wire::OUTPUT_LOST) {
                 let msg = Self::waiting_message(&c.profile.selected_output);
                 self.waiting = (op == wire::WAITING).then_some(c);
@@ -572,6 +698,7 @@ impl Controller {
             }
             self.renderer = Some(r);
         }
+        self.check_quiet_transaction()?;
         self.retry = false;
         let gain = if c.profile.brightness == store::FULL_BRIGHTNESS {
             String::new()
@@ -656,14 +783,39 @@ impl Controller {
             }
         }
     }
+    fn report(&mut self, id: u64, text: String, quiet_event: bool) -> Report {
+        Report {
+            id,
+            text,
+            restored: self.restored.take(),
+            restored_brightness: self.restored_brightness.take(),
+            confirmed_apply: self.confirmed_apply.take(),
+            waiting_apply: self.waiting.as_ref().and_then(|c| c.apply_id),
+            retry: self.retry,
+            playback: if self.renderer.is_some() {
+                Playback::Running
+            } else if self.paused {
+                Playback::Paused
+            } else {
+                Playback::Idle
+            },
+            quiet: self.quiet(),
+            quiet_epoch: self.quiet.epoch,
+            quiet_event,
+            screensaver: false,
+        }
+    }
     pub fn run(mut self, inbox: Receiver<Job>, mut emit: impl FnMut(Report)) {
         let mut id = 0;
         while !self.stop.load(Ordering::Acquire) {
-            let text = match inbox.recv_timeout(Duration::from_millis(150)) {
-                Ok(job) if matches!(job.1, Action::UseAsScreensaver(_)) => {
+            let text = match inbox.recv_timeout(QUIET_POLL) {
+                Ok(Job(_, Action::UseAsScreensaver(path), _)) => {
                     // A save has its own status and must not retag unsolicited
                     // renderer events as replies to the screensaver action.
-                    let text = self.work(job).unwrap_or_else(|e| e);
+                    if let Some(text) = self.refresh_quiet() {
+                        emit(self.report(id, text, true));
+                    }
+                    let text = save_screensaver(&self.dir, &path).unwrap_or_else(|e| e);
                     emit(Report {
                         text,
                         screensaver: true,
@@ -676,7 +828,19 @@ impl Controller {
                     self.work(job).unwrap_or_else(|e| e)
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    match self.renderer.as_mut().map(Renderer::poll_output_lost) {
+                    if let Some(text) = self.refresh_quiet() {
+                        emit(self.report(id, text, true));
+                        continue;
+                    }
+                    let loss = self
+                        .renderer
+                        .as_mut()
+                        .map(|r| r.poll_output_lost(&mut self.quiet.guard(&self.dir)));
+                    if let Some(text) = self.reconcile_quiet() {
+                        emit(self.report(id, text, true));
+                        continue;
+                    }
+                    match loss {
                         Some(Ok(true)) => self.output_lost(),
                         Some(Err(e)) => self.lost(e),
                         _ => continue,
@@ -689,24 +853,7 @@ impl Controller {
             } else {
                 text
             };
-            emit(Report {
-                id,
-                text,
-                screensaver: false,
-                restored: self.restored.take(),
-                restored_brightness: self.restored_brightness.take(),
-                confirmed_apply: self.confirmed_apply.take(),
-                waiting_apply: self.waiting.as_ref().and_then(|c| c.apply_id),
-                retry: self.retry,
-                playback: if self.renderer.is_some() {
-                    Playback::Running
-                } else if self.paused {
-                    Playback::Paused
-                } else {
-                    Playback::Idle
-                },
-                quiet: self.quiet,
-            });
+            emit(self.report(id, text, false));
         }
     }
 }

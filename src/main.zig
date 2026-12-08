@@ -971,6 +971,8 @@ const Options = struct {
     @"audio-reactive": bool = false,
     @"no-audio": bool = false,
     screensaver: bool = false,
+    @"internal-quiet-profile": ?[:0]const u8 = null,
+    @"internal-quiet-baseline": ?[]const u8 = null,
     @"audio-target": ?[]const u8 = null,
     @"audio-capture": ?[]const u8 = null,
     @"audio-time-reactive": bool = false,
@@ -1926,12 +1928,16 @@ pub fn main() !u8 {
 
     // TODO: Investigate all try uses below and make them return a user-friendly error.
 
-    // Only the packaged launcher supplies this absolute profile path. Check
-    // again here to close the launch/exec gap before opening Wayland or GL.
-    const quiet_profile = if (claim_overlay) std.posix.getenv("PAPERTOY_SCREENSAVER_PROFILE") else null;
-    if (quiet_profile) |path| {
-        if (quietStopsScreensaver(path)) return 0;
-    }
+    // Only the packaged launcher supplies both private arguments. Use its
+    // original snapshot, not a new baseline from after the exec gap.
+    const quiet_path = options.options.@"internal-quiet-profile";
+    const quiet_baseline = options.options.@"internal-quiet-baseline";
+    const quiet: ?QuietWatch = if (quiet_path != null or quiet_baseline != null) blk: {
+        if (!claim_overlay or quiet_path == null or quiet_baseline == null) return error.InvalidQuietLaunch;
+        const watch = QuietWatch.fromLaunch(quiet_path.?, quiet_baseline.?) orelse return 0;
+        if (watch.changed()) return 0;
+        break :blk watch;
+    } else null;
     var next_quiet_check_ns: u64 = 0;
 
     var handoff = if (is_managed or claim_overlay) screensaver.Session.beforeConnect() else null;
@@ -2177,11 +2183,11 @@ pub fn main() !u8 {
         const dispatched = display.dispatchPending();
         if (dispatched != .SUCCESS) return error.DispatchFailed;
 
-        if (quiet_profile) |path| {
+        if (quiet) |watch| {
             const now = try std.time.Instant.now();
             const now_ns = now.since(std.mem.zeroes(std.time.Instant));
             if (now_ns >= next_quiet_check_ns) {
-                if (quietStopsScreensaver(path)) return 0;
+                if (watch.changed()) return 0;
                 next_quiet_check_ns = now_ns + screensaver.recheck_ms * std.time.ns_per_ms;
             }
         }
@@ -2266,7 +2272,7 @@ pub fn main() !u8 {
             i += 1;
         }
 
-        const watch_overlay = quiet_profile != null or (claim_overlay and handoff != null);
+        const watch_overlay = quiet != null or (claim_overlay and handoff != null);
         const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay);
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
@@ -2318,23 +2324,55 @@ pub fn main() !u8 {
     return 0;
 }
 
-fn quietStopsScreensaver(path: [:0]const u8) bool {
-    if (!std.fs.path.isAbsolute(path)) return true;
-    // Reopen the configured directory so a fallback launched before the first
-    // profile was created can still see Quiet. Don't follow a symlink in
-    // place of the profile directory or marker; a marker symlink blocks too.
-    const dir = std.posix.openZ(path, .{
-        .ACCMODE = .RDONLY,
-        .CLOEXEC = true,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-    }, 0) catch |err| return err != error.FileNotFound;
-    defer std.posix.close(dir);
-    const info = std.posix.fstat(dir) catch return true;
-    if (info.uid != std.posix.geteuid() or info.mode & 0o077 != 0) return true;
-    _ = std.posix.fstatatZ(dir, "quiet-mode", std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return err != error.FileNotFound;
-    return true;
-}
+const QuietWatch = struct {
+    path: [:0]const u8,
+    // Inherited from the launcher and held until exit, including when it has
+    // been unlinked. A later OFF file cannot reuse the observed device/inode.
+    baseline: ?struct { fd: std.posix.fd_t, stat: std.posix.Stat },
+
+    fn validState(info: std.posix.Stat) bool {
+        return std.posix.S.ISREG(info.mode) and info.uid == std.posix.geteuid() and
+            info.mode & 0o077 == 0 and info.nlink <= 1 and info.size == 4;
+    }
+
+    fn isOff(fd: std.posix.fd_t) bool {
+        var bytes: [5]u8 = undefined;
+        const len = std.posix.pread(fd, &bytes, 0) catch return false;
+        return std.mem.eql(u8, bytes[0..len], "off\n");
+    }
+
+    fn fromLaunch(path: [:0]const u8, baseline: []const u8) ?QuietWatch {
+        if (!std.fs.path.isAbsolute(path)) return null;
+        if (std.mem.eql(u8, baseline, "absent")) return .{ .path = path, .baseline = null };
+        const fd = std.fmt.parseInt(std.posix.fd_t, baseline, 10) catch return null;
+        if (fd <= std.posix.STDERR_FILENO) return null;
+        // The std fstat wrapper assumes an invalid FD is unreachable.
+        if (std.posix.system.fcntl(fd, std.posix.F.GETFD) < 0) return null;
+        const info = std.posix.fstat(fd) catch return null;
+        if (!validState(info) or !isOff(fd)) return null;
+        return .{ .path = path, .baseline = .{ .fd = fd, .stat = info } };
+    }
+
+    fn changed(self: QuietWatch) bool {
+        // Reopen the configured path: a profile may first appear while a
+        // fallback is running. Refuse unreadable/unsafe state, never follow
+        // a symlink in place of the profile directory or state file.
+        const dir = std.posix.openZ(self.path, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+        }, 0) catch |err| return err != error.FileNotFound or self.baseline != null;
+        defer std.posix.close(dir);
+        const info = std.posix.fstat(dir) catch return true;
+        if (info.uid != std.posix.geteuid() or info.mode & 0o077 != 0) return true;
+        const current = std.posix.fstatatZ(dir, "quiet-mode", std.posix.AT.SYMLINK_NOFOLLOW) catch |err|
+            return err != error.FileNotFound or self.baseline != null;
+        const baseline = self.baseline orelse return true;
+        return !validState(current) or current.dev != baseline.stat.dev or
+            current.ino != baseline.stat.ino or !isOff(baseline.fd);
+    }
+};
 
 fn frameTimeout(rendered: bool, sleep_ns: ?u64, bounded: bool) i32 {
     if (rendered) return 0;

@@ -188,10 +188,9 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     };
     let dir = open_profile(&opts.dir)?;
-    if let Some(dir) = &dir {
-        if quiet::enabled_in(dir)? {
-            return Ok(());
-        }
+    let (quiet_snapshot, quiet_file) = quiet::snapshot_in(dir.as_ref())?;
+    if quiet_snapshot.enabled {
+        return Ok(());
     }
     let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
     let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
@@ -204,22 +203,25 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         )
     });
     let fd = file.as_raw_fd();
+    let quiet_fd = quiet_file.as_ref().map(AsRawFd::as_raw_fd);
     let shader = format!("/proc/self/fd/{fd}");
     let mut cmd = Command::new(opts.renderer);
     cmd.env_remove("PAPERTOY_MANAGED")
         // Keep checking the configured path even if it didn't exist at
-        // launch. The shader and preference lookup remain inode-pinned.
-        .env(
-            "PAPERTOY_SCREENSAVER_PROFILE",
-            quiet::profile_path(&opts.dir),
-        )
+        // launch. The original OFF inode cannot be recycled while held open.
+        .arg("--internal-quiet-profile")
+        .arg(quiet::profile_path(&opts.dir))
+        .arg("--internal-quiet-baseline")
+        .arg(quiet_fd.map_or_else(|| "absent".into(), |fd| fd.to_string()))
         .args(renderer_args(opts.outputs, render, OsStr::new(&shader)));
-    // SAFETY: fcntl is async-signal-safe; the selected read-only FD remains
-    // owned across exec. No filename lookup can race the next selection.
+    // SAFETY: fcntl is async-signal-safe and both read-only FDs remain
+    // owned across exec. No filename lookup can race the selected shader.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
+            for fd in [Some(fd), quiet_fd].into_iter().flatten() {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });

@@ -112,4 +112,10 @@ then turns on Quiet mode through the tray. It checks that those processes
 stop, another idle launch skips rendering, and a new background session
 honors Quiet mode without changing the saved wallpaper. It turns Quiet mode
 off from Settings and checks that audio is still idle until Apply. A separate
-renderer keeps running throughout. This is not a monitor-power test.
+renderer keeps running throughout. A second compositor and audio graph use
+the same profile to verify that leaving Quiet does not resume either session.
+This is not a monitor-power test.
+Run `desktop-library.py --case quiet-draft` to turn Quiet on and off while a
+real unsaved draft is being previewed. It checks that the preview helper
+exits, the exact draft remains in the editor, and leaving Quiet does not
+restart the preview.

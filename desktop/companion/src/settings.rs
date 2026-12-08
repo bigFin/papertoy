@@ -149,6 +149,7 @@ pub struct Settings {
     pub retry: bool,
     pub playback: Playback,
     pub quiet: Quiet,
+    pub(super) quiet_epoch: u64,
     pub(super) quiet_starting: bool,
     pub login: crate::login::Login,
     pub login_notice: String,
@@ -472,7 +473,7 @@ impl Settings {
             Action::Retry => "Retrying…",
             _ => "Waiting for renderer…",
         };
-        if worker.try_send(Job(id, action)).is_err() {
+        if worker.try_send(Job(id, action, self.quiet_epoch)).is_err() {
             let message = "Worker unavailable. Restart Settings.".into();
             if is_screensaver {
                 self.screensaver_status(message);
@@ -507,7 +508,28 @@ impl Settings {
             }
             return;
         }
-        if r.id != self.generation {
+        if !r.quiet_event && r.id != self.generation {
+            return;
+        }
+        let quiet_changed = self.quiet_epoch != r.quiet_epoch;
+        self.retry = r.retry;
+        self.playback = r.playback;
+        self.quiet = r.quiet;
+        self.quiet_epoch = r.quiet_epoch;
+        if self.quiet.blocks_playback() || quiet_changed {
+            self.preview_needs_choice = true;
+            self.suspend_previews();
+        }
+        if r.quiet_event {
+            // A profile notification can arrive while a UI request is queued.
+            // Update the gates immediately without claiming that request finished
+            // or changing the user's draft/editor state.
+            self.preference_draft.submitted.retain(|id, _| *id > r.id);
+            if self.status_kind.pending() {
+                self.refresh_tray();
+            } else {
+                self.status(r.text);
+            }
             return;
         }
         let kind = if self.status_kind == StatusKind::PlaybackPending
@@ -518,14 +540,7 @@ impl Settings {
         } else {
             StatusKind::Notice
         };
-        self.retry = r.retry;
-        self.playback = r.playback;
         self.quiet_starting = false;
-        self.quiet = r.quiet;
-        if self.quiet.blocks_playback() {
-            self.preview_needs_choice = true;
-            self.suspend_previews();
-        }
         // Retry may finish a previously parked Apply. Acknowledge the edits
         // it actually saved, not any typing that happened while it waited.
         if let Some(edits) = r
@@ -1504,7 +1519,7 @@ mod tests {
         s.toggle_quiet();
         assert!(jobs.try_recv().is_err() && s.generation == 0);
         s.send(Action::LoadDraft);
-        assert!(matches!(jobs.try_recv(), Ok(Job(1, Action::LoadDraft))));
+        assert!(matches!(jobs.try_recv(), Ok(Job(1, Action::LoadDraft, 0))));
     }
 
     #[test]
@@ -1526,7 +1541,7 @@ mod tests {
         s.toggle_quiet();
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job(2, Action::SetQuiet(true)))
+            Ok(Job(2, Action::SetQuiet(true), 0))
         ));
         let Request::Preview(queued) = incoming.try_recv().unwrap() else {
             panic!("expected a queued preview");
@@ -1537,6 +1552,7 @@ mod tests {
         s.report(Report {
             id: 2,
             quiet: Quiet::On,
+            quiet_epoch: 1,
             ..Default::default()
         });
         assert!(s.previews_suppressed());
@@ -1547,11 +1563,12 @@ mod tests {
         s.toggle_quiet();
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job(3, Action::SetQuiet(false)))
+            Ok(Job(3, Action::SetQuiet(false), 1))
         ));
         s.report(Report {
             id: 3,
             quiet: Quiet::Off,
+            quiet_epoch: 2,
             ..Default::default()
         });
         s.preview_finished(queued, Err("late reply".into()));
@@ -1582,7 +1599,7 @@ mod tests {
         s.toggle_quiet();
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job(2, Action::SetQuiet(true)))
+            Ok(Job(2, Action::SetQuiet(true), 0))
         ));
         assert!(s.live_generation.is_none());
         s.sync_live_preview();
@@ -1597,6 +1614,51 @@ mod tests {
         assert_eq!(s.quiet, Quiet::Off);
         assert!(s.status.starts_with("Could not save Quiet mode:"));
         assert!(!Arc::ptr_eq(&old, s.live_generation.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn quiet_profile_event_cancels_preview_without_overwriting_draft_or_pending_status() {
+        let (live, _wake) = crate::live_preview::Control::channel();
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            live_preview: Some(live),
+            worker: Some(worker),
+            window_open: true,
+            output: Some(DisplayTarget::All),
+            generation: 1,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        s.choose_shader("/A.glsl".into());
+        let old = s.live_generation.clone().unwrap();
+        s.apply(&mut Tx::default());
+        assert!(matches!(jobs.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
+        let pending_text = s.status.clone();
+        s.report(Report {
+            id: 1,
+            quiet_event: true,
+            quiet_epoch: 1,
+            quiet: Quiet::Off, // On and Off occurred between observations.
+            text: "Quiet mode changed externally.".into(),
+            ..Default::default()
+        });
+        assert!(s.pending() && s.status == pending_text);
+        assert!(s.preference_draft.submitted.contains_key(&2));
+        assert!(s.window_open && s.draft_explicit);
+        assert_eq!(s.draft.as_deref(), Some(std::path::Path::new("/A.glsl")));
+        assert!(s.live_generation.is_none() && !s.live_frame(old, Err("stale".into())));
+        s.report(Report {
+            id: 2,
+            quiet_epoch: 1,
+            text: "Quiet mode changed. Start wallpaper again when ready.".into(),
+            ..Default::default()
+        });
+        assert!(!s.pending() && s.live_generation.is_none());
+        s.apply(&mut Tx::default());
+        assert!(matches!(jobs.try_recv(), Ok(Job(3, Action::Apply(..), 1))));
     }
 
     #[test]
@@ -1633,7 +1695,7 @@ mod tests {
         s.apply(&mut Tx::default());
         assert!(matches!(
             rx.try_recv(),
-            Ok(Job(2, Action::Apply(ShaderSource::Confirmed, .., 50)))
+            Ok(Job(2, Action::Apply(ShaderSource::Confirmed, .., 50), 0))
         ));
     }
 
@@ -1742,7 +1804,7 @@ mod tests {
             Default::default(),
             40,
         ));
-        assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..)))));
+        assert!(matches!(rx.try_recv(), Ok(Job(1, Action::Apply(..), 0))));
         s.report(Report {
             id: 1,
             waiting_apply: Some(1),
@@ -1750,7 +1812,7 @@ mod tests {
         });
         s.edit_preference(Preference::Brightness);
         s.send(Action::Retry);
-        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Retry))));
+        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Retry, 0))));
         s.report(Report {
             id: 2,
             confirmed_apply: Some(1),
@@ -1776,7 +1838,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         s.playback = Playback::Running;
         s.apply(&mut Tx::default());
-        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(..)))));
+        assert!(matches!(rx.try_recv(), Ok(Job(2, Action::Apply(..), 0))));
     }
 
     #[test]
@@ -1803,7 +1865,7 @@ mod tests {
         s.refresh(listing(&["/amber", "/cyan"]));
         s.apply(&mut Tx::default());
         assert!(
-            matches!(rx.try_recv(), Ok(Job(2, Action::Apply(ShaderSource::Library(p), ..))) if p == std::path::Path::new("/cyan"))
+            matches!(rx.try_recv(), Ok(Job(2, Action::Apply(ShaderSource::Library(p), ..), 0)) if p == std::path::Path::new("/cyan"))
         );
     }
     #[test]
@@ -1819,7 +1881,7 @@ mod tests {
             (Action::Resume, Playback::Idle),
         ] {
             s.send(action);
-            let Job(id, _) = rx.try_recv().unwrap();
+            let Job(id, _, _) = rx.try_recv().unwrap();
             assert!(s.status_kind.pending() && s.status_kind.describes_playback());
             s.report(Report {
                 id,
@@ -1856,7 +1918,7 @@ mod tests {
         s.draft = Some("/second".into());
         s.send(Action::Retry);
         assert!(
-            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,100))) if p==std::path::Path::new("/first"))
+            matches!(rx.try_recv(),Ok(Job(1,Action::Apply(ShaderSource::Library(p),_,_,AudioMode::Off,AudioRecipe::ShaderOnly,_,100),0)) if p==std::path::Path::new("/first"))
         );
         assert!(rx.try_recv().is_err());
         s.report(Report {
