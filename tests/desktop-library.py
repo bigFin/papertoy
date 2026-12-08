@@ -78,10 +78,10 @@ def run(d, stack, args):
     validating = args.case in ('validate', 'validate-stall')
     if args.case == 'editor' or validating:
         library = d.root / 'Configured shaders'
-    if args.case == 'editor-empty':
+    if args.case in ('editor-empty', 'quiet-draft'):
         start('swaybar', 'swaybar', '-b', 'smoke', '-s', d.env['SWAYSOCK'])
         until('private tray host', lambda: owner(sess, 'org.kde.StatusNotifierWatcher'))
-    else:
+    if args.case != 'editor-empty':
         library.mkdir(parents=True)
         for name in (() if args.case == 'gallery' else ('Magenta', 'Cyan')):
             (library / (name + '.glsl')).write_bytes((P['S']['SPIKE'] / 'shaders' / (name + ' field.glsl')).read_bytes())
@@ -176,6 +176,24 @@ def run(d, stack, args):
     def capture(label):
         (d.logs / (label + '.png')).write_bytes(d.run('grim', '-o', F['TARGET'], '-t', 'png', '-'))
 
+    def tray_action(label):
+        watcher = 'org.kde.StatusNotifierWatcher'
+        props = 'org.freedesktop.DBus.Properties'
+        items = lambda: sess.call(watcher, '/StatusNotifierWatcher', props, 'Get', 'ss',
+                                  watcher, 'RegisteredStatusNotifierItems')[0].value
+        item, = until('registered tray item', items)
+        service, _, obj = item.partition('/')
+        menu = sess.call(service, '/' + obj, props, 'Get', 'ss', 'org.kde.StatusNotifierItem', 'Menu')[0].value
+        iface = 'com.canonical.dbusmenu'
+
+        def item_id():
+            layout = sess.call(service, menu, iface, 'GetLayout', 'iias', 0, 1, ['label'])[1]
+            return next((c.value[0] for c in layout[2]
+                         if c.value[1].get('label', Variant('s', '')).value == label), None)
+
+        q = until('exported tray action ' + label, item_id)
+        sess.call(service, menu, iface, 'Event', 'isvu', q, 'clicked', Variant('i', 0), 0)
+
     if args.case == 'saved-cue':
         def notice():
             return next((r['name'] for r in tree() if
@@ -198,6 +216,43 @@ def run(d, stack, args):
         F['wire'](d, 5, 4)
 
     until('idle Settings', lambda: any('Idle. Choose a shader' in r['name'] for r in tree()))
+    if args.case == 'quiet-draft':
+        press('Cyan')
+        until('known live preview', lambda: any(r['name'].startswith('Live preview ·') for r in tree()))
+        press('Edit a copy')
+        until('shader editor focused', lambda: any(
+            r['name'] == 'Shader source' and r['focused'] for r in tree()))
+        draft = 'void mainImage(out vec4 c,vec2 p){c=vec4(0,1,0,1);}\n// Unsaved overnight draft'
+        d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '--', draft)
+
+        def edited():
+            return any(r['name'] == 'Shader source' and r.get('text') == draft for r in tree())
+
+        until('exact unsaved draft visible', edited)
+        color = bytes((0, 255, 0))
+        until('unsaved draft preview rendered before Quiet', lambda:
+              F['frame'](d, F['TARGET'])[2].count(color) > 1024)
+        helpers = P['descendants'](app.pid)
+        require(helpers, 'draft did not start a preview helper')
+        tray_action('Turn on Quiet mode')
+        until('Quiet stops the draft preview helper', lambda:
+              not P['direct'](app.pid) and all(not F['live'](pid) for pid in helpers))
+        until('exact draft survived Quiet on', edited)
+        capture('quiet-on-with-draft')
+        tray_action('Turn off Quiet mode')
+        until('Quiet off reported in Settings', lambda:
+              any(r['name'].startswith('Quiet mode is off') for r in tree()))
+        until('exact draft survived Quiet off', edited)
+        # Give the existing auto preview debounce time to elapse while the
+        # editor remains open, without moving focus or reselecting a shader.
+        loop.run_until_complete(asyncio.sleep(0.8))
+        require(not P['direct'](app.pid) and not profile.exists(),
+                'turning Quiet off restarted rendering or wrote a wallpaper')
+        require('Unsaved overnight draft' not in (library / 'Cyan.glsl').read_text(),
+                'Quiet mode saved the draft over its source')
+        capture('quiet-off-with-draft')
+        receipt(d, 'Quiet preview stopped without losing draft', draft_sha256=digest(draft.encode()))
+        return True
     if args.case == 'lock-export':
         png = profile.with_name('lock-screen.png')
         source = library / 'Magenta.glsl'
@@ -681,17 +736,8 @@ def run(d, stack, args):
             r['name'].startswith('Live preview ·') for r in tree()))
         require(not profile.exists() and not library.exists() and not K['wallpaper_children'](app.pid),
                 'editing an empty library caused side effects')
-        # Ask the actual exported SNI menu to Quit.
-        watcher = 'org.kde.StatusNotifierWatcher'
-        props = 'org.freedesktop.DBus.Properties'
-        item, = sess.call(watcher,'/StatusNotifierWatcher',props,'Get','ss',watcher,'RegisteredStatusNotifierItems')[0].value
-        service, _, obj = item.partition('/')
-        menu = sess.call(service,'/'+obj,props,'Get','ss','org.kde.StatusNotifierItem','Menu')[0].value
-        iface = 'com.canonical.dbusmenu'
-        layout = sess.call(service,menu,iface,'GetLayout','iias',0,1,['label'])[1]
-        q, = [c.value[0] for c in layout[2] if c.value[1].get('label',Variant('s','')).value=='Quit Papertoy Desktop']
         def tray_quit():
-            sess.call(service,menu,iface,'Event','isvu',q,'clicked',Variant('i',0),0)
+            tray_action('Quit Papertoy Desktop')
 
         for quit_from_folders in (tray_quit, lambda: press('Quit Papertoy Desktop')):
             press('Manage folders')
@@ -1154,7 +1200,8 @@ def main():
     p.add_argument('--evidence', required=True, type=Path)
     p.add_argument('--case', choices=('gallery', 'pace', 'live', 'preview', 'saved-cue', 'screensaver',
                                       'lock-export', 'copy', 'tabs', 'compact-editor', 'create', 'delete',
-                                      'folders', 'portal', 'editor','editor-empty','validate','validate-stall'), required=True)
+                                      'folders', 'portal', 'editor','editor-empty','validate','validate-stall',
+                                      'quiet-draft'), required=True)
     for name in ('portal','portal-gtk'):
         p.add_argument('--'+name,type=Path)
     for name in ('companion', 'renderer'):
@@ -1164,8 +1211,8 @@ def main():
     if a.case == 'validate-stall' and not (a.companion and a.renderer):
         p.error('validate-stall requires --companion and --renderer')
     a.evidence.mkdir(parents=True, exist_ok=False)
-    a.with_tray, a.renderer_only = (a.case == 'editor-empty',
-                                  a.case not in ('pace', 'live', 'portal', 'screensaver', 'lock-export'))
+    a.with_tray, a.renderer_only = (a.case in ('editor-empty', 'quiet-draft'),
+                                  a.case not in ('pace', 'live', 'portal', 'screensaver', 'lock-export', 'quiet-draft'))
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'cannot own fixture descendants')
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, F['SHARED']['interrupt'])

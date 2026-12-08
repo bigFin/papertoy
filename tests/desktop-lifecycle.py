@@ -66,10 +66,13 @@ def run(d, stack, case):
             )
             require(ret.returncode != 0 and why in ret.stderr, "invalid graphical session was not refused")
             receipt(d, "invalid session refused", display=wrong, code=ret.returncode, reason=ret.stderr.strip())
-    conf = d.config / "pipewire/pipewire.conf.d/99-synthetic.conf"
-    conf.parent.mkdir(parents=True)
-    conf.write_text("context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }")
-    A["private_audio"](d, stack)
+    def prepare_audio(desktop):
+        conf = desktop.config / "pipewire/pipewire.conf.d/99-synthetic.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }")
+        A["private_audio"](desktop, stack)
+
+    prepare_audio(d)
     auto = d.config / "autostart/io.github.bigFin.PapertoyDesktop.desktop"
     require(not auto.parent.exists(), "autostart not initially empty")
     target = S["PEER"]
@@ -119,9 +122,9 @@ def run(d, stack, case):
             recorder_exe=exe(rec),
         )
 
-    def recorder(owner):
-        A["linked"](d, A["A"] + ":monitor")
-        graph = {n["id"]: n for n in json.loads(d.run("pw-dump"))}
+    def recorder(owner, desktop=d):
+        A["linked"](desktop, A["A"] + ":monitor")
+        graph = {n["id"]: n for n in json.loads(desktop.run("pw-dump"))}
         (stream,) = [
             p
             for n in graph.values()
@@ -139,7 +142,27 @@ def run(d, stack, case):
 
     def still_manual(label):
         require(sentinel.poll() is None, "manual renderer exited")
+        if case == "quiet":
+            # The tray host's 32-pixel bar covers the top edge of HEADLESS-1.
+            # Measure the wallpaper beneath it, not the bar's black pixels.
+            def sample():
+                w, h, rgb, ppm = F["frame"](d, S["DISPLAY"])
+                points = ((2, 40), (w - 3, 40), (2, h - 3), (w - 3, h - 3), (w // 2, h // 2))
+                colors = [tuple(rgb[(y*w+x)*3:(y*w+x)*3+3]) for x, y in points]
+                return (points, colors, ppm) if all(c == F["COLORS"]["sentinel"] for c in colors) else None
+
+            points, colors, ppm = until("standalone wallpaper beneath the tray bar", sample)
+            (d.logs / (label + ".ppm")).write_bytes(ppm)
+            receipt(d, label, output=S["DISPLAY"], points=points, rgb=colors)
+            return
         F["pixels"](d, label, S["DISPLAY"], F["COLORS"]["sentinel"], corners_only=True)
+
+    def scroll_settings_bottom(app):
+        rect = F["window"](d, app.pid)["rect"]
+        F["sway"](d, "seat", "seat0", "cursor", "set",
+                  str(rect["x"] + rect["width"] // 2), str(rect["y"] + rect["height"] // 2))
+        F["wire"](d, 5, 3, int(time.monotonic() * 1000) & 0xffffffff, 0, 800 * 256)
+        F["wire"](d, 5, 4)
 
     saved = (
         "# preserve this comment and exact bytes\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = "
@@ -172,7 +195,7 @@ def run(d, stack, case):
         )
         return json.loads(raw)["data"] if raw.strip() else None
 
-    if case in ("tray", "services", "tray-only"):
+    if case in ("tray", "services", "tray-only", "quiet"):
         bar.enter_context(d.process("swaybar", "swaybar", "-b", "smoke", "-s", d.env["SWAYSOCK"]))
         until("private tray host", lambda: items() == [])
     else:
@@ -233,6 +256,100 @@ def run(d, stack, case):
         )
         receipt(d, "exported menu action", label=label, id=i, service=service)
 
+    def quit_tray(app):
+        action("Quit Papertoy Desktop")
+        code = app.wait(timeout=12)
+        require(code == 0, f"tray controller exited with {code}")
+        until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
+        sockets = list(d.runtime.glob("papertoy-*.sock"))
+        require(not sockets, f"session activation endpoint leaked: {sockets}")
+
+    if case == "quiet":
+        saver = (profile / "bin/papertoy-screensaver", "--profile-dir", s.dir,
+                 "--fallback", s.library / "Cyan.glsl", "--output", target)
+        marker = s.dir / "quiet-mode"
+        require(not marker.exists(), "quiet must be off before the user requests it")
+
+        def quiet_state(value):
+            try:
+                return marker.read_text() == value + "\n"
+            except FileNotFoundError:
+                return False
+
+        def silent(desktop=d):
+            return not any(
+                n["info"]["props"].get("media.class") == "Stream/Input/Audio"
+                for n in json.loads(desktop.run("pw-dump", "Node"))
+            )
+
+        app = launch("quiet-baseline", "--background")
+        F["pixels"](d, "quiet-baseline-wallpaper", target, F["COLORS"]["Magenta"])
+        first = recorder(app)
+        require(not F["toplevels"](d), "background start mapped Settings")
+
+        # The same private profile can be used from two Wayland sessions.
+        # Use a different runtime and audio graph, not a second invocation
+        # that would simply activate the existing companion.
+        peer_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="pt-quiet-"))
+        peer_logs = d.logs / "shared-profile-peer"
+        peer_logs.mkdir()
+        peer = F["Desktop"](Path(peer_root), peer_logs, d.args)
+        peer.env.update(F["renderer_env"](peer))
+        F["start"](peer, stack)
+        prepare_audio(peer)
+        peer_app = stack.enter_context(peer.process(
+            "quiet-peer", launcher, "--profile-dir", s.dir, "--background", service=False
+        ))
+        F["pixels"](peer, "quiet-peer-before", target, F["COLORS"]["Magenta"])
+        peer_first = recorder(peer_app, peer)
+
+        with d.process("quiet-active-overlay", *saver, service=False) as overlay:
+            F["pixels"](d, "quiet-baseline-overlay", target, F["COLORS"]["Cyan"])
+            require(overlay.poll() is None, "overlay exited before Quiet mode")
+            action("Turn on Quiet mode")
+            until("Quiet mode saved on", lambda: quiet_state("on"))
+            until("owned animation and capture stopped", lambda:
+                  overlay.poll() == 0 and not any(map(live, first))
+                  and not children(app.pid) and silent())
+        until("other Wayland session honors the same profile inhibit", lambda:
+              not any(map(live, peer_first)) and not children(peer_app.pid) and silent(peer))
+        F["pixels"](peer, "quiet-peer-cleared", target, bare)
+        require(s.profile.read_bytes() == saved, "Quiet mode rewrote confirmed wallpaper")
+        F["pixels"](d, "quiet-bare", target, bare)
+        still_manual("quiet-standalone-untouched")
+        with d.process("quiet-idle-attempt", *saver, service=False) as blocked:
+            require(blocked.wait(timeout=4) == 0, "Quiet mode did not skip the idle launch")
+        F["pixels"](d, "quiet-still-bare", target, bare)
+        quit_tray(app)
+
+        with A["watch"](d, "quiet-restart-and-exit-audio", silent=True):
+            app = launch("quiet-cold-start", "--background")
+            until("quiet tray registered again", lambda: len(items() or []) == 1)
+            require(quiet_state("on") and s.profile.read_bytes() == saved, "Quiet mode did not persist")
+            F["pixels"](d, "quiet-cold-still-bare", target, bare)
+            action("Open settings")
+            s.window(app.pid)
+            s.press("quiet-recover-settings", "Settings")
+            scroll_settings_bottom(app)
+            s.press("quiet-off-settings", "Turn off Quiet mode")
+            until("Quiet mode saved off", lambda: quiet_state("off"))
+            require(not children(app.pid) and silent(), "turning Quiet mode off implicitly started playback")
+            F["pixels"](d, "quiet-off-still-bare", target, bare)
+        require(not children(peer_app.pid) and silent(peer), "other session resumed when Quiet turned off")
+        F["pixels"](peer, "quiet-peer-still-bare", target, bare)
+        require(s.profile.read_bytes() == saved, "leaving Quiet rewrote confirmed wallpaper")
+        with d.process("quiet-overlay-available-again", *saver, service=False):
+            F["pixels"](d, "quiet-overlay-restored", target, F["COLORS"]["Cyan"])
+        s.press("quiet-explicit-apply", "Apply wallpaper")
+        F["pixels"](d, "quiet-explicit-wallpaper", target, F["COLORS"]["Magenta"])
+        second = recorder(app)
+        require(set(first).isdisjoint(second), "explicit Apply retained stopped processes")
+        quit_tray(app)
+        until("explicit Apply processes stopped at quit", lambda: not any(map(live, second)))
+        still_manual("quiet-standalone-after-quit")
+        remove_package(d, profile, package, launcher)
+        return [sentinel.pid, peer_app.pid, *first, *second, *peer_first, *[p.pid for p in peer.children.values()]]
+
     if case == "tray-only":
 
         def assert_idle(label, app, *, hidden=False):
@@ -271,14 +388,6 @@ def run(d, stack, case):
             require(s.profile.read_bytes() == saved, "idle controller changed confirmed bytes")
             check()
             receipt(d, "idle tray", stage=label, owner=app.pid, tray=tray, hidden=hidden)
-
-        def quit_tray(app):
-            action("Quit Papertoy Desktop")
-            code = app.wait(timeout=12)
-            require(code == 0, f"tray controller exited with {code}")
-            until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
-            sockets = list(d.runtime.glob("papertoy-*.sock"))
-            require(not sockets, f"session activation endpoint leaked: {sockets}")
 
         custom_profile = ("--profile-dir", s.dir)
         app = launch("tray-only", "--tray-only", *custom_profile)
@@ -327,6 +436,8 @@ def run(d, stack, case):
         S["status"](d, "managed-foreground-idle", "Idle. Use Apply wallpaper")
         assert_idle("managed-foreground-idle", app)
         s.press("managed-startup-settings", "Settings")
+        # The Startup section can sit below the scrollable render controls.
+        scroll_settings_bottom(app)
         S["status"](d, "managed-startup-notice", "Your configuration manages startup")
         quit_tray(app)
         require(auto.read_bytes() == legacy, "managed startup modified the old login entry")
@@ -594,10 +705,12 @@ def main():
         p.add_argument(
             "--" + key, type=lambda s: Path(s).resolve(strict=True), required=key in ("renderer", "companion")
         )
-    p.add_argument("--case", choices=["pause", "login", "tray", "services", "tray-only"], required=True)
+    p.add_argument("--case", choices=["pause", "login", "tray", "services", "tray-only", "quiet"], required=True)
     p.add_argument("--evidence", type=Path, required=True)
     args = p.parse_args()
-    args.with_tray = args.case in ("tray", "services", "tray-only")
+    if args.case == "quiet" and args.package is None:
+        p.error("--case quiet requires the actual --package")
+    args.with_tray = args.case in ("tray", "services", "tray-only", "quiet")
     logs = args.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)
     P = runpy.run_path(str(Path(__file__).with_name("desktop-package.py")))

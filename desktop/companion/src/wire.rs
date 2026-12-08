@@ -61,11 +61,13 @@ fn nonblocking(fd: i32) -> io::Result<()> {
 fn transfer(
     deadline: Instant,
     stop: &AtomicBool,
+    quiet_current: &mut dyn FnMut() -> io::Result<()>,
     n: usize,
     mut step: impl FnMut(usize) -> io::Result<usize>,
 ) -> io::Result<()> {
     let mut done = 0;
     while done < n {
+        quiet_current()?;
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::other("quitting"));
         }
@@ -118,6 +120,7 @@ impl Renderer {
         runtime: &Path,
         source: &ConfirmedProfile,
         stop: Arc<AtomicBool>,
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Self, u8)> {
         let mut args = display_args(&source.selected_output, source.render)?;
         if source.selected_output == DisplayTarget::All {
@@ -169,6 +172,7 @@ impl Renderer {
                 Ok(())
             });
         }
+        quiet_current()?;
         let mut child = cmd.spawn()?;
         let tx = child.stdin.take().unwrap();
         let rx = child.stdout.take().unwrap();
@@ -206,7 +210,7 @@ impl Renderer {
                 let _ = drained.send(());
             })?;
         let op = r
-            .receive(0, Instant::now() + TIMEOUT)
+            .receive(0, Instant::now() + TIMEOUT, quiet_current)
             .map_err(|e| {
                 // stdout EOF and stderr consumption race on separate threads. Only
                 // wait on failure and bound it for a helper inheriting the pipe.
@@ -231,11 +235,18 @@ impl Renderer {
             .take(220)
             .collect()
     }
-    fn receive(&mut self, id: u64, deadline: Instant) -> io::Result<u8> {
+    fn receive(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<u8> {
         let mut h = [0; 16];
-        transfer(deadline, &self.stop, h.len(), |n| self.rx.read(&mut h[n..]))?;
+        transfer(deadline, &self.stop, quiet_current, h.len(), |n| {
+            self.rx.read(&mut h[n..])
+        })?;
         if h == header(OUTPUT_LOST, 0, 0) || (id == 0 && h == header(WAITING, 0, 0)) {
-            self.wait_absent()?;
+            self.wait_absent(quiet_current)?;
             return Ok(h[3]);
         }
         if matches!(h[3], WAITING | OUTPUT_LOST) || h != header(h[3], id, 0) {
@@ -244,7 +255,7 @@ impl Renderer {
         // Pipes can still deliver a complete, matching reply after their owner
         // dies. Never use that reply as permission to save/report a live trial.
         if let Err(e) = self.check_alive() {
-            return if self.poll_output_lost()? {
+            return if self.poll_output_lost(quiet_current)? {
                 Ok(OUTPUT_LOST)
             } else {
                 Err(e)
@@ -252,21 +263,27 @@ impl Renderer {
         }
         Ok(h[3])
     }
-    pub fn request(&mut self, op: u8, id: u64, bytes: &[u8]) -> io::Result<u8> {
+    pub fn request(
+        &mut self,
+        op: u8,
+        id: u64,
+        bytes: &[u8],
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<u8> {
         let deadline = Instant::now() + TIMEOUT;
         for part in [&header(op, id, bytes.len() as u32)[..], bytes] {
-            if let Err(e) = transfer(deadline, &self.stop, part.len(), |n| {
+            if let Err(e) = transfer(deadline, &self.stop, quiet_current, part.len(), |n| {
                 self.tx.as_mut().unwrap().write(&part[n..])
             }) {
                 // Output loss can race writing even the request header. A
                 // broken pipe alone is not evidence that the output went away.
-                if e.kind() == io::ErrorKind::BrokenPipe && self.poll_output_lost()? {
+                if e.kind() == io::ErrorKind::BrokenPipe && self.poll_output_lost(quiet_current)? {
                     return Ok(OUTPUT_LOST);
                 }
                 return Err(e);
             }
         }
-        self.receive(id, deadline)
+        self.receive(id, deadline, quiet_current)
     }
     /// Observe, but do not reap. The child's PID reserves our private process
     /// group ID until Drop has stopped any remaining recorder/helper in it.
@@ -302,22 +319,28 @@ impl Renderer {
         }
         Ok(())
     }
-    pub fn poll_output_lost(&mut self) -> io::Result<bool> {
+    pub fn poll_output_lost(
+        &mut self,
+        quiet_current: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
         // Sample exit before reading, but give the child's still-buffered
         // terminal record precedence. Zig sends each header in one atomic write.
         let alive = self.check_alive();
         let mut b = [0; 16];
         match self.rx.read(&mut b) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => alive.map(|()| false),
-            Ok(16) if b == header(OUTPUT_LOST, 0, 0) => self.wait_absent().map(|()| true),
+            Ok(16) if b == header(OUTPUT_LOST, 0, 0) => {
+                self.wait_absent(quiet_current).map(|()| true)
+            }
             Ok(0) => alive.and(Err(io::Error::other("renderer closed control pipe"))),
             Ok(_) => Err(io::Error::other("unsolicited renderer reply")),
             Err(e) => Err(e),
         }
     }
-    fn wait_absent(&mut self) -> io::Result<()> {
+    fn wait_absent(&mut self, quiet_current: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            quiet_current()?;
             if let Some(info) = self.exit_info()? {
                 // SAFETY: waitid returned a terminated child (see exit_info).
                 let code = unsafe { info.si_status() };

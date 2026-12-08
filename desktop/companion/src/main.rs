@@ -8,6 +8,7 @@ mod live_preview;
 mod lock_export;
 mod lock_still;
 mod login;
+mod quiet;
 mod render_preferences;
 mod screensaver;
 mod screensaver_settings;
@@ -30,7 +31,7 @@ use std::{
     },
 };
 
-const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings and restore the saved wallpaper. --background restores without opening Settings. --tray-only starts in the tray without restoring wallpaper, even when Settings opens later. A managed tray startup configuration also suppresses automatic restore. Both flags leave an existing controller alone. App-managed login restore is off by default.";
+const HELP: &str = "papertoy-companion [--background | --tray-only] [--renderer PATH] [--validator PATH] [--output NAME] [--profile-dir DIR] [--shader-dir DIR]\nOpen Settings and restore the saved wallpaper unless Quiet mode is on. --background restores without opening Settings. --tray-only starts in the tray without restoring wallpaper, even when Settings opens later. A managed tray startup configuration also suppresses automatic restore. Both flags leave an existing controller alone. App-managed login restore is off by default.";
 fn xdg(key: &str, fallback: &str) -> io::Result<PathBuf> {
     if let Some(p) = env::var_os(key)
         .map(PathBuf::from)
@@ -172,6 +173,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
     let export_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
+    let quiet = owned.quiet();
     let (tx, rx) = sync_channel(1);
     let app = App::new(AppSpec {
         min_size: Some((540., 350.)),
@@ -193,6 +195,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             worker: Some(tx),
             validator: Some(validate_tx),
             preview_enabled,
+            quiet,
+            preview_needs_choice: quiet.blocks_playback(),
             stop: quitting,
             output: output.map(papertoy_profile_store::DisplayTarget::Named),
             catalog_worker: Some(catalog_tx),
@@ -212,7 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             session_endpoint: Some(session_endpoint),
             ..Default::default()
         };
-        if launch == Launch::TrayOnly || settings.login.managed_tray {
+        if launch == Launch::TrayOnly || settings.login.managed_tray || quiet.blocks_playback() {
             settings.send(controller::Action::LoadDraft);
         } else if launch == Launch::Background {
             settings.send(controller::Action::LoginRestore);
@@ -270,8 +274,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         watch.update(move |s, _| s.outputs = names);
     });
     let app = app.on_ready(move |_| lookup.update(|s, _| s.ready()));
-    let icon = tray::create(app.handle());
-    app.handle().update(move |s, _| s.tray = icon);
+    let icon = tray::create(app.handle(), quiet);
+    app.handle().update(move |s, _| {
+        s.tray = icon;
+        s.refresh_tray();
+    });
     let ui = app.handle();
     let live = if let Some(helper) = preview_helper.clone() {
         match live_preview::new(helper, app.handle(), stop.clone()) {
@@ -327,12 +334,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             s.sync_still_preview();
                         });
                     }
-                    Ok(validator::Request::Preview(path)) => {
+                    Ok(validator::Request::Preview(request)) => {
                         let result = preview_helper
                             .as_ref()
                             .ok_or_else(|| "Preview needs the packaged sandbox.".into())
-                            .and_then(|helper| validator::preview(helper, path.as_ref()));
-                        updates.update(move |s, _| s.preview_finished(path, result));
+                            .and_then(|helper| validator::preview(helper, &request));
+                        updates.update(move |s, _| s.preview_finished(request, result));
                     }
                     Ok(validator::Request::Format(source)) => {
                         let result = preview_helper

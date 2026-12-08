@@ -66,6 +66,13 @@ papertoy-screensaver --profile-dir "$HOME/.config/papertoy" \
 It uses the fallback only when there is no saved screensaver. It never starts
 wallpaper, changes display power, or locks or unlocks the session.
 
+The packaged launcher honors **Quiet mode** for the same profile, even when
+the tray is not running. New idle launches skip rendering, and a running
+overlay closes when you turn Quiet mode on. Turn it off in the tray or
+Settings when you want the next idle launch to run. Direct `papertoy`
+commands do not consult the profile and are not stopped. Quiet mode does not
+infer whether a connected monitor is powered on.
+
 ## Match the lock screen
 
 Save the still's resolution under **Settings → Lock screen**. Select a shader

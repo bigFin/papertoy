@@ -497,7 +497,7 @@ mod tests {
         s.use_as_screensaver();
         s.use_as_screensaver();
         assert!(
-            matches!(rx.try_recv(), Ok(Job(2, Action::UseAsScreensaver(path))) if path == current)
+            matches!(rx.try_recv(), Ok(Job(2, Action::UseAsScreensaver(path), _)) if path == current)
         );
         assert!(rx.try_recv().is_err());
         // A renderer event may arrive while the save is pending. It still
