@@ -154,9 +154,23 @@ def audit(d, stack, pids):
     def traverse(app, label, dpi, settings=False):
         def step(key, expected, name):
             keys.tap(key)
-            _, w, rgb = capture(f"{label}-{name}")
-            require(K["visible_focus"](d, w, rgb, 2 * dpi) == expected,
-                    f"enlarged traversal did not reach {expected}")
+            # Some controls scroll into view on the next compositor frame.
+            # Wait for the settled visible focus, without sending another key.
+            def settled():
+                w, h, rgb, _ = F["frame"](d, F["TARGET"])
+                try:
+                    actual = K["visible_focus"](d, w, rgb, 2 * dpi)
+                except F["Failure"]:
+                    return False
+                if actual != expected:
+                    return False
+                (d.logs / f"{label}-{name}.png").write_bytes(K["png"](w, h, rgb))
+                return True
+            try:
+                until(f"enlarged traversal reached {expected}", settled, timeout=4)
+            except F["Failure"]:
+                capture(f"{label}-{name}-failed")
+                raise
 
         step("Tab", "Library", "initial-tab")
         if settings:
