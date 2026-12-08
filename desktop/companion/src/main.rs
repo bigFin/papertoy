@@ -6,6 +6,7 @@ mod editor;
 mod folders;
 mod live_preview;
 mod login;
+mod screensaver;
 mod session;
 mod settings;
 mod tray;
@@ -115,6 +116,11 @@ fn parse_options(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--launch-screensaver") {
+        args.next();
+        return screensaver::launch(args).map_err(Into::into);
+    }
     let Some(Options {
         renderer,
         validator,
@@ -122,7 +128,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dir,
         library,
         launch,
-    }) = parse_options(env::args_os().skip(1))?
+    }) = parse_options(args)?
     else {
         println!("{HELP}");
         return Ok(());
