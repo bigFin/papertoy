@@ -201,10 +201,31 @@ def run(d, stack, args):
     if args.case == 'lock-export':
         png = profile.with_name('lock-screen.png')
         source = library / 'Magenta.glsl'
-        untouched = source.read_bytes()
+        F['sway'](d, f'[con_id={window["id"]}]', 'resize', 'set', '1150', '740')
+        until('room for both mode controls', lambda: F['window'](d, app.pid)['rect']['height'] >= 700)
 
         def notice(phrase):
             return any(phrase in r['name'] for r in tree())
+
+        def press_visible(name):
+            try:
+                until('available control: ' + name, lambda: name in buttons(tree()))
+            except F['Failure']:
+                capture('mode-control-not-visible')
+                (d.logs / 'mode-control-tree.json').write_text(json.dumps(tree(), indent=2))
+                raise
+            press(name)
+
+        def managed_wallpaper():
+            owners = set()
+            for pid in P['direct'](app.pid):
+                try:
+                    env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                except FileNotFoundError:
+                    continue
+                if b'PAPERTOY_MANAGED=1' in env:
+                    owners.add(pid)
+            return owners
 
         def set_field(label, value):
             field = until(label + ' in Settings',
@@ -221,9 +242,9 @@ def run(d, stack, args):
             tab('Settings')
             label = 'Lock-screen still width x height'
             if not any(r['name'] == label for r in tree()):
-                press('Lock screen')
+                press_visible('Lock screen')
             set_field(label, value)
-            press('Save lock-screen size')
+            press_visible('Save lock-screen size')
             if valid:
                 until('lock-screen size saved', lambda: notice('Lock-screen still size saved.'))
             else:
@@ -234,21 +255,21 @@ def run(d, stack, args):
         press('Magenta')
         press('Apply wallpaper')
         until('wallpaper confirmed', profile.is_file)
-        until('only wallpaper process', lambda: len(P['direct'](app.pid)) == 1)
-        renderer, = P['direct'](app.pid)
+        until('one managed wallpaper process', lambda: len(managed_wallpaper()) == 1)
+        renderer, = managed_wallpaper()
         saved = profile.read_bytes()
         local = profile.with_name('render-preferences.toml')
         tab('Settings')
-        press('Screensaver')
-        press('Use screensaver defaults only')
+        press_visible('Screensaver')
+        press_visible('Use screensaver defaults only')
         set_field('Screensaver width x height', '333x187')
         set_field('Screensaver frames per second', '19')
-        press('Save screensaver defaults')
+        press_visible('Save screensaver defaults')
         until('screensaver defaults saved', lambda: notice('Screensaver defaults saved.'))
         require(tomllib.loads(local.read_text())['screensaver'] == dict(
                     policy='override', defaults=dict(resolution=[333, 187], fps_cap=19)),
                 'screensaver defaults not saved separately')
-        press('Screensaver')
+        press_visible('Screensaver')
         tab('Library')
         set_size('4096x4096', valid=False)
         require(not png.exists(), 'editing the lock-screen size produced an export')
@@ -271,7 +292,7 @@ def run(d, stack, args):
         until('broken shader failed without replacing the still',
               lambda: notice('previous image is unchanged'), timeout=30)
         require(png.read_bytes() == previous, 'broken shader replaced the existing still')
-        require(profile.read_bytes() == saved and P['direct'](app.pid) == {renderer},
+        require(profile.read_bytes() == saved and managed_wallpaper() == {renderer},
                 'lock export changed the wallpaper or its owner')
         require(not profile.with_name('screensaver.glsl').exists(), 'lock export selected a screensaver')
         receipt(d, 'lock-screen still', renderer=renderer, size=[321, 181], sha256=digest(previous))
