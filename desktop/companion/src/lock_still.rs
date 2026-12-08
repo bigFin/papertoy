@@ -20,6 +20,10 @@ pub struct Size {
 }
 
 impl Size {
+    pub fn validate(self) -> io::Result<()> {
+        self.frame_bytes().map(|_| ())
+    }
+
     fn frame_bytes(self) -> io::Result<usize> {
         let Self { width, height } = self;
         if !(1..=MAX_AXIS).contains(&width)

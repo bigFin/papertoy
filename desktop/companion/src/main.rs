@@ -5,8 +5,7 @@ mod displays;
 mod editor;
 mod folders;
 mod live_preview;
-// The explicit export has no UI caller yet.
-#[allow(dead_code)]
+mod lock_export;
 mod lock_still;
 mod login;
 mod screensaver;
@@ -166,6 +165,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|path| path.is_absolute());
     let preview_enabled = preview_helper.is_some();
     let (validate_tx, validate_rx) = sync_channel::<validator::Request>(1);
+    let (export_tx, export_rx) = sync_channel::<lock_export::Request>(1);
+    let export_dir = dir.clone();
     let owned = controller::Controller::new(renderer, runtime, dir, stop.clone());
     let (tx, rx) = sync_channel(1);
     let app = App::new(AppSpec {
@@ -202,6 +203,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if launch == Launch::Background {
             settings.send(controller::Action::LoginRestore);
         }
+        settings.lock_export.sender = preview_enabled.then_some(export_tx);
         // Ordinary Settings launches restore on the first window-ready event.
         settings
     })
@@ -214,11 +216,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     .keep_running()
     .release_gpu_when_closed()
     .on_close(|s, _| {
+        s.lock_export.cancel();
         s.editor.invalidate();
         s.preview_window_closed();
         s.catalog_command(catalog::Command::Close);
     })
     .on_quit(|s, _| {
+        s.lock_export.cancel();
         s.stop.store(true, Ordering::Release);
         s.worker.take();
         s.validator.take();
@@ -270,6 +274,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let updates = app.handle();
+    let still_updates = app.handle();
+    let still_helper = preview_helper.clone();
+    let stopping_export = stop.clone();
+    let still_export = std::thread::Builder::new()
+        .name("papertoy-lock-still".into())
+        .spawn(move || {
+            while !stopping_export.load(Ordering::Acquire) {
+                match export_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(request) => {
+                        let result = still_helper
+                            .as_ref()
+                            .ok_or_else(|| {
+                                io::Error::other("still export needs the packaged sandbox")
+                            })
+                            .and_then(|helper| lock_export::run(helper, &export_dir, &request));
+                        still_updates
+                            .update(move |s, _| s.lock_export.finish(&request.cancelled, result));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            }
+        })?;
     let stopping = stop.clone();
     let validation = std::thread::Builder::new()
         .name("papertoy-validator".into())
@@ -316,6 +343,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = catalog_stop.send(catalog::Command::Stop);
     catalog.join().map_err(|_| "library worker panicked")?;
     validation.join().map_err(|_| "validator worker panicked")?;
+    still_export
+        .join()
+        .map_err(|_| "still export worker panicked")?;
     if let Some(worker) = live {
         worker.join().map_err(|_| "live preview worker panicked")?;
     }

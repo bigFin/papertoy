@@ -107,6 +107,7 @@ pub struct Settings {
     pub(super) preview_notice: String,
     pub(super) screensaver_notice: String,
     pub(super) screensaver_pending: bool,
+    pub(super) lock_export: crate::lock_export::Export,
     pub(super) saved_shader_notice: String,
     pub(super) copy_request: Option<Arc<PathBuf>>,
     pub(super) copy_focus: bool,
@@ -832,6 +833,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     .press_on_return(),
             ),
     );
+    viewport = viewport.child(crate::lock_export::library(s, k));
     if !s.screensaver_notice.is_empty() {
         viewport = viewport.child(
             caption(&s.screensaver_notice)
@@ -1092,6 +1094,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
+        .child(crate::lock_export::settings(s, k))
         .child(brightness)
         .child(section().child(heading("Audio")).child(audio_controls(s, k))
             .child(caption("System playback uses output audio, never a microphone. Capture may be unavailable.")))
