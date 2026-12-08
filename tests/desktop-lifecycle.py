@@ -142,6 +142,19 @@ def run(d, stack, case):
 
     def still_manual(label):
         require(sentinel.poll() is None, "manual renderer exited")
+        if case == "quiet":
+            # The tray host's 32-pixel bar covers the top edge of HEADLESS-1.
+            # Measure the wallpaper beneath it, not the bar's black pixels.
+            def sample():
+                w, h, rgb, ppm = F["frame"](d, S["DISPLAY"])
+                points = ((2, 40), (w - 3, 40), (2, h - 3), (w - 3, h - 3), (w // 2, h // 2))
+                colors = [tuple(rgb[(y*w+x)*3:(y*w+x)*3+3]) for x, y in points]
+                return (points, colors, ppm) if all(c == F["COLORS"]["sentinel"] for c in colors) else None
+
+            points, colors, ppm = until("standalone wallpaper beneath the tray bar", sample)
+            (d.logs / (label + ".ppm")).write_bytes(ppm)
+            receipt(d, label, output=S["DISPLAY"], points=points, rgb=colors)
+            return
         F["pixels"](d, label, S["DISPLAY"], F["COLORS"]["sentinel"], corners_only=True)
 
     def scroll_settings_bottom(app):
