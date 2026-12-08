@@ -7,11 +7,7 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::OpenOptionsExt,
-            process::CommandExt,
-        },
+        unix::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::Command,
@@ -19,19 +15,15 @@ use std::{
 
 pub const SNAPSHOT: &str = "screensaver.glsl";
 const SOURCE_KEY: &std::ffi::CStr = c"user.papertoy.library-path-v1";
-pub const DEFAULT_RENDER: RenderPreferences = RenderPreferences {
-    resolution: None,
-    fps_cap: Some(30),
-};
 
 /// Stamp the path used by the Library onto the same staged inode as the GLSL.
 /// If the filesystem does not support user attributes, the bytes can still be
 /// published and will launch with the Screensaver mode defaults.
 pub fn stamp(file: &File, path: &Path) -> io::Result<bool> {
-    let bytes = path.as_os_str().as_bytes();
-    if !path.is_absolute() || bytes.len() > MAX_IDENTIFIER_BYTES || bytes.contains(&0) {
+    let Some(key) = crate::render_preferences::source_key(path) else {
         return Ok(false);
-    }
+    };
+    let bytes = key.as_bytes();
     // SAFETY: the owned FD and borrowed path bytes outlive this synchronous call.
     let rc = unsafe {
         libc::fsetxattr(
@@ -173,14 +165,42 @@ fn renderer_args(
 }
 
 pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let mut args = args.peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        args.next();
+        if args.next().is_none() {
+            println!(
+                "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
+                 Runs a silent overlay without starting the tray. Your idle manager controls when it runs."
+            );
+            return Ok(());
+        }
+        return Err(io::Error::other(
+            "--help cannot be combined with other arguments",
+        ));
+    }
     let opts = parse(args)?;
-    let (file, _key) = selection(&opts.dir, &opts.fallback)?;
+    let (file, key) = selection(&opts.dir, &opts.fallback)?;
+    let prefs = crate::render_preferences::Store::load(&opts.dir);
+    if let Some(error) = prefs.error() {
+        eprintln!("PaperToy screensaver: {error} Using built-in screensaver defaults.");
+    }
+    let mode = prefs.screensaver();
+    let recommended = key
+        .as_deref()
+        .map_or_else(RenderPreferences::default, |path| {
+            prefs.recommendation(path)
+        });
+    let render = mode.policy.resolve(mode.defaults, recommended);
     let fd = file.as_raw_fd();
     let shader = format!("/proc/self/fd/{fd}");
     let mut cmd = Command::new(opts.renderer);
     cmd.env_remove("PAPERTOY_MANAGED").args(renderer_args(
         opts.outputs,
-        DEFAULT_RENDER,
+        render,
         OsStr::new(&shader),
     ));
     // SAFETY: fcntl is async-signal-safe; the selected read-only FD remains

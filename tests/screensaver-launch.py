@@ -12,6 +12,21 @@ import sys
 import tempfile
 
 SOURCE_KEY = "user.papertoy.library-path-v1"
+KEY_A = "/library/A/Same.glsl"
+KEY_B = "/library/B/Same.glsl"
+
+
+def preferences(path, *, policy="use-shader", fps=12):
+    path.write_text(
+        "version = 1\n"
+        "[wallpaper]\npolicy = 'override'\n"
+        "[wallpaper.defaults]\nresolution = [640, 480]\nfps_cap = 50\n"
+        f"[screensaver]\npolicy = {json.dumps(policy)}\n"
+        "[screensaver.defaults]\nresolution = [321, 181]\nfps_cap = 24\n"
+        f"[shaders.{json.dumps(KEY_A)}]\nfps_cap = {fps}\n"
+        f"[shaders.{json.dumps(KEY_B)}]\nresolution = [222, 111]\n"
+        "[lock_still]\nresolution = [1280, 720]\n"
+    )
 
 
 def native(args, companion):
@@ -28,7 +43,9 @@ def native(args, companion):
         fallback.write_text("void mainImage(out vec4 c, in vec2 p) {c=vec4(0.,1.,0.,1.);}\n")
         snapshot.write_text(
             "void mainImage(out vec4 c, in vec2 p) {"
-            "c = iFrameRate == 30. ? vec4(1.,0.,0.,1.) : vec4(0.,0.,1.,1.);}\n"
+            "if (all(equal(iResolution.xy, vec2(321.,181.))) && iFrameRate == 12.) "
+            "c = vec4(0.,0.,1.,1.); "
+            "else c = iFrameRate == 30. ? vec4(1.,0.,0.,1.) : vec4(1.,1.,0.,1.);}\n"
         )
         argv = [
             companion, "--launch-screensaver", "--renderer", args.renderer.resolve(strict=True),
@@ -49,6 +66,13 @@ def native(args, companion):
         with d.process("selected", *argv, extra=extra):
             until("selected shader at 30 FPS paints both displays", lambda: pixels((255, 0, 0)))
         assert snapshot.read_bytes() == before and list(profile.iterdir()) == [snapshot]
+        prefs = profile / "render-preferences.toml"
+        preferences(prefs)
+        os.setxattr(snapshot, SOURCE_KEY, KEY_A.encode())
+        with d.process("custom", *argv, extra=extra):
+            until("shader at 321x181 and 12 FPS paints both displays", lambda: pixels((0, 0, 255)))
+        assert snapshot.read_bytes() == before
+        prefs.unlink()
         snapshot.unlink()
         with d.process("fallback", *argv, extra=extra):
             until("bundled fallback paints both displays", lambda: pixels((0, 255, 0)))
@@ -135,6 +159,28 @@ def main():
         assert execute()["args"][2:-4] == default, "invalid attribute changed defaults"
         assert sorted(p.name for p in profile.iterdir()) == ["screensaver.glsl"]
         profile.chmod(0o700)
+
+        prefs = profile / "render-preferences.toml"
+        preferences(prefs)
+        os.setxattr(snapshot, SOURCE_KEY, KEY_A.encode())
+        assert execute()["args"][2:-4] == ["--resolution", "321x181", "--frame-rate", "12"]
+        next_.write_bytes(snapshot.read_bytes())
+        os.setxattr(next_, SOURCE_KEY, KEY_B.encode())
+        pinned = execute({"REPLACE": str(next_)})
+        assert pinned["args"][2:-4] == ["--resolution", "321x181", "--frame-rate", "12"]
+        assert execute()["args"][2:-4] == ["--resolution", "222x111", "--frame-rate", "24"]
+        os.setxattr(snapshot, SOURCE_KEY, KEY_A.encode())
+        old_inode = snapshot.stat().st_ino
+        preferences(prefs, fps=16)
+        assert execute()["args"][2:-4] == ["--resolution", "321x181", "--frame-rate", "16"]
+        assert snapshot.stat().st_ino == old_inode
+        preferences(prefs, policy="override")
+        assert execute()["args"][2:-4] == ["--resolution", "321x181", "--frame-rate", "24"]
+        prefs.write_text("malformed\n")
+        assert execute()["args"][2:-4] == default
+        assert prefs.read_text() == "malformed\n", "launcher rewrote malformed preferences"
+        print("PASS recommendation precedence, same-byte selection change, live defaults and corrupt-preferences fallback")
+
         snapshot.unlink()
         snapshot.symlink_to(root / "missing.glsl")
         execute(failure=True)

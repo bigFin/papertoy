@@ -10,6 +10,7 @@ mod lock_still;
 mod login;
 mod render_preferences;
 mod screensaver;
+mod screensaver_settings;
 mod session;
 mod settings;
 mod shader_preferences;
@@ -205,6 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .wallpaper()
                 .map(|w| w.policy)
                 .unwrap_or_default(),
+            screensaver_settings: render_preferences.screensaver().into(),
             render_preferences,
             login,
             session_endpoint: Some(session_endpoint),
@@ -216,6 +218,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             settings.send(controller::Action::LoginRestore);
         }
         settings.lock_export.sender = preview_enabled.then_some(export_tx);
+        settings
+            .lock_export
+            .load_size(settings.render_preferences.lock_still());
         // Ordinary Settings launches restore on the first window-ready event.
         settings
     })

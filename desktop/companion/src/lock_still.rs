@@ -12,6 +12,7 @@ use std::{
 const MAX_AXIS: u32 = 4096;
 const MAX_PIXELS: u32 = 4096 * 2160;
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SIZE: [u32; 2] = [1920, 1080];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Size {

@@ -13,7 +13,6 @@ use std::{
 };
 
 const FILENAME: &str = "lock-screen.png";
-pub const DEFAULT_SIZE: [u32; 2] = [1920, 1080];
 
 pub struct Request {
     source: PathBuf,
@@ -25,15 +24,21 @@ pub struct Export {
     pub size: TextEdit,
     pub sender: Option<SyncSender<Request>>,
     pub notice: String,
+    settings_notice: String,
+    saved_size: [u32; 2],
+    open: bool,
     pending: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Export {
     fn default() -> Self {
         Self {
-            size: TextEdit::new(format_size(DEFAULT_SIZE)),
+            size: TextEdit::new(format_size(lock_still::DEFAULT_SIZE)),
             sender: None,
             notice: String::new(),
+            settings_notice: String::new(),
+            saved_size: lock_still::DEFAULT_SIZE,
+            open: false,
             pending: None,
         }
     }
@@ -63,18 +68,18 @@ pub fn parse_size(text: &str) -> io::Result<lock_still::Size> {
 }
 
 impl Export {
+    pub fn load_size(&mut self, size: [u32; 2]) {
+        self.saved_size = size;
+        self.size = TextEdit::new(format_size(size));
+    }
+
     fn start(&mut self, source: PathBuf) {
         let Some(sender) = &self.sender else { return };
         if self.pending.is_some() {
             return;
         }
-        let size = match parse_size(&self.size.text) {
-            Ok(size) => size,
-            Err(err) => {
-                self.notice = err.to_string();
-                return;
-            }
-        };
+        let [width, height] = self.saved_size;
+        let size = lock_still::Size { width, height };
         let cancelled = Arc::new(AtomicBool::new(false));
         match sender.try_send(Request {
             source,
@@ -119,6 +124,23 @@ impl Export {
     }
 }
 
+fn save_size(s: &mut Settings) {
+    let size = match parse_size(&s.lock_export.size.text) {
+        Ok(size) => [size.width, size.height],
+        Err(error) => {
+            s.lock_export.settings_notice = error.to_string();
+            return;
+        }
+    };
+    s.lock_export.settings_notice = match s.render_preferences.save_lock_still(size) {
+        Ok(()) => {
+            s.lock_export.load_size(size);
+            "Lock-screen still size saved.".into()
+        }
+        Err(error) => error,
+    };
+}
+
 pub fn run(helper: &Path, profile: &Path, request: &Request) -> io::Result<PathBuf> {
     if request.cancelled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
@@ -138,17 +160,21 @@ pub fn run(helper: &Path, profile: &Path, request: &Request) -> io::Result<PathB
 }
 
 pub fn settings(s: &Settings, k: &Kit) -> El {
-    col()
-        .w_full()
-        .gap(6.)
+    let section = col().w_full().gap(6.).child(
+        Button::new("Lock screen")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut Settings| s.lock_export.open = !s.lock_export.open)
+            .build(k)
+            .key("lock-still-settings-section")
+            .press_on_return()
+            .expanded(s.lock_export.open),
+    );
+    if !s.lock_export.open {
+        return section;
+    }
+    section
         .child(
-            text("Lock screen")
-                .role("heading")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            text("Exports a still image only. PaperToy doesn’t run when you lock.")
+            text("Exports a still image only. Export never runs as part of locking.")
                 .wrap()
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
@@ -163,11 +189,29 @@ pub fn settings(s: &Settings, k: &Kit) -> El {
                 .key("lock-still-size"),
         )
         .child(
+            row().child(
+                Button::new("Save lock-screen size")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(save_size)
+                    .build(k)
+                    .key("save-lock-still-size")
+                    .press_on_return(),
+            ),
+        )
+        .child(
             text("Choose a shader in Library to export its still.")
                 .wrap()
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         )
+        .children((!s.lock_export.settings_notice.is_empty()).then(|| {
+            text(&s.lock_export.settings_notice)
+                .wrap()
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .live_region(LiveRegion::Polite)
+                .key("lock-still-size-status")
+        }))
 }
 
 pub fn library(s: &Settings, k: &Kit) -> El {

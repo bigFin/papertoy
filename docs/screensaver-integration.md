@@ -17,6 +17,14 @@ the original shader, or changing a preview does not replace this copy.
 An idle manager can also use a regular `.glsl` file directly. You don't need
 PaperToy Settings running for either setup.
 
+Save a shader's preferred render size and frame-rate cap in **Library**.
+Under **Settings → Screensaver**, choose whether to use those preferences or
+use only the Screensaver defaults. If you use shader preferences, any field
+the shader leaves blank falls back to its Screensaver default. Wallpaper has
+its own settings and applies independently. Changing a recommendation
+doesn't replace the saved shader bytes. Older selections and filesystems
+that can't keep the Library link still use the Screensaver defaults.
+
 ## Run it only while idle
 
 Try the command below from a terminal first so you can stop it with `Ctrl+C`.
@@ -60,8 +68,15 @@ wallpaper, changes display power, or locks or unlocks the session.
 
 ## Match the lock screen
 
-For a matching lock background, give the locker a still image from the shader
-using the locker's normal image setting. Prepare the image before locking and
-keep a fallback image; a failed or slow render must not delay locking.
-Showing a live animation **while locked** needs support in the locker. An
-ordinary PaperToy overlay cannot draw onto its lock surface.
+Save the still's resolution under **Settings → Lock screen**. Select a shader
+in **Library** and choose **Export lock-screen still**. The packaged app saves
+an opaque PNG as `lock-screen.png` in its profile directory and shows the
+path when it finishes. You can cancel a slow export or retry at a smaller
+size; a failed or cancelled export leaves the previous PNG in place.
+
+To use the PNG, point your locker to it using the locker's normal image
+setting. Export does not change the existing lock background, wallpaper, or
+screensaver. Keep a fallback image and never run the export during locking.
+A still has no frame-rate setting. Showing a live animation **while locked**
+needs support in the locker; a PaperToy overlay cannot draw on its lock
+surface.

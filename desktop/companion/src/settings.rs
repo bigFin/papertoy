@@ -108,6 +108,7 @@ pub struct Settings {
     pub(super) preview_notice: String,
     pub(super) screensaver_notice: String,
     pub(super) screensaver_pending: bool,
+    pub(super) screensaver_settings: crate::screensaver_settings::Draft,
     pub(super) lock_export: crate::lock_export::Export,
     pub(super) saved_shader_notice: String,
     pub(super) copy_request: Option<Arc<PathBuf>>,
@@ -1139,6 +1140,7 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
     };
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
+        .child(crate::screensaver_settings::view(s, k))
         .child(crate::lock_export::settings(s, k))
         .child(brightness)
         .child(section().child(heading("Audio")).child(audio_controls(s, k))

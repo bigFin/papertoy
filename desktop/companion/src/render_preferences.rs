@@ -71,9 +71,34 @@ pub fn parse(size: Option<&str>, rate: Option<&str>) -> Result<RenderPreferences
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Wallpaper {
+pub struct Mode {
     pub policy: Policy,
     pub defaults: RenderPreferences,
+}
+
+pub type Wallpaper = Mode;
+
+impl Mode {
+    pub const SCREENSAVER_DEFAULT: Self = Self {
+        policy: Policy::UseShader,
+        defaults: RenderPreferences {
+            resolution: None,
+            fps_cap: Some(30),
+        },
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LockStill {
+    resolution: [u32; 2],
+}
+
+impl LockStill {
+    fn validate(self) -> io::Result<()> {
+        let [width, height] = self.resolution;
+        crate::lock_still::Size { width, height }.validate()
+    }
 }
 
 const VERSION: u32 = 1;
@@ -87,6 +112,10 @@ struct Document {
     shaders: BTreeMap<String, RenderPreferences>,
     // Absent means the UI can still seed its defaults from a legacy launcher.
     wallpaper: Option<Wallpaper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screensaver: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock_still: Option<LockStill>,
 }
 
 impl Default for Document {
@@ -95,6 +124,8 @@ impl Default for Document {
             version: VERSION,
             shaders: BTreeMap::new(),
             wallpaper: None,
+            screensaver: None,
+            lock_still: None,
         }
     }
 }
@@ -150,6 +181,12 @@ fn read(path: &Path) -> io::Result<Document> {
     if let Some(wallpaper) = doc.wallpaper {
         wallpaper.defaults.validate().map_err(io::Error::other)?;
     }
+    if let Some(screensaver) = doc.screensaver {
+        screensaver.defaults.validate().map_err(io::Error::other)?;
+    }
+    if let Some(still) = doc.lock_still {
+        still.validate()?;
+    }
     Ok(doc)
 }
 
@@ -193,6 +230,16 @@ impl Store {
         self.prefs.wallpaper
     }
 
+    pub fn screensaver(&self) -> Mode {
+        self.prefs.screensaver.unwrap_or(Mode::SCREENSAVER_DEFAULT)
+    }
+
+    pub fn lock_still(&self) -> [u32; 2] {
+        self.prefs
+            .lock_still
+            .map_or(crate::lock_still::DEFAULT_SIZE, |prefs| prefs.resolution)
+    }
+
     pub fn save_recommendation(
         &mut self,
         path: &Path,
@@ -213,6 +260,17 @@ impl Store {
     pub fn save_wallpaper(&mut self, wallpaper: Wallpaper) -> Result<(), String> {
         wallpaper.defaults.validate()?;
         self.save(|doc| doc.wallpaper = Some(wallpaper))
+    }
+
+    pub fn save_screensaver(&mut self, mode: Mode) -> Result<(), String> {
+        mode.defaults.validate()?;
+        self.save(|doc| doc.screensaver = Some(mode))
+    }
+
+    pub fn save_lock_still(&mut self, resolution: [u32; 2]) -> Result<(), String> {
+        let prefs = LockStill { resolution };
+        prefs.validate().map_err(|err| err.to_string())?;
+        self.save(|doc| doc.lock_still = Some(prefs))
     }
 
     fn save(&mut self, edit: impl FnOnce(&mut Document)) -> Result<(), String> {
@@ -320,6 +378,38 @@ mod tests {
                 fps_cap: rate.fps_cap
             }
         );
+    }
+
+    #[test]
+    fn mode_defaults_survive_restart_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let mut store = Store::load(&dir);
+        assert_eq!(store.screensaver(), Mode::SCREENSAVER_DEFAULT);
+        assert_eq!(store.lock_still(), [1920, 1080]);
+        let wallpaper = Mode {
+            policy: Policy::UseShader,
+            defaults: RenderPreferences {
+                resolution: Some([640, 480]),
+                fps_cap: Some(20),
+            },
+        };
+        let screensaver = Mode {
+            policy: Policy::Override,
+            defaults: RenderPreferences {
+                resolution: Some([321, 181]),
+                fps_cap: Some(12),
+            },
+        };
+        store.save_wallpaper(wallpaper).unwrap();
+        store.save_screensaver(screensaver).unwrap();
+        store.save_lock_still([1280, 720]).unwrap();
+        assert!(store.save_lock_still([8192, 8192]).is_err());
+        let loaded = Store::load(&dir);
+        assert_eq!(loaded.wallpaper(), Some(wallpaper));
+        assert_eq!(loaded.screensaver(), screensaver);
+        assert_eq!(loaded.lock_still(), [1280, 720]);
+        assert!(!dir.join(papertoy_profile_store::PROFILE_FILENAME).exists());
     }
 
     #[test]

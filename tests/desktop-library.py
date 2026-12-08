@@ -206,18 +206,29 @@ def run(d, stack, args):
         def notice(phrase):
             return any(phrase in r['name'] for r in tree())
 
-        def set_size(value):
-            tab('Settings')
-            label = 'Lock-screen still width x height'
-            field = until('lock-screen size in Settings',
+        def set_field(label, value):
+            field = until(label + ' in Settings',
                           lambda: next((r for r in tree() if r['name'] == label), None))
             require(bus.call(ref[0], field['path'], 'org.a11y.atspi.Component', 'GrabFocus')[0],
-                    'lock-screen size did not focus')
-            until('lock-screen size is focused',
+                    label + ' did not focus')
+            until(label + ' is focused',
                   lambda: any(r['name'] == label and r['focused'] for r in tree()))
             d.run('wtype', '-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '--', value)
-            until('lock-screen size edited', lambda: any(
+            until(label + ' edited', lambda: any(
                 r['name'] == label and r.get('text') == value for r in tree()))
+
+        def set_size(value, valid):
+            tab('Settings')
+            label = 'Lock-screen still width x height'
+            if not any(r['name'] == label for r in tree()):
+                press('Lock screen')
+            set_field(label, value)
+            press('Save lock-screen size')
+            if valid:
+                until('lock-screen size saved', lambda: notice('Lock-screen still size saved.'))
+            else:
+                until('oversized export size rejected',
+                      lambda: notice('still export needs positive dimensions'))
             tab('Library')
 
         press('Magenta')
@@ -226,11 +237,26 @@ def run(d, stack, args):
         until('only wallpaper process', lambda: len(P['direct'](app.pid)) == 1)
         renderer, = P['direct'](app.pid)
         saved = profile.read_bytes()
-        set_size('4096x4096')
-        press('Export lock-screen still')
-        until('oversized export rejected', lambda: notice('still export needs positive dimensions'))
-        require(not png.exists(), 'invalid size produced an export')
-        set_size('321x181')
+        local = profile.with_name('render-preferences.toml')
+        tab('Settings')
+        press('Screensaver')
+        press('Use screensaver defaults only')
+        set_field('Screensaver width x height', '333x187')
+        set_field('Screensaver frames per second', '19')
+        press('Save screensaver defaults')
+        until('screensaver defaults saved', lambda: notice('Screensaver defaults saved.'))
+        require(tomllib.loads(local.read_text())['screensaver'] == dict(
+                    policy='override', defaults=dict(resolution=[333, 187], fps_cap=19)),
+                'screensaver defaults not saved separately')
+        press('Screensaver')
+        tab('Library')
+        set_size('4096x4096', valid=False)
+        require(not png.exists(), 'editing the lock-screen size produced an export')
+        set_size('321x181', valid=True)
+        modes = tomllib.loads(local.read_text())
+        require(modes['lock_still'] == dict(resolution=[321, 181])
+                and modes['screensaver']['defaults']['resolution'] == [333, 187],
+                'saving lock-screen size changed another mode')
         press('Export lock-screen still')
         until('completed PNG announced', lambda: notice('Exported') and png.is_file(), timeout=30)
         with Image.open(png) as image:
