@@ -4,6 +4,7 @@ use std::{
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -101,12 +102,12 @@ fn verdict(
     }
 }
 
-struct Reply {
-    status: std::process::ExitStatus,
-    full_input: bool,
+pub(crate) struct Reply {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) full_input: bool,
     diagnostics: Vec<u8>,
     last_discarded: Option<u8>,
-    stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
 }
 
 fn exchange(
@@ -114,6 +115,7 @@ fn exchange(
     mut source: &[u8],
     deadline: Instant,
     output_limit: usize,
+    cancelled: Option<&AtomicBool>,
 ) -> io::Result<Reply> {
     let mut input = child.stdin.take();
     let mut output = child.stderr.take().unwrap();
@@ -129,6 +131,12 @@ fn exchange(
     let mut eof = false;
     let mut buf = [0; 8192];
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "export cancelled",
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -226,11 +234,28 @@ fn run(
     mode: &str,
     output_limit: usize,
 ) -> io::Result<Reply> {
-    let deadline = Instant::now() + timeout;
+    run_job(
+        helper,
+        &[mode],
+        source,
+        Instant::now() + timeout,
+        output_limit,
+        None,
+    )
+}
+
+pub(crate) fn run_job(
+    helper: &Path,
+    args: &[&str],
+    source: &str,
+    deadline: Instant,
+    output_limit: usize,
+    cancelled: Option<&AtomicBool>,
+) -> io::Result<Reply> {
     // The packaged helper supplies a private namespace and pinned Mesa. These
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
     let mut child = Command::new(helper)
-        .arg(mode)
+        .args(args)
         .env_clear()
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
@@ -245,7 +270,13 @@ fn run(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
-    let result = exchange(&mut child, source.as_bytes(), deadline, output_limit);
+    let result = exchange(
+        &mut child,
+        source.as_bytes(),
+        deadline,
+        output_limit,
+        cancelled,
+    );
     if result.is_err() {
         // Own group, not the wallpaper process. The leader has not been reaped.
         unsafe {
@@ -413,7 +444,7 @@ mod tests {
                 unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) },
                 1..=65536
             ));
-            let r = exchange(&mut child, &source, Instant::now() + TIMEOUT, 0).unwrap();
+            let r = exchange(&mut child, &source, Instant::now() + TIMEOUT, 0, None).unwrap();
             let result = verdict(r.status, r.full_input, &r.diagnostics, r.last_discarded);
             assert!(
                 result.starts_with("Validation unavailable. compiler input incomplete"),

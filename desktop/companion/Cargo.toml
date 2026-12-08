@@ -12,6 +12,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "40eb4a
 papertoy-profile-store = { path = "../profile-store" }
 libc = "0.2"
 blake3 = "1"
+png = "0.18"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 toml = "1"

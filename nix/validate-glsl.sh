@@ -1,11 +1,16 @@
 #!@shell@
-# Private validation and preview helper, not the wallpaper launcher.
+# Private validation, preview and still export helper, not the wallpaper launcher.
 # No desktop sockets, network, audio devices, user library, or profile.
 set -eu
-[ "$#" = 1 ] || exit 3
+[ "$#" -ge 1 ] || exit 3
 mode=$1
+command=(@renderer@ "$mode")
 case "$mode" in
-  --validate-glsl|--preview-glsl|--preview-live-glsl|--preview-live-auto-glsl|--format-glsl) ;;
+  --validate-glsl|--preview-glsl|--preview-live-glsl|--preview-live-auto-glsl|--format-glsl)
+    [ "$#" = 1 ] || exit 3 ;;
+  --export-still-glsl)
+    [ "$#" = 3 ] || exit 3
+    command+=("$2" "$3") ;;
   *) exit 3 ;;
 esac
 device=
@@ -40,10 +45,10 @@ fi
 if [ "$mode" != --preview-live-gpu-glsl ]; then
   set -- --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe
 fi
-command=(@renderer@ "$mode")
-if [ "$mode" = --format-glsl ]; then
-  command=(@formatter@ --format /proc/self/fd/0)
-fi
+case "$mode" in
+  --preview-live-glsl|--preview-live-gpu-glsl) command=(@renderer@ "$mode") ;;
+  --format-glsl) command=(@formatter@ --format /proc/self/fd/0) ;;
+esac
 exec @bwrap@ --die-with-parent --new-session --unshare-all --clearenv \
   --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --dir /run \
   --chdir / --setenv HOME /tmp --setenv TMPDIR /tmp \

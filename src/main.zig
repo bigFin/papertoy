@@ -1793,6 +1793,10 @@ test "a list allocation failure consumes only this output global's attempt" {
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
     // A separate, exact invocation, before managed pipes, audio or Wayland.
+    if (std.os.argv.len > 1 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), "--export-still-glsl")) {
+        if (std.os.argv.len != 4) return 3;
+        return @import("validator.zig").runStill(std.mem.span(std.os.argv[2]), std.mem.span(std.os.argv[3]));
+    }
     if (std.os.argv.len == 2) {
         const arg = std.mem.span(std.os.argv[1]);
         if (std.mem.eql(u8, arg, "--validate-glsl")) return @import("validator.zig").run(.validate);

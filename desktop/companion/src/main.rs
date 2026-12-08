@@ -5,6 +5,9 @@ mod displays;
 mod editor;
 mod folders;
 mod live_preview;
+// The explicit export has no UI caller yet.
+#[allow(dead_code)]
+mod lock_still;
 mod login;
 mod screensaver;
 mod session;

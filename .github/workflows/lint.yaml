@@ -39,6 +39,7 @@ jobs:
           desktop=$(nix build --no-link --print-out-paths .#desktop)
           "$desktop/bin/papertoy-desktop" --help | grep -F -- --profile-dir
           python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+          python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
 
   wayland-reconnect:
     runs-on: ubuntu-latest

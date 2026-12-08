@@ -66,13 +66,24 @@ authentication.
 ```sh
 desktop=$(nix build --no-link --print-out-paths .#desktop)
 python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
+python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
 python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" ./preview-trace
 ```
 
-The first check verifies the packaged helper's exact still frame, fixed time,
-silent audio uniforms, and GLSL formatter. The second uses `strace` to verify
-that still preview and validation do not connect to desktop services or open
-audio or GPU devices.
+The preview check verifies the packaged helper's exact still frame, fixed
+time, silent audio uniforms, and GLSL formatter. The lock still check renders
+explicit landscape, portrait, and 4K frames without a playback rate. The
+isolation check uses `strace` to verify that preview, validation, and lock
+still rendering do not connect to desktop services or open audio or GPU devices.
+To exercise the Rust PNG export against the actual packaged helper, run the
+following from a companion build environment:
+
+```sh
+PAPERTOY_TEST_STILL_HELPER="$desktop/libexec/validate-glsl" \
+  cargo test --locked --manifest-path desktop/companion/Cargo.toml \
+  lock_still::tests::packaged_helper_to_png -- --ignored
+```
+
 The private desktop fixture `desktop-library.py --case preview` additionally
 checks that preview leaves the existing wallpaper process and saved profile
 unchanged. `--case live` verifies animation, selection changes, and preview
