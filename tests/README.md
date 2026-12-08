@@ -104,3 +104,12 @@ arguments to verify the **Use as screensaver** action with a private
 `--profile-dir`. It checks that selection, editing, and Apply do not write
 the snapshot, that a dirty editor blocks the action, and that replacement
 preserves both existing readers and the running wallpaper.
+
+Use `desktop-lifecycle.py --case quiet` with the actual `--package` plus its
+matching companion, renderer, and driver arguments. It starts managed
+wallpaper, playback capture, and a packaged overlay in a private session,
+then turns on Quiet mode through the tray. It checks that those processes
+stop, another idle launch skips rendering, and a new background session
+honors Quiet mode without changing the saved wallpaper. It turns Quiet mode
+off from Settings and checks that audio is still idle until Apply. A separate
+renderer keeps running throughout. This is not a monitor-power test.

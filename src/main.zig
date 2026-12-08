@@ -1926,6 +1926,14 @@ pub fn main() !u8 {
 
     // TODO: Investigate all try uses below and make them return a user-friendly error.
 
+    // Only the packaged launcher supplies this absolute profile path. Check
+    // again here to close the launch/exec gap before opening Wayland or GL.
+    const quiet_profile = if (claim_overlay) std.posix.getenv("PAPERTOY_SCREENSAVER_PROFILE") else null;
+    if (quiet_profile) |path| {
+        if (quietStopsScreensaver(path)) return 0;
+    }
+    var next_quiet_check_ns: u64 = 0;
+
     var handoff = if (is_managed or claim_overlay) screensaver.Session.beforeConnect() else null;
     defer if (handoff) |session| session.close();
     const display = try wl.Display.connect(null);
@@ -2169,6 +2177,15 @@ pub fn main() !u8 {
         const dispatched = display.dispatchPending();
         if (dispatched != .SUCCESS) return error.DispatchFailed;
 
+        if (quiet_profile) |path| {
+            const now = try std.time.Instant.now();
+            const now_ns = now.since(std.mem.zeroes(std.time.Instant));
+            if (now_ns >= next_quiet_check_ns) {
+                if (quietStopsScreensaver(path)) return 0;
+                next_quiet_check_ns = now_ns + screensaver.recheck_ms * std.time.ns_per_ms;
+            }
+        }
+
         if (is_managed) {
             if (all_displays and registry_listener.missed_output) return error.ManagedOutputBindFailed;
             if (group.lost(&registry_listener)) return managed.lostOutput();
@@ -2249,7 +2266,8 @@ pub fn main() !u8 {
             i += 1;
         }
 
-        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or (claim_overlay and handoff != null));
+        const watch_overlay = quiet_profile != null or (claim_overlay and handoff != null);
+        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay);
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
@@ -2277,9 +2295,9 @@ pub fn main() !u8 {
                     try managed.reply(req.id, status);
                 },
             };
-        } else if (claim_overlay and handoff != null) {
+        } else if (watch_overlay) {
             // Read and flush Wayland even during capped waits; close/removal
-            // must retire an overlay's claim without waiting for animation.
+            // and Quiet must retire an overlay without waiting for animation.
             _ = try waitForEvents(display, timeout, null);
         } else if (!rendered) {
             // If nothing was rendered, wait for events or the next capped frame time.
@@ -2298,6 +2316,24 @@ pub fn main() !u8 {
     }
 
     return 0;
+}
+
+fn quietStopsScreensaver(path: [:0]const u8) bool {
+    if (!std.fs.path.isAbsolute(path)) return true;
+    // Reopen the configured directory so a fallback launched before the first
+    // profile was created can still see Quiet. Don't follow a symlink in
+    // place of the profile directory or marker; a marker symlink blocks too.
+    const dir = std.posix.openZ(path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+    }, 0) catch |err| return err != error.FileNotFound;
+    defer std.posix.close(dir);
+    const info = std.posix.fstat(dir) catch return true;
+    if (info.uid != std.posix.geteuid() or info.mode & 0o077 != 0) return true;
+    _ = std.posix.fstatatZ(dir, "quiet-mode", std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return err != error.FileNotFound;
+    return true;
 }
 
 fn frameTimeout(rendered: bool, sleep_ns: ?u64, bounded: bool) i32 {

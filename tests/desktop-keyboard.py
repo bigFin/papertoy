@@ -49,6 +49,7 @@ SETTINGS_ORDER = [
     "Off",
     "System playback",
     "Enable login restore",
+    "Turn on Quiet mode",
     "Apply wallpaper",
     "Hide settings",
     "Quit Papertoy Desktop",

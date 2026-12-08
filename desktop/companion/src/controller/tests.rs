@@ -11,6 +11,152 @@ fn seed(target: &str) -> String {
     )
 }
 
+fn quiet_fixture(root: &Path) -> Controller {
+    let bin = root.join("renderer");
+    fs::write(&bin, include_str!("mock_renderer.py")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    Controller::new(bin, root.into(), root.join("config"), Default::default())
+}
+
+#[test]
+fn quiet_persists_without_a_confirmed_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    assert!(!c.dir.exists() && c.quiet() == Quiet::Off);
+    assert!(c.work(Job(1, Action::SetQuiet(true))).is_ok());
+    assert!(crate::quiet::enabled(&c.dir).unwrap());
+    assert!(!c.dir.join(store::PROFILE_FILENAME).exists());
+    drop(c);
+
+    let mut c = quiet_fixture(root);
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(c.work(Job(1, Action::LoginRestore)).is_ok());
+    assert!(c.work(Job(2, Action::SetQuiet(false))).is_ok());
+    assert!(!crate::quiet::enabled(&c.dir).unwrap());
+    assert!(!c.dir.join(store::PROFILE_FILENAME).exists() && !root.join("pid").exists());
+}
+
+#[test]
+fn quiet_saves_before_teardown_and_exit_requires_explicit_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let c = quiet_fixture(root);
+    let dir = c.dir.clone();
+    private_dir(&dir).unwrap();
+    let disk = dir.join(store::PROFILE_FILENAME);
+    let saved = seed("'test-output'") + "audio = 'system-playback'\nrecipe = 'soft-glow'\n";
+    fs::write(&disk, &saved).unwrap();
+    let (jobs, incoming) = mpsc::channel();
+    let (reports, responses) = mpsc::channel();
+    let worker = std::thread::spawn(move || c.run(incoming, |r| reports.send(r).unwrap()));
+    let step = |id, action| {
+        jobs.send(Job(id, action)).unwrap();
+        responses.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    assert!(step(1, Action::Restore).playback == Playback::Running);
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    let process = Path::new("/proc").join(&pid);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let fail = step(2, Action::SetQuiet(true));
+    assert!(fail.text.starts_with("Could not save Quiet mode:"));
+    assert!(fail.quiet == Quiet::Off && fail.playback == Playback::Running && process.exists());
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let on = step(3, Action::SetQuiet(true));
+    assert!(on.quiet == Quiet::On && on.playback == Playback::Paused && !on.retry);
+    assert!(crate::quiet::enabled(&dir).unwrap() && !process.exists());
+    assert!(step(4, Action::Resume).text.starts_with("Turn off Quiet"));
+    let off = step(5, Action::SetQuiet(false));
+    assert!(off.quiet == Quiet::Off && off.playback == Playback::Paused);
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert!(step(6, Action::Resume).playback == Playback::Running);
+    assert_ne!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
+fn quiet_restart_loads_draft_and_clears_parked_retry_instead_of_replaying_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut c = quiet_fixture(root);
+    private_dir(&c.dir).unwrap();
+    let saved = seed("{policy = 'all'}") + "brightness = 27\n";
+    let disk = c.dir.join(store::PROFILE_FILENAME);
+    fs::write(&disk, &saved).unwrap();
+    fs::write(root.join("absent"), "").unwrap();
+    let shader = root.join("new.glsl");
+    fs::write(&shader, "new source").unwrap();
+    let apply = || {
+        Action::Apply(
+            ShaderSource::Library(shader.clone()),
+            DisplayTarget::All,
+            Default::default(),
+            AudioMode::Off,
+            AudioRecipe::ShaderOnly,
+            Default::default(),
+            100,
+        )
+    };
+    c.work(Job(1, Action::LoadDraft)).unwrap();
+    assert!(c.work(Job(2, apply())).unwrap().contains("Waiting"));
+    assert!(c.waiting.is_some() && c.retry);
+    c.work(Job(3, Action::SetQuiet(true))).unwrap();
+    assert!(c.waiting.is_none() && !c.retry);
+    fs::remove_file(root.join("absent")).unwrap();
+    let pid = fs::read_to_string(root.join("pid")).unwrap();
+    for action in [apply(), Action::Resume, Action::Retry] {
+        assert!(
+            c.work(Job(4, action))
+                .unwrap_err()
+                .starts_with("Turn off Quiet")
+        );
+    }
+    drop(c);
+
+    for startup in [Action::Restore, Action::LoginRestore, Action::LoadDraft] {
+        let mut c = quiet_fixture(root);
+        assert_eq!(c.quiet(), Quiet::On);
+        c.work(Job(1, startup)).unwrap();
+        assert_eq!(
+            c.restored.take().unwrap().5,
+            Path::new("/missing/seed.glsl")
+        );
+        assert_eq!(c.restored_brightness, Some(27));
+        assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    }
+    let mut c = quiet_fixture(root);
+    c.work(Job(1, Action::Restore)).unwrap();
+    c.work(Job(2, Action::SetQuiet(false))).unwrap();
+    c.work(Job(3, Action::Retry)).unwrap();
+    assert_eq!(fs::read_to_string(root.join("pid")).unwrap(), pid);
+    assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+    assert!(c.work(Job(4, apply())).unwrap().contains("Confirmed new"));
+}
+
+#[test]
+fn quiet_failed_removal_stays_on_until_repaired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = quiet_fixture(tmp.path());
+    c.work(Job(1, Action::SetQuiet(true))).unwrap();
+    let marker = c.dir.join(crate::quiet::FILENAME);
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(
+        c.work(Job(2, Action::SetQuiet(false)))
+            .unwrap_err()
+            .starts_with("Could not save Quiet mode:")
+    );
+    assert_eq!(c.quiet(), Quiet::On);
+    assert!(c.work(Job(3, Action::Resume)).is_err());
+    fs::remove_dir(&marker).unwrap();
+    c.work(Job(4, Action::SetQuiet(false))).unwrap();
+    assert_eq!(c.quiet(), Quiet::Off);
+    assert!(c.renderer.is_none());
+}
+
 #[test]
 fn screensaver_is_explicit_and_does_not_change_wallpaper_state() {
     let temp = tempfile::tempdir().unwrap();

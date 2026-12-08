@@ -1,5 +1,5 @@
 //! Linux SNI: send portable symbolic-style pixels directly to the panel.
-use crate::controller::{Action, Playback};
+use crate::controller::{Action, Playback, Quiet};
 use crate::settings::Settings;
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
@@ -10,24 +10,26 @@ pub fn raise(app: &AppHandle<Settings>, token: Option<String>) {
         app.open();
     }
 }
-pub fn menu(playback: Playback, pending: bool) -> Vec<TrayItem> {
+pub fn menu(playback: Playback, quiet: Quiet, pending: bool) -> Vec<TrayItem> {
     let mut items = vec![TrayItem::action("open", "Open settings")];
     match playback {
         Playback::Running => {
             items.push(TrayItem::action("pause", "Pause wallpaper").enabled(!pending))
         }
-        Playback::Paused => {
-            items.push(TrayItem::action("resume", "Resume wallpaper").enabled(!pending))
-        }
+        Playback::Paused => items.push(
+            TrayItem::action("resume", "Resume wallpaper")
+                .enabled(!pending && !quiet.blocks_playback()),
+        ),
         Playback::Idle => (),
     }
     items.extend([
+        TrayItem::action("quiet", quiet.toggle_label()).enabled(!pending),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Papertoy Desktop"),
     ]);
     items
 }
-pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
+pub fn create(app: AppHandle<Settings>, quiet: Quiet) -> Option<Tray> {
     let pixmap = rune::image::png_rgba8(include_bytes!("art/papertoy-tray.png"))
         .inspect_err(|e| eprintln!("Papertoy tray icon unavailable: {e}"))
         .ok()?;
@@ -39,8 +41,8 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
     // Some hosts (including Quickshell) prefer any nonempty IconName, even
     // when the application-specific name is missing from their icon theme.
     // The transparent pixels also let panels such as Sitka recolor the dots.
-    .tooltip("Papertoy: Idle — no renderer started.")
-    .menu(menu(Playback::Idle, false));
+    .tooltip(format!("Papertoy: {}", quiet.status()))
+    .menu(menu(Playback::Idle, quiet, true));
     Tray::new(spec, move |evt| match evt {
         TrayEvent::Activate { token } => raise(&app, token),
         TrayEvent::Menu(id) if id == "open" => raise(&app, None),
@@ -54,6 +56,7 @@ pub fn create(app: AppHandle<Settings>) -> Option<Tray> {
                 s.send(Action::Resume)
             }
         }),
+        TrayEvent::Menu(id) if id == "quiet" => app.update(|s, _| s.toggle_quiet()),
         TrayEvent::Menu(id) if id == "quit" => {
             let window = app.clone();
             app.update(move |s, tx| {
@@ -79,11 +82,20 @@ mod tests {
             (Playback::Running, "pause", "Pause wallpaper"),
             (Playback::Paused, "resume", "Resume wallpaper"),
         ] {
-            assert!(menu(playback, false).contains(&TrayItem::action(id, label)));
-            let pending = menu(playback, true);
+            assert!(menu(playback, Quiet::Off, false).contains(&TrayItem::action(id, label)));
+            let pending = menu(playback, Quiet::Off, true);
             assert!(pending.contains(&TrayItem::action(id, label).enabled(false)));
             assert!(pending.contains(&TrayItem::action("quit", "Quit Papertoy Desktop")));
         }
+    }
+
+    #[test]
+    fn quiet_toggle_does_not_offer_resume_until_quiet_is_off() {
+        let menu_on = menu(Playback::Paused, Quiet::On, false);
+        assert!(menu_on.contains(&TrayItem::action("quiet", "Turn off Quiet mode")));
+        assert!(menu_on.contains(&TrayItem::action("resume", "Resume wallpaper").enabled(false)));
+        let pending = menu(Playback::Idle, Quiet::Off, true);
+        assert!(pending.contains(&TrayItem::action("quiet", "Turn on Quiet mode").enabled(false)));
     }
 
     #[test]

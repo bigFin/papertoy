@@ -1,8 +1,8 @@
 use crate::catalog::{Command, Listing};
-use crate::controller::{Action, Job, Playback, Report, ShaderSource, name};
+use crate::controller::{Action, Job, Playback, Quiet, Report, ShaderSource, name};
 use crate::live_preview::{Document, Generation};
 use crate::render_preferences::{Policy, Store, Wallpaper};
-use crate::validator::{self, Request};
+use crate::validator::{self, Request, StillPreview};
 use papertoy_profile_store::{AudioMode, AudioRecipe, DisplayTarget};
 use rune::tok::{space, type_};
 use rune::{Cx, El, LiveRegion, ScrollSpec, Tx, col, row, text};
@@ -102,8 +102,9 @@ pub struct Settings {
     pub(super) live_generation: Option<Arc<Generation>>,
     pub(super) still_only: bool,
     pub(super) window_open: bool,
-    pub(super) preview_request: Option<Arc<PathBuf>>,
-    pub(super) still_attempt: Option<Arc<PathBuf>>,
+    pub(super) preview_request: Option<Arc<StillPreview>>,
+    pub(super) still_attempt: Option<Arc<StillPreview>>,
+    pub(super) preview_needs_choice: bool,
     pub(super) preview_image: Option<rune::Pixels>,
     pub(super) preview_notice: String,
     pub(super) screensaver_notice: String,
@@ -147,6 +148,8 @@ pub struct Settings {
     pub generation: u64,
     pub retry: bool,
     pub playback: Playback,
+    pub quiet: Quiet,
+    pub(super) quiet_starting: bool,
     pub login: crate::login::Login,
     pub login_notice: String,
 }
@@ -238,7 +241,22 @@ impl Settings {
         self.confirmed_shader = None;
         self.editor = Default::default();
         self.sync_editor(false);
+        self.request_preview();
+    }
+    fn request_preview(&mut self) {
+        if !self.quiet.blocks_playback() && !self.quiet_starting {
+            self.preview_needs_choice = false;
+        }
         self.sync_live_preview();
+    }
+    fn suspend_previews(&mut self) {
+        if let Some(request) = &self.preview_request {
+            request.cancel();
+        }
+        self.reset_preview();
+    }
+    fn previews_suppressed(&self) -> bool {
+        self.quiet.blocks_playback() || self.quiet_starting || self.preview_needs_choice
     }
     pub fn sync_live_preview(&mut self) {
         let target = if !self.still_only && self.preview_visible() {
@@ -314,7 +332,10 @@ impl Settings {
         }
     }
     fn preview_visible(&self) -> bool {
-        self.window_open && self.page == Page::Library && !self.folders.open
+        !self.previews_suppressed()
+            && self.window_open
+            && self.page == Page::Library
+            && !self.folders.open
     }
     pub(super) fn sync_still_preview(&mut self) {
         let target = ((self.still_only || self.live_preview.is_none())
@@ -322,7 +343,7 @@ impl Settings {
             && self.preview_visible())
         .then(|| self.available().cloned())
         .flatten();
-        if self.still_attempt.as_deref() != target.as_ref() {
+        if self.still_attempt.as_deref().map(StillPreview::as_path) != target.as_deref() {
             self.still_attempt = None;
             self.preview_image = None;
             self.preview_notice.clear();
@@ -330,32 +351,37 @@ impl Settings {
         if self.still_attempt.is_some() || self.preview_request.is_some() {
             return;
         }
-        let Some(path) = target.map(Arc::new) else {
+        let Some(request) = target.map(|path| Arc::new(StillPreview::new(path))) else {
             return;
         };
         if self
             .validator
             .as_ref()
-            .is_some_and(|worker| worker.try_send(Request::Preview(path.clone())).is_ok())
+            .is_some_and(|worker| worker.try_send(Request::Preview(request.clone())).is_ok())
         {
-            self.preview_request = Some(path.clone());
-            self.still_attempt = Some(path);
+            self.preview_request = Some(request.clone());
+            self.still_attempt = Some(request);
             self.preview_notice = "Rendering a silent preview…".into();
         }
     }
-    pub fn preview_finished(&mut self, path: Arc<PathBuf>, result: Result<Vec<u8>, String>) {
+    pub fn preview_finished(
+        &mut self,
+        request: Arc<StillPreview>,
+        result: Result<Vec<u8>, String>,
+    ) {
         if !self
             .preview_request
             .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &path))
+            .is_some_and(|active| Arc::ptr_eq(active, &request))
         {
             return;
         }
         self.preview_request = None;
-        if !self
-            .still_attempt
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &path))
+        if request.cancelled()
+            || !self
+                .still_attempt
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &request))
         {
             self.sync_still_preview();
             return;
@@ -386,14 +412,45 @@ impl Settings {
     fn set_status(&mut self, kind: StatusKind, value: String) {
         self.status_kind = kind;
         eprintln!("Papertoy: {value}");
-        if let Some(tray) = &self.tray {
-            tray.set_tooltip(format!("Papertoy: {value}"));
-            tray.set_menu(crate::tray::menu(self.playback, kind.pending()));
-        }
         self.status = value;
+        self.refresh_tray();
+    }
+    pub fn refresh_tray(&self) {
+        if let Some(tray) = &self.tray {
+            let quiet = self.quiet.status();
+            let tooltip = if self.status.starts_with(quiet) {
+                format!("Papertoy: {}", self.status)
+            } else if self.status.is_empty() {
+                format!("Papertoy: {quiet}")
+            } else {
+                format!("Papertoy: {quiet} {}", self.status)
+            };
+            tray.set_tooltip(tooltip);
+            tray.set_menu(crate::tray::menu(
+                self.playback,
+                self.quiet,
+                self.quiet_toggle_disabled(),
+            ));
+        }
+    }
+    fn pending(&self) -> bool {
+        self.status_kind.pending() || self.screensaver_pending
+    }
+    fn quiet_toggle_disabled(&self) -> bool {
+        // A tray event can arrive before the first window-ready callback.
+        // Don't let it displace the transaction that loads the saved revision.
+        self.generation == 0 || self.pending()
+    }
+    pub fn toggle_quiet(&mut self) {
+        if !self.quiet_toggle_disabled() {
+            self.send(Action::SetQuiet(self.quiet != Quiet::On));
+        }
     }
     pub fn send(&mut self, action: Action) {
-        if self.status_kind.pending() || self.screensaver_pending {
+        if self.pending()
+            || (self.quiet.blocks_playback()
+                && matches!(action, Action::Apply(..) | Action::Resume | Action::Retry))
+        {
             return;
         }
         let Some(worker) = &self.worker else { return };
@@ -407,8 +464,11 @@ impl Settings {
         };
         let is_apply = matches!(action, Action::Apply(..));
         let is_screensaver = matches!(action, Action::UseAsScreensaver(_));
+        let starting_quiet = matches!(action, Action::SetQuiet(true));
         let message = match action {
             Action::LoadDraft => "Reading saved wallpaper…",
+            Action::SetQuiet(true) => "Turning on Quiet mode…",
+            Action::SetQuiet(false) => "Turning off Quiet mode…",
             Action::Retry => "Retrying…",
             _ => "Waiting for renderer…",
         };
@@ -429,7 +489,12 @@ impl Settings {
         if is_screensaver {
             self.screensaver_pending = true;
             self.screensaver_status("Saving screensaver…".into());
+            self.refresh_tray();
         } else {
+            if starting_quiet {
+                self.quiet_starting = true;
+                self.suspend_previews();
+            }
             self.generation = id;
             self.set_status(pending, message.into());
         }
@@ -438,6 +503,7 @@ impl Settings {
         if r.screensaver {
             if std::mem::take(&mut self.screensaver_pending) {
                 self.screensaver_status(r.text);
+                self.refresh_tray();
             }
             return;
         }
@@ -454,6 +520,12 @@ impl Settings {
         };
         self.retry = r.retry;
         self.playback = r.playback;
+        self.quiet_starting = false;
+        self.quiet = r.quiet;
+        if self.quiet.blocks_playback() {
+            self.preview_needs_choice = true;
+            self.suspend_previews();
+        }
         // Retry may finish a previously parked Apply. Acknowledge the edits
         // it actually saved, not any typing that happened while it waited.
         if let Some(edits) = r
@@ -525,7 +597,11 @@ impl Settings {
     }
     fn apply(&mut self, _: &mut Tx) {
         // Bootstrap must observe the saved revision before any draft is submitted.
-        if self.status_kind.pending() || self.generation == 0 || self.playback == Playback::Paused {
+        if self.pending()
+            || self.generation == 0
+            || self.quiet.blocks_playback()
+            || self.playback == Playback::Paused
+        {
             return;
         }
         if self.editor.open && self.editor.dirty() {
@@ -727,13 +803,18 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
     .controls(0, "library-page")
     .controls(1, "settings-page")
     .on_pick(|s: &mut Settings, index, _| {
+        let opening_library = index == 0 && s.page != Page::Library;
         s.page = if index == 0 {
             Page::Library
         } else {
             Page::Settings
         };
         s.sync_editor(false);
-        s.sync_live_preview();
+        if opening_library {
+            s.request_preview();
+        } else {
+            s.sync_live_preview();
+        }
     })
     .build(k)
     .key("main-tabs");
@@ -759,6 +840,7 @@ fn shell(s: &Settings, k: &Kit, gutter: f32, width: f32, height: f32) -> El {
         Playback::Idle => (),
     })
     .key("playback")
+    .disabled(s.playback == Playback::Paused && s.quiet.blocks_playback())
     .on_focus_change(|s: &mut Settings, focused, _| {
         s.playback_focused = focused;
         if !focused && s.status_kind == StatusKind::PlaybackResult {
@@ -831,10 +913,13 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             Button::new("Live preview")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
-                .pressed(!s.still_only)
+                .disabled(s.quiet.blocks_playback() || s.quiet_starting)
+                .pressed(!s.still_only && !s.previews_suppressed())
                 .on_press(|s: &mut Settings| {
-                    s.still_only = !s.still_only;
-                    s.sync_live_preview();
+                    if !s.quiet.blocks_playback() && !s.quiet_starting {
+                        s.still_only = !s.still_only && !s.preview_needs_choice;
+                        s.request_preview();
+                    }
                 })
                 .build(k)
                 .key("Live preview")
@@ -847,9 +932,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
         library = library.child(caption("Some folders are unavailable. Check Manage folders; the library will retry automatically."));
     }
     let bundled_preview = s.tidelines_still.as_ref().filter(|_| {
-        !s.live_generation
-            .as_ref()
-            .is_some_and(|generation| generation.document == Document::New)
+        !s.previews_suppressed()
+            && !s
+                .live_generation
+                .as_ref()
+                .is_some_and(|generation| generation.document == Document::New)
             && s.available()
                 .is_some_and(|path| s.listing.tidelines.contains(path))
     });
@@ -907,7 +994,11 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                 .aspect_ratio(16. / 9.)
                 .fill(k.c.bg_base)
                 .padding(space::S3)
-                .child(caption("Select a shader to preview it here.")),
+                .child(caption(if s.quiet.blocks_playback() || s.quiet_starting {
+                    "Automatic previews are stopped for Quiet mode."
+                } else {
+                    "Select a shader to preview it here."
+                })),
         )
     };
     if compact {
@@ -1108,14 +1199,17 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
             Button::new("Apply wallpaper")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Large)
-                .disabled(s.available().is_none() && s.confirmed_shader.is_none())
+                .disabled(
+                    s.quiet.blocks_playback()
+                        || (s.available().is_none() && s.confirmed_shader.is_none()),
+                )
                 .on_press_tx(Settings::apply)
                 .build(k)
                 .key("Apply wallpaper")
                 .press_on_return(),
         );
     }
-    if s.retry {
+    if s.retry && !s.quiet.blocks_playback() {
         actions = actions.child(button(k, "Retry", ButtonVariant::Neutral, |s, _| {
             s.send(Action::Retry)
         }));
@@ -1150,7 +1244,24 @@ pub fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     .font(k.ty.ui)
                     .color(k.c.text_base),
             )
-    };
+    }
+    .child(
+        Button::new(s.quiet.toggle_label())
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Large)
+            .disabled(s.quiet_toggle_disabled())
+            .on_press(Settings::toggle_quiet)
+            .build(k)
+            .key("quiet-mode")
+            .press_on_return(),
+    )
+    .child(caption(match s.quiet {
+        Quiet::On => "Quiet mode is on. Wallpaper playback and automatic previews are stopped.",
+        Quiet::Off => "Quiet mode is off. Turn it on to stop wallpaper and automatic previews.",
+        Quiet::Unavailable => {
+            "Quiet mode status is unavailable. Wallpaper and previews won’t start."
+        }
+    }));
     let options = col().grow(1.).min_w(0.).gap(space::S3).px(gutter).py(space::S3)
         .child(crate::displays::view(s, k))
         .child(crate::screensaver_settings::view(s, k))
@@ -1381,6 +1492,111 @@ mod tests {
             rx.try_recv(),
             Ok(Request::Preview(path)) if path.as_path() == std::path::Path::new("/A.glsl")
         ));
+    }
+
+    #[test]
+    fn early_tray_action_cannot_replace_the_saved_draft_bootstrap() {
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            worker: Some(worker),
+            ..Default::default()
+        };
+        s.toggle_quiet();
+        assert!(jobs.try_recv().is_err() && s.generation == 0);
+        s.send(Action::LoadDraft);
+        assert!(matches!(jobs.try_recv(), Ok(Job(1, Action::LoadDraft))));
+    }
+
+    #[test]
+    fn quiet_cancels_queued_still_and_off_does_not_request_a_replacement() {
+        let (validate, incoming) = std::sync::mpsc::sync_channel(1);
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            validator: Some(validate),
+            worker: Some(worker),
+            preview_enabled: true,
+            window_open: true,
+            generation: 1,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        s.toggle_quiet();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(2, Action::SetQuiet(true)))
+        ));
+        let Request::Preview(queued) = incoming.try_recv().unwrap() else {
+            panic!("expected a queued preview");
+        };
+        assert!(queued.cancelled());
+        s.toggle_quiet(); // An outstanding transaction also gates the tray callback.
+        assert!(jobs.try_recv().is_err());
+        s.report(Report {
+            id: 2,
+            quiet: Quiet::On,
+            ..Default::default()
+        });
+        assert!(s.previews_suppressed());
+        s.send(Action::Resume);
+        s.send(Action::Retry);
+        s.apply(&mut Tx::default());
+        assert!(jobs.try_recv().is_err());
+        s.toggle_quiet();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(3, Action::SetQuiet(false)))
+        ));
+        s.report(Report {
+            id: 3,
+            quiet: Quiet::Off,
+            ..Default::default()
+        });
+        s.preview_finished(queued, Err("late reply".into()));
+        s.sync_live_preview(); // Includes automatic editor and catalog updates.
+        assert!(incoming.try_recv().is_err() && !s.preview_notice.contains("late reply"));
+        s.choose_shader("/A.glsl".into());
+        assert!(
+            matches!(incoming.try_recv(), Ok(Request::Preview(request)) if !request.cancelled())
+        );
+    }
+
+    #[test]
+    fn quiet_cancels_live_generation_but_failed_save_can_preview_again() {
+        let (live, _wake) = crate::live_preview::Control::channel();
+        let (worker, jobs) = std::sync::mpsc::sync_channel(1);
+        let mut s = Settings {
+            live_preview: Some(live),
+            worker: Some(worker),
+            window_open: true,
+            generation: 1,
+            ..Default::default()
+        };
+        s.refresh(Arc::new(Listing {
+            files: vec!["/A.glsl".into()],
+            ..Default::default()
+        }));
+        let old = s.live_generation.clone().unwrap();
+        s.toggle_quiet();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job(2, Action::SetQuiet(true)))
+        ));
+        assert!(s.live_generation.is_none());
+        s.sync_live_preview();
+        assert!(s.live_generation.is_none());
+        assert!(!s.live_frame(old.clone(), Err("obsolete".into())));
+
+        s.report(Report {
+            id: 2,
+            text: "Could not save Quiet mode: fixture fault.".into(),
+            ..Default::default()
+        });
+        assert_eq!(s.quiet, Quiet::Off);
+        assert!(s.status.starts_with("Could not save Quiet mode:"));
+        assert!(!Arc::ptr_eq(&old, s.live_generation.as_ref().unwrap()));
     }
 
     #[test]

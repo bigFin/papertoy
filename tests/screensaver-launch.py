@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check headless screensaver launch without a tray, compositor, or real profile."""
+"""Check headless screensaver launch, optionally with a private Wayland renderer."""
 
 import argparse
 import contextlib
@@ -7,13 +7,17 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
+import socket
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 SOURCE_KEY = "user.papertoy.library-path-v1"
 KEY_A = "/library/A/Same.glsl"
 KEY_B = "/library/B/Same.glsl"
+QUIET = "quiet-mode"
 
 
 def preferences(path, *, policy="use-shader", fps=12):
@@ -34,6 +38,9 @@ def native(args, companion):
     Desktop, until = fixture["Desktop"], fixture["until"]
     args.evidence.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="pt-") as tmp, contextlib.ExitStack() as stack:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(sig, fixture["smoke"]["interrupt"])
+            stack.callback(signal.signal, sig, previous)
         d = Desktop(Path(tmp), args.evidence.resolve(), args)
         fixture["start_sway"](d, stack)
         fallback = d.root / "fallback.glsl"
@@ -58,9 +65,22 @@ def native(args, companion):
         if "LD_LIBRARY_PATH" in os.environ:
             extra["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
 
+        def center_pixels():
+            return tuple(fixture["center"](d, output) for output in ("HEADLESS-1", "HEADLESS-2"))
+
         def pixels(rgb):
-            return all(fixture["center"](d, output) == rgb
-                       for output in ("HEADLESS-1", "HEADLESS-2"))
+            return center_pixels() == (rgb, rgb)
+
+        def require_quiet_exit(proc, marker):
+            assert proc.poll() is None, "screensaver exited before Quiet was enabled"
+            start = time.monotonic()
+            marker.touch(exist_ok=False, mode=0o600)
+            assert proc.wait(timeout=0.5) == 0, "Quiet did not cause a clean exit"
+            elapsed = time.monotonic() - start
+            assert elapsed <= 0.5, f"Quiet took {elapsed:.3f}s to stop the screensaver"
+            return elapsed
+
+        bare = center_pixels()
 
         before = snapshot.read_bytes()
         with d.process("selected", *argv, extra=extra):
@@ -71,13 +91,72 @@ def native(args, companion):
         os.setxattr(snapshot, SOURCE_KEY, KEY_A.encode())
         with d.process("custom", *argv, extra=extra):
             until("shader at 321x181 and 12 FPS paints both displays", lambda: pixels((0, 0, 255)))
-        assert snapshot.read_bytes() == before
+        # Release both overlays without waiting for a slow configured frame.
+        preferences(prefs, fps=1)
+        quiet = profile / QUIET
+        preserved = {p.name: (p.stat().st_ino, p.read_bytes(), os.listxattr(p))
+                     for p in profile.iterdir()}
+        with d.process("quiet-active", *argv, extra=extra, service=False) as proc:
+            until("slow screensaver covers both displays", lambda: pixels((255, 255, 0)))
+            start = time.monotonic()
+            elapsed = require_quiet_exit(proc, quiet)
+            until("Quiet releases both overlays", lambda: center_pixels() == bare, timeout=0.5)
+            cleared = time.monotonic() - start
+            assert cleared <= 0.5, f"both outputs took {cleared:.3f}s to clear"
+        print(f"PASS active screensaver exited in {elapsed:.3f}s; both outputs cleared in {cleared:.3f}s")
+        with d.process("quiet-skip", *argv, extra={**extra, "WAYLAND_DEBUG": "client"},
+                       service=False) as proc:
+            assert proc.wait(timeout=2) == 0
+        assert not (d.logs / "quiet-skip.log").read_bytes(), "quiet launch contacted Wayland"
+        # A direct invocation has no profile association, even if it opts in
+        # to the independent screensaver/wallpaper handoff.
+        with d.process("standalone-screensaver", args.renderer.resolve(strict=True),
+                       "--screensaver", "--no-audio", "--output", "id=HEADLESS-1,layer=overlay",
+                       fallback, extra=extra):
+            until("standalone screensaver ignores the unrelated profile",
+                  lambda: fixture["center"](d, "HEADLESS-1") == (0, 255, 0))
+        with d.process("ordinary-overlay", args.renderer.resolve(strict=True),
+                       "--no-audio", "--output", "id=HEADLESS-1,layer=overlay", fallback,
+                       extra={**extra, "PAPERTOY_SCREENSAVER_PROFILE": str(profile)}):
+            until("ordinary overlay ignores the internal profile hint",
+                  lambda: fixture["center"](d, "HEADLESS-1") == (0, 255, 0))
+        quiet.unlink()
+        with d.process("quiet-resumed", *argv, extra=extra):
+            until("the next launch uses the unchanged saved mode", lambda: pixels((255, 255, 0)))
+        assert {p.name: (p.stat().st_ino, p.read_bytes(), os.listxattr(p))
+                for p in profile.iterdir()} == preserved
+        assert os.getxattr(snapshot, SOURCE_KEY) == KEY_A.encode()
         prefs.unlink()
         snapshot.unlink()
         with d.process("fallback", *argv, extra=extra):
             until("bundled fallback paints both displays", lambda: pixels((0, 255, 0)))
-        assert not list(profile.iterdir())
-        print("PASS real renderer paints selected and fallback shaders on both displays")
+        until("ordinary fallback clears", lambda: center_pixels() == bare)
+        profile.rmdir()
+
+        # With an inherited Wayland FD the optional handoff is intentionally
+        # off. Pause our isolated compositor so this live renderer cannot
+        # receive a frame callback (or any other Wayland event) after Quiet.
+        with socket.socket(socket.AF_UNIX) as wl:
+            wl.connect(d.env["WAYLAND_DISPLAY"])
+            with d.process("quiet-late-profile", *argv,
+                           extra={**extra, "WAYLAND_SOCKET": str(wl.fileno())},
+                           pass_fds=(wl.fileno(),), service=False) as proc:
+                until("fallback covers both displays without a profile", lambda: pixels((0, 255, 0)))
+                assert not profile.exists()
+                compositor = d.children["sway"]
+                os.kill(compositor.pid, signal.SIGSTOP)
+                try:
+                    # Confirm the stop before publishing; no frame callback can
+                    # wake the renderer once the compositor is stopped.
+                    until("fixture compositor stopped", lambda: "State:\tT" in
+                          Path(f"/proc/{compositor.pid}/status").read_text())
+                    profile.mkdir(mode=0o700)
+                    elapsed = require_quiet_exit(proc, quiet)
+                finally:
+                    os.kill(compositor.pid, signal.SIGCONT)
+        until("fallback overlays are gone", lambda: center_pixels() == bare)
+        print(f"PASS absent-profile fallback exited in {elapsed:.3f}s with no Wayland events")
+        print("PASS selected and fallback rendering, quiet skip and saved-profile resume")
 
 
 def main():
@@ -105,7 +184,8 @@ def main():
             "    os.replace(os.environ['REPLACE'], os.environ['SNAPSHOT'])\n"
             "print(json.dumps(dict(args=sys.argv[1:-1], "
             "shader=pathlib.Path(sys.argv[-1]).read_text(), "
-            "fd=sys.argv[-1], managed=os.getenv('PAPERTOY_MANAGED'))))\n"
+            "fd=sys.argv[-1], managed=os.getenv('PAPERTOY_MANAGED'), "
+            "quiet_profile=os.getenv('PAPERTOY_SCREENSAVER_PROFILE'))))\n"
         )
         stub.chmod(0o700)
         home = root / "home"
@@ -136,6 +216,7 @@ def main():
             assert result.returncode == 0, result
             reply = json.loads(result.stdout)
             assert reply["managed"] is None and reply["fd"].startswith("/proc/self/fd/"), reply
+            assert reply["quiet_profile"] == str(profile), reply
             assert reply["args"][:2] == ["--screensaver", "--no-audio"], reply
             assert reply["args"][-4:] == [
                 "--output", "id=DP-7,layer=overlay", "--output", "id=DP-8,layer=overlay",
@@ -192,7 +273,31 @@ def main():
         snapshot.unlink()
         os.mkfifo(snapshot)
         execute(failure=True)
+        # Neither shader nor renderer can be used. A successful skip therefore
+        # proves presence is checked before shader selection and renderer exec.
+        fallback.unlink()
+        quiet = profile / QUIET
+        quiet.touch(mode=0o600)
+        stub.unlink()
+        skipped = sp.run(argv, env=env, capture_output=True, text=True, timeout=1)
+        assert skipped.returncode == 0 and not skipped.stdout and not skipped.stderr, skipped
+        profile.chmod(0o755)
+        execute(failure=True)
+        profile.chmod(0o700)
+        quiet.unlink()
+        quiet.symlink_to(root / "missing-marker-target")
+        skipped = sp.run(argv, env=env, capture_output=True, text=True, timeout=1)
+        assert skipped.returncode == 0 and not skipped.stdout and not skipped.stderr, skipped
+        assert quiet.is_symlink() and not (root / "missing-marker-target").exists()
+        quiet.unlink()
+        execute(failure=True)
+        alias = root / "profile-alias"
+        alias.symlink_to(profile, target_is_directory=True)
+        quiet.touch(mode=0o600)
+        argv[argv.index(profile)] = f"{alias}/."
+        execute(failure=True)
         assert not list(home.iterdir()), "headless launch touched HOME"
+        print("PASS quiet skip before source and renderer access; unsafe profiles still rejected")
         print("PASS legacy/default, descriptor pin across replacement, read-only profile, unsafe snapshot rejection")
     if args.renderer:
         native(args, companion)

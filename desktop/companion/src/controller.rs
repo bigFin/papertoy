@@ -28,6 +28,7 @@ pub enum Action {
     LoadDraft,
     Pause,
     Resume,
+    SetQuiet(bool),
     Apply(
         ShaderSource,
         DisplayTarget,
@@ -48,6 +49,32 @@ pub enum Playback {
     Running,
     Paused,
 }
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Quiet {
+    #[default]
+    Off,
+    On,
+    Unavailable,
+}
+impl Quiet {
+    pub fn blocks_playback(self) -> bool {
+        self != Self::Off
+    }
+    pub fn toggle_label(self) -> &'static str {
+        if self == Self::On {
+            "Turn off Quiet mode"
+        } else {
+            "Turn on Quiet mode"
+        }
+    }
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Off => "Quiet mode is off.",
+            Self::On => "Quiet mode is on.",
+            Self::Unavailable => "Quiet mode status is unavailable.",
+        }
+    }
+}
 type RestoredDraft = (
     DisplayTarget,
     RenderPreferences,
@@ -67,6 +94,7 @@ pub struct Report {
     pub waiting_apply: Option<u64>,
     pub retry: bool,
     pub playback: Playback,
+    pub quiet: Quiet,
 }
 #[derive(Clone)]
 struct Candidate {
@@ -91,6 +119,7 @@ pub struct Controller {
     retry: bool,
     paused: bool,
     defer_restore: bool,
+    quiet: Quiet,
 }
 pub fn name(path: &Path) -> &str {
     path.file_stem()
@@ -182,6 +211,14 @@ fn save_screensaver(dir: &Path, source: &Path) -> Result<String, String> {
 
 impl Controller {
     pub fn new(bin: PathBuf, runtime: PathBuf, dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        let quiet = match crate::quiet::enabled(&dir) {
+            Ok(true) => Quiet::On,
+            Ok(false) => Quiet::Off,
+            Err(e) => {
+                eprintln!("Papertoy: Cannot read Quiet mode in {}: {e}", dir.display());
+                Quiet::Unavailable
+            }
+        };
         Self {
             bin,
             runtime,
@@ -197,7 +234,11 @@ impl Controller {
             retry: false,
             paused: false,
             defer_restore: false,
+            quiet,
         }
+    }
+    pub fn quiet(&self) -> Quiet {
+        self.quiet
     }
     fn load(&mut self) -> Result<Option<SavedProfile>, String> {
         let saved = match prepare_private_dir(&self.dir, !self.defer_restore) {
@@ -232,12 +273,43 @@ impl Controller {
     fn load_draft(&mut self) -> Result<String, String> {
         let saved = self.load()?;
         self.retry = false;
-        if let Some(saved) = saved {
+        if let Some(saved) = &saved {
             self.set_draft(&saved.profile);
             self.restored_brightness = Some(saved.profile.brightness);
+        }
+        if self.quiet.blocks_playback() {
+            Ok(self.quiet.status().into())
+        } else if saved.is_some() {
             Ok("Idle. Use Apply wallpaper to start the saved wallpaper.".into())
         } else {
             Ok("Idle. Choose a shader and apply it.".into())
+        }
+    }
+    fn enter_quiet(&mut self) {
+        self.quiet = Quiet::On;
+        if self.renderer.take().is_some() {
+            self.paused = true;
+        }
+        self.waiting = None;
+        self.retry = false;
+        self.defer_restore = true;
+    }
+    fn set_quiet(&mut self, enabled: bool) -> Result<String, String> {
+        if let Err(e) = crate::quiet::set_enabled(&self.dir, enabled) {
+            // A directory sync can fail after publication. Honor a visible
+            // inhibit, but don't claim that the requested change was saved.
+            if enabled && crate::quiet::enabled(&self.dir).is_ok_and(|on| on) {
+                self.enter_quiet();
+            }
+            return Err(format!("Could not save Quiet mode: {e}."));
+        }
+        if enabled {
+            self.enter_quiet();
+            Ok("Quiet mode is on. Wallpaper and automatic previews are stopped.".into())
+        } else {
+            self.quiet = Quiet::Off;
+            self.retry = self.recovery;
+            Ok("Quiet mode is off. Wallpaper and previews will not restart automatically.".into())
         }
     }
     fn restore(
@@ -275,6 +347,24 @@ impl Controller {
         )
     }
     fn work(&mut self, Job(id, action): Job) -> Result<String, String> {
+        if self.quiet.blocks_playback() {
+            match action {
+                Action::Restore | Action::LoginRestore => {
+                    self.defer_restore = true;
+                    return self.load_draft();
+                }
+                Action::Apply(..) | Action::Resume | Action::Retry => {
+                    return Err(match self.quiet {
+                        Quiet::Unavailable => {
+                            "Cannot check Quiet mode. Check the profile directory before starting wallpaper."
+                        }
+                        _ => "Turn off Quiet mode before starting wallpaper.",
+                    }
+                    .into());
+                }
+                _ => (),
+            }
+        }
         match action {
             Action::Restore => self.restore(id, false, true),
             Action::LoginRestore => self.restore(id, true, true),
@@ -291,8 +381,10 @@ impl Controller {
                 self.retry = false;
                 Ok("Paused. Resume uses the saved wallpaper; your draft is unchanged.".into())
             }
+            Action::SetQuiet(enabled) => self.set_quiet(enabled),
             Action::Resume => {
                 self.paused = false;
+                self.defer_restore = false;
                 self.restore(id, true, false)
             }
             Action::Retry => {
@@ -613,6 +705,7 @@ impl Controller {
                 } else {
                     Playback::Idle
                 },
+                quiet: self.quiet,
             });
         }
     }

@@ -141,6 +141,13 @@ def run(d, stack, case):
         require(sentinel.poll() is None, "manual renderer exited")
         F["pixels"](d, label, S["DISPLAY"], F["COLORS"]["sentinel"], corners_only=True)
 
+    def scroll_settings_bottom(app):
+        rect = F["window"](d, app.pid)["rect"]
+        sway(d, "seat", "seat0", "cursor", "set",
+             str(rect["x"] + rect["width"] // 2), str(rect["y"] + rect["height"] // 2))
+        F["wire"](d, 5, 3, int(time.monotonic() * 1000) & 0xffffffff, 0, 800 * 256)
+        F["wire"](d, 5, 4)
+
     saved = (
         "# preserve this comment and exact bytes\nversion = 1\nrevision = 7\n[last_confirmed]\nshader_path = "
         + json.dumps(str(s.source))
@@ -172,7 +179,7 @@ def run(d, stack, case):
         )
         return json.loads(raw)["data"] if raw.strip() else None
 
-    if case in ("tray", "services", "tray-only"):
+    if case in ("tray", "services", "tray-only", "quiet"):
         bar.enter_context(d.process("swaybar", "swaybar", "-b", "smoke", "-s", d.env["SWAYSOCK"]))
         until("private tray host", lambda: items() == [])
     else:
@@ -233,6 +240,72 @@ def run(d, stack, case):
         )
         receipt(d, "exported menu action", label=label, id=i, service=service)
 
+    def quit_tray(app):
+        action("Quit Papertoy Desktop")
+        code = app.wait(timeout=12)
+        require(code == 0, f"tray controller exited with {code}")
+        until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
+        sockets = list(d.runtime.glob("papertoy-*.sock"))
+        require(not sockets, f"session activation endpoint leaked: {sockets}")
+
+    if case == "quiet":
+        saver = (profile / "bin/papertoy-screensaver", "--profile-dir", s.dir,
+                 "--fallback", s.library / "Cyan.glsl", "--output", target)
+        marker = s.dir / "quiet-mode"
+        require(not marker.exists(), "quiet must be off before the user requests it")
+
+        def silent():
+            return not any(
+                n["info"]["props"].get("media.class") == "Stream/Input/Audio"
+                for n in json.loads(d.run("pw-dump", "Node"))
+            )
+
+        app = launch("quiet-baseline", "--background")
+        F["pixels"](d, "quiet-baseline-wallpaper", target, F["COLORS"]["Magenta"])
+        first = recorder(app)
+        require(not F["toplevels"](d), "background start mapped Settings")
+        with d.process("quiet-active-overlay", *saver, service=False) as overlay:
+            F["pixels"](d, "quiet-baseline-overlay", target, F["COLORS"]["Cyan"])
+            require(overlay.poll() is None, "overlay exited before Quiet mode")
+            action("Turn on Quiet mode")
+            until("quiet marker saved", marker.is_file)
+            until("owned animation and capture stopped", lambda:
+                  overlay.poll() == 0 and not any(map(live, first))
+                  and not children(app.pid) and silent())
+        require(s.profile.read_bytes() == saved, "Quiet mode rewrote confirmed wallpaper")
+        F["pixels"](d, "quiet-bare", target, bare)
+        still_manual("quiet-standalone-untouched")
+        with d.process("quiet-idle-attempt", *saver, service=False) as blocked:
+            require(blocked.wait(timeout=4) == 0, "Quiet mode did not skip the idle launch")
+        F["pixels"](d, "quiet-still-bare", target, bare)
+        quit_tray(app)
+
+        with A["watch"](d, "quiet-restart-and-exit-audio", silent=True):
+            app = launch("quiet-cold-start", "--background")
+            until("quiet tray registered again", lambda: len(items() or []) == 1)
+            require(marker.is_file() and s.profile.read_bytes() == saved, "Quiet mode did not persist")
+            F["pixels"](d, "quiet-cold-still-bare", target, bare)
+            action("Open settings")
+            s.window(app.pid)
+            s.press("quiet-recover-settings", "Settings")
+            scroll_settings_bottom(app)
+            s.press("quiet-off-settings", "Turn off Quiet mode")
+            until("quiet marker removed", lambda: not marker.exists())
+            require(not children(app.pid) and silent(), "turning Quiet mode off implicitly started playback")
+            F["pixels"](d, "quiet-off-still-bare", target, bare)
+        require(s.profile.read_bytes() == saved, "leaving Quiet rewrote confirmed wallpaper")
+        with d.process("quiet-overlay-available-again", *saver, service=False):
+            F["pixels"](d, "quiet-overlay-restored", target, F["COLORS"]["Cyan"])
+        s.press("quiet-explicit-apply", "Apply wallpaper")
+        F["pixels"](d, "quiet-explicit-wallpaper", target, F["COLORS"]["Magenta"])
+        second = recorder(app)
+        require(set(first).isdisjoint(second), "explicit Apply retained stopped processes")
+        quit_tray(app)
+        until("explicit Apply processes stopped at quit", lambda: not any(map(live, second)))
+        still_manual("quiet-standalone-after-quit")
+        remove_package(d, profile, package, launcher)
+        return [sentinel.pid, *first, *second]
+
     if case == "tray-only":
 
         def assert_idle(label, app, *, hidden=False):
@@ -271,14 +344,6 @@ def run(d, stack, case):
             require(s.profile.read_bytes() == saved, "idle controller changed confirmed bytes")
             check()
             receipt(d, "idle tray", stage=label, owner=app.pid, tray=tray, hidden=hidden)
-
-        def quit_tray(app):
-            action("Quit Papertoy Desktop")
-            code = app.wait(timeout=12)
-            require(code == 0, f"tray controller exited with {code}")
-            until("tray item and window removed", lambda: items() == [] and not F["toplevels"](d))
-            sockets = list(d.runtime.glob("papertoy-*.sock"))
-            require(not sockets, f"session activation endpoint leaked: {sockets}")
 
         custom_profile = ("--profile-dir", s.dir)
         app = launch("tray-only", "--tray-only", *custom_profile)
@@ -327,6 +392,8 @@ def run(d, stack, case):
         S["status"](d, "managed-foreground-idle", "Idle. Use Apply wallpaper")
         assert_idle("managed-foreground-idle", app)
         s.press("managed-startup-settings", "Settings")
+        # The Startup section can sit below the scrollable render controls.
+        scroll_settings_bottom(app)
         S["status"](d, "managed-startup-notice", "Your configuration manages startup")
         quit_tray(app)
         require(auto.read_bytes() == legacy, "managed startup modified the old login entry")
@@ -594,10 +661,12 @@ def main():
         p.add_argument(
             "--" + key, type=lambda s: Path(s).resolve(strict=True), required=key in ("renderer", "companion")
         )
-    p.add_argument("--case", choices=["pause", "login", "tray", "services", "tray-only"], required=True)
+    p.add_argument("--case", choices=["pause", "login", "tray", "services", "tray-only", "quiet"], required=True)
     p.add_argument("--evidence", type=Path, required=True)
     args = p.parse_args()
-    args.with_tray = args.case in ("tray", "services", "tray-only")
+    if args.case == "quiet" and args.package is None:
+        p.error("--case quiet requires the actual --package")
+    args.with_tray = args.case in ("tray", "services", "tray-only", "quiet")
     logs = args.evidence.resolve()
     logs.mkdir(parents=True, exist_ok=False)
     P = runpy.run_path(str(Path(__file__).with_name("desktop-package.py")))

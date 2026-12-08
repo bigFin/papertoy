@@ -2,9 +2,12 @@
 use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,9 +24,38 @@ const PREVIEW_HEADER: &[u8] = b"papertoy-preview/1 384 216 rgba8\n";
 const PREVIEW_BYTES: usize = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 4;
 
 pub enum Request {
-    Validate(std::sync::Arc<str>),
-    Preview(std::sync::Arc<std::path::PathBuf>),
-    Format(std::sync::Arc<str>),
+    Validate(Arc<str>),
+    Preview(Arc<StillPreview>),
+    Format(Arc<str>),
+}
+
+pub struct StillPreview {
+    path: PathBuf,
+    cancelled: AtomicBool,
+}
+impl StillPreview {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+fn check_cancellation(cancelled: Option<&AtomicBool>) -> io::Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "job cancelled"));
+    }
+    Ok(())
 }
 
 // Never label a preamble (0), postamble (2), or linker message as an
@@ -131,12 +163,7 @@ fn exchange(
     let mut eof = false;
     let mut buf = [0; 8192];
     loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "export cancelled",
-            ));
-        }
+        check_cancellation(cancelled)?;
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -252,6 +279,7 @@ pub(crate) fn run_job(
     output_limit: usize,
     cancelled: Option<&AtomicBool>,
 ) -> io::Result<Reply> {
+    check_cancellation(cancelled)?;
     // The packaged helper supplies a private namespace and pinned Mesa. These
     // environment settings alone are NOT a sandbox for an unpackaged renderer.
     let mut child = Command::new(helper)
@@ -330,16 +358,19 @@ fn preview_frame(r: Reply) -> Result<Vec<u8>, String> {
     Err("Preview unavailable: the renderer did not return a complete frame.".into())
 }
 
-pub fn preview(helper: &Path, path: &Path) -> Result<Vec<u8>, String> {
-    let source = crate::wire::read_library_source(path)
+pub fn preview(helper: &Path, request: &StillPreview) -> Result<Vec<u8>, String> {
+    let cancelled = Some(&request.cancelled);
+    check_cancellation(cancelled).map_err(|e| e.to_string())?;
+    let source = crate::wire::read_library_source(request.as_path())
         .map_err(|e| format!("Cannot read the shader for preview: {e}."))?;
     preview_frame(
-        run(
+        run_job(
             helper,
+            &["--preview-glsl"],
             &source,
-            PREVIEW_TIMEOUT,
-            "--preview-glsl",
+            Instant::now() + PREVIEW_TIMEOUT,
             PREVIEW_HEADER.len() + PREVIEW_BYTES,
+            cancelled,
         )
         .map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
@@ -355,6 +386,57 @@ pub fn preview(helper: &Path, path: &Path) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cancelled_still_preview_never_runs_if_queued_and_reaps_running_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        let shader = tmp.path().join("source.glsl");
+        let pid_file = tmp.path().join("pid");
+        fs::write(&shader, "// fake source").unwrap();
+        let python = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        fs::write(
+            &helper,
+            format!(
+                "#!{}\nimport os, pathlib, time\npathlib.Path(__file__).with_name('pid').write_text(str(os.getpid()))\ntime.sleep(60)\n",
+                std::str::from_utf8(&python.stdout).unwrap().trim()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let cancelled = StillPreview::new(shader.clone());
+        cancelled.cancel();
+        assert!(
+            preview(&helper, &cancelled)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert!(!pid_file.exists());
+
+        let live = StillPreview::new(shader);
+        thread::scope(|scope| {
+            let job = scope.spawn(|| preview(&helper, &live));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                if let Ok(pid) = fs::read_to_string(&pid_file)
+                    && !pid.is_empty()
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "preview helper did not start");
+                thread::sleep(Duration::from_millis(10));
+            };
+            let process = Path::new("/proc").join(pid);
+            assert!(process.exists());
+            live.cancel();
+            assert!(job.join().unwrap().unwrap_err().contains("cancelled"));
+            assert!(!process.exists());
+        });
+    }
 
     #[test]
     fn preview_accepts_only_complete_opaque_frames_from_a_successful_helper() {

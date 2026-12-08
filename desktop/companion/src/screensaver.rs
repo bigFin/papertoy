@@ -1,4 +1,5 @@
 //! Headless launcher for an idle manager. No controller or desktop state writes.
+use crate::quiet::{self, open_profile};
 use papertoy_profile_store::{MAX_IDENTIFIER_BYTES, MAX_SHADER_SOURCE_BYTES, RenderPreferences};
 use std::{
     collections::BTreeSet,
@@ -72,20 +73,6 @@ fn open_shader(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
-}
-
-fn open_profile(path: &Path) -> io::Result<Option<File>> {
-    let dir = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
-    {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    crate::controller::validate_profile_directory(&dir.metadata()?)?;
-    Ok(Some(dir))
 }
 
 fn selection(dir: Option<&File>, fallback: &Path) -> io::Result<(File, Option<PathBuf>)> {
@@ -201,6 +188,11 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     };
     let dir = open_profile(&opts.dir)?;
+    if let Some(dir) = &dir {
+        if quiet::enabled_in(dir)? {
+            return Ok(());
+        }
+    }
     let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
     let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
     let render = dir.as_ref().map_or(defaults, |dir| {
@@ -214,11 +206,14 @@ pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let fd = file.as_raw_fd();
     let shader = format!("/proc/self/fd/{fd}");
     let mut cmd = Command::new(opts.renderer);
-    cmd.env_remove("PAPERTOY_MANAGED").args(renderer_args(
-        opts.outputs,
-        render,
-        OsStr::new(&shader),
-    ));
+    cmd.env_remove("PAPERTOY_MANAGED")
+        // Keep checking the configured path even if it didn't exist at
+        // launch. The shader and preference lookup remain inode-pinned.
+        .env(
+            "PAPERTOY_SCREENSAVER_PROFILE",
+            quiet::profile_path(&opts.dir),
+        )
+        .args(renderer_args(opts.outputs, render, OsStr::new(&shader)));
     // SAFETY: fcntl is async-signal-safe; the selected read-only FD remains
     // owned across exec. No filename lookup can race the next selection.
     unsafe {

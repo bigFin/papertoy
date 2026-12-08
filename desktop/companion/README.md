@@ -93,6 +93,14 @@ The validation worker gives each compile four seconds from when it starts the he
 
 ## Pause and login restore
 
+For an overnight job, choose **Turn on Quiet mode** from the tray or in
+Settings. PaperToy stops its managed wallpaper, audio capture, automatic
+previews, and the screensaver started by its packaged launcher. Quiet mode
+stays on across sign-ins. **Turn off Quiet mode** lets the screensaver run at
+the next idle interval; choose **Resume wallpaper** or **Apply wallpaper**
+yourself when you want the wallpaper back. Quiet mode does not change saved
+shaders or affect a standalone renderer, your screen locker, or other apps.
+
 With Home Manager tray startup enabled, PaperToy uses the existence of
 `$XDG_CONFIG_HOME/papertoy-desktop/start-in-tray-managed` to suppress automatic
 wallpaper restore, including calls from a leftover app-created autostart entry.
