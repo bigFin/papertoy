@@ -74,8 +74,26 @@ fn open_shader(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn selection(dir: &Path, fallback: &Path) -> io::Result<(File, Option<PathBuf>)> {
-    match open_shader(&dir.join(SNAPSHOT)) {
+fn open_profile(path: &Path) -> io::Result<Option<File>> {
+    let dir = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+    {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    crate::controller::validate_profile_directory(&dir.metadata()?)?;
+    Ok(Some(dir))
+}
+
+fn selection(dir: Option<&File>, fallback: &Path) -> io::Result<(File, Option<PathBuf>)> {
+    let Some(dir) = dir else {
+        return Ok((open_shader(fallback)?, None));
+    };
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(SNAPSHOT);
+    match open_shader(&path) {
         Ok(file) => {
             let key = source_key(&file);
             Ok((file, key))
@@ -92,9 +110,19 @@ struct Options {
     outputs: BTreeSet<String>,
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
+fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let (mut renderer, mut dir, mut fallback, mut outputs) = (None, None, None, BTreeSet::new());
     while let Some(key) = args.next() {
+        if key == "--help" || key == "-h" {
+            // The installed wrapper always supplies --renderer before any
+            // user arguments, including --help.
+            if dir.is_none() && fallback.is_none() && outputs.is_empty() && args.next().is_none() {
+                return Ok(None);
+            }
+            return Err(io::Error::other(
+                "--help cannot be combined with launch arguments",
+            ));
+        }
         let value = args
             .next()
             .ok_or_else(|| io::Error::other("missing argument value"))?;
@@ -134,12 +162,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     if outputs.is_empty() {
         return Err(io::Error::other("pass at least one --output NAME"));
     }
-    Ok(Options {
+    Ok(Some(Options {
         renderer: renderer.ok_or_else(|| io::Error::other("missing --renderer"))?,
         dir: dir.ok_or_else(|| io::Error::other("missing --profile-dir"))?,
         fallback: fallback.ok_or_else(|| io::Error::other("missing --fallback"))?,
         outputs,
-    })
+    }))
 }
 
 fn renderer_args(
@@ -165,36 +193,24 @@ fn renderer_args(
 }
 
 pub fn launch(args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        args.next();
-        if args.next().is_none() {
-            println!(
-                "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
-                 Runs a silent overlay without starting the tray. Your idle manager controls when it runs."
-            );
-            return Ok(());
-        }
-        return Err(io::Error::other(
-            "--help cannot be combined with other arguments",
-        ));
-    }
-    let opts = parse(args)?;
-    let (file, key) = selection(&opts.dir, &opts.fallback)?;
-    let prefs = crate::render_preferences::Store::load(&opts.dir);
-    if let Some(error) = prefs.error() {
-        eprintln!("PaperToy screensaver: {error} Using built-in screensaver defaults.");
-    }
-    let mode = prefs.screensaver();
-    let recommended = key
-        .as_deref()
-        .map_or_else(RenderPreferences::default, |path| {
-            prefs.recommendation(path)
-        });
-    let render = mode.policy.resolve(mode.defaults, recommended);
+    let Some(opts) = parse(args)? else {
+        println!(
+            "papertoy-screensaver --profile-dir DIR --fallback SHADER --output NAME [--output NAME ...]\n\
+             Runs a silent overlay without starting the tray. Your idle manager controls when it runs."
+        );
+        return Ok(());
+    };
+    let dir = open_profile(&opts.dir)?;
+    let (file, key) = selection(dir.as_ref(), &opts.fallback)?;
+    let defaults = crate::render_preferences::Mode::SCREENSAVER_DEFAULT.defaults;
+    let render = dir.as_ref().map_or(defaults, |dir| {
+        crate::render_preferences::screensaver_from_dir(dir, key.as_deref()).unwrap_or_else(
+            |error| {
+                eprintln!("PaperToy screensaver: Cannot read render preferences: {error}. Using built-in screensaver defaults.");
+                defaults
+            },
+        )
+    });
     let fd = file.as_raw_fd();
     let shader = format!("/proc/self/fd/{fd}");
     let mut cmd = Command::new(opts.renderer);
@@ -223,30 +239,33 @@ mod tests {
 
     #[test]
     fn selection_pins_bytes_and_key_even_when_replaced_with_identical_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let shader = dir.path().join(SNAPSHOT);
-        let fallback = dir.path().join("fallback.glsl");
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("profile");
+        crate::controller::private_dir(&dir).unwrap();
+        let shader = dir.join(SNAPSHOT);
+        let fallback = root.path().join("fallback.glsl");
         fs::write(&fallback, "fallback").unwrap();
-        assert_eq!(selection(dir.path(), &fallback).unwrap().1, None);
+        let profile = open_profile(&dir).unwrap();
+        assert_eq!(selection(profile.as_ref(), &fallback).unwrap().1, None);
         let publish = |key: &str| {
-            let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let staged = tempfile::NamedTempFile::new_in(&dir).unwrap();
             fs::write(staged.path(), "same bytes").unwrap();
             let stamped = stamp(staged.as_file(), Path::new(key)).unwrap();
             staged.persist(&shader).unwrap();
             stamped.then(|| PathBuf::from(key))
         };
         let first = publish("/a/Shader.glsl");
-        let (mut opened, key) = selection(dir.path(), &fallback).unwrap();
+        let (mut opened, key) = selection(profile.as_ref(), &fallback).unwrap();
         assert_eq!(key, first);
         let second = publish("/b/Shader.glsl");
-        assert_eq!(selection(dir.path(), &fallback).unwrap().1, second);
+        assert_eq!(selection(profile.as_ref(), &fallback).unwrap().1, second);
         assert_eq!(source_key(&opened), first);
         let mut readback = String::new();
         opened.read_to_string(&mut readback).unwrap();
         assert_eq!(readback, "same bytes");
         fs::remove_file(&shader).unwrap();
-        symlink(dir.path().join("missing"), &shader).unwrap();
-        assert!(selection(dir.path(), &fallback).is_err());
+        symlink(dir.join("missing"), &shader).unwrap();
+        assert!(selection(profile.as_ref(), &fallback).is_err());
     }
 
     #[test]
@@ -278,5 +297,49 @@ mod tests {
         for invalid in ["", "OUT,layer=background", "OUT=a", "OUT\n"] {
             assert!(parse(["--output".into(), OsString::from(invalid)].into_iter()).is_err());
         }
+        assert!(
+            parse(
+                ["--renderer", "/package/bin/papertoy", "--help"]
+                    .map(OsString::from)
+                    .into_iter()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_replaced_profile_path_does_not_mix_modes_and_shader() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("profile");
+        crate::controller::private_dir(&path).unwrap();
+        fs::write(path.join(SNAPSHOT), "original").unwrap();
+        let mut prefs = crate::render_preferences::Store::load(&path);
+        prefs
+            .save_screensaver(crate::render_preferences::Mode {
+                policy: crate::render_preferences::Policy::Override,
+                defaults: RenderPreferences {
+                    fps_cap: Some(12),
+                    resolution: None,
+                },
+            })
+            .unwrap();
+        let profile = open_profile(&path).unwrap();
+        fs::rename(&path, root.path().join("moved")).unwrap();
+        crate::controller::private_dir(&path).unwrap();
+        fs::write(path.join(SNAPSHOT), "replacement").unwrap();
+        let (mut file, key) = selection(profile.as_ref(), &path.join("fallback")).unwrap();
+        let mut shader = String::new();
+        file.read_to_string(&mut shader).unwrap();
+        assert_eq!(shader, "original");
+        assert_eq!(
+            crate::render_preferences::screensaver_from_dir(
+                profile.as_ref().unwrap(),
+                key.as_deref()
+            )
+            .unwrap()
+            .fps_cap,
+            Some(12)
+        );
     }
 }

@@ -119,7 +119,10 @@ pub(crate) fn prepare_private_dir(dir: &Path, create: bool) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let m = dir.symlink_metadata()?;
+    validate_profile_directory(&dir.symlink_metadata()?)
+}
+
+pub(crate) fn validate_profile_directory(m: &fs::Metadata) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
         return Err(io::Error::other(

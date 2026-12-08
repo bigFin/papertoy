@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -188,6 +188,19 @@ fn read(path: &Path) -> io::Result<Document> {
         still.validate()?;
     }
     Ok(doc)
+}
+
+/// Resolve preferences from the same validated, open profile directory as the
+/// shader. The idle launcher must not follow a replacement profile path.
+pub fn screensaver_from_dir(dir: &File, key: Option<&Path>) -> io::Result<RenderPreferences> {
+    let doc = read(&PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(FILENAME))?;
+    let mode = doc.screensaver.unwrap_or(Mode::SCREENSAVER_DEFAULT);
+    let recommendation = key
+        .and_then(source_key)
+        .and_then(|key| doc.shaders.get(key))
+        .copied()
+        .unwrap_or_default();
+    Ok(mode.policy.resolve(mode.defaults, recommendation))
 }
 
 impl Store {

@@ -124,6 +124,8 @@ def main():
             "--profile-dir", profile, "--fallback", fallback,
             "--output", "DP-8", "--output", "DP-7",
         ]
+        help_reply = sp.run(argv[:4] + ["--help"], env=env, capture_output=True, text=True, timeout=6)
+        assert help_reply.returncode == 0 and "--profile-dir" in help_reply.stdout, help_reply
 
         def execute(extra=None, failure=False):
             result = sp.run(argv, env={**env, **(extra or {})},
@@ -146,6 +148,9 @@ def main():
         profile.mkdir(mode=0o700)
         snapshot.write_text("previous\n")
         snapshot.chmod(0o400)
+        profile.chmod(0o755)
+        execute(failure=True)
+        profile.chmod(0o700)
         stale = execute()
         assert stale["shader"] == "previous\n" and stale["args"][2:-4] == default, stale
 
