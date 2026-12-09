@@ -285,7 +285,9 @@ pub const Shader = struct {
         defer frag.delete();
         {
             const prefix = if (mode == .mapped_diagnostic) SHADERTOY_PREAMBLE ++ "\n#line 1 1\n" else SHADERTOY_PREAMBLE;
-            const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ SHADERTOY_POSTAMBLE else SHADERTOY_POSTAMBLE;
+            // OpenGL concatenates these strings directly. Keep the postamble's
+            // #undef on its own line even if the shader ends without a newline.
+            const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ SHADERTOY_POSTAMBLE else "\n" ++ SHADERTOY_POSTAMBLE;
             frag.source(3, &.{ prefix[0..], source, suffix[0..] });
             frag.compile();
 
