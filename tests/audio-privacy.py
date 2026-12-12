@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Renderer audio privacy gate. Usage: python3 tests/audio-privacy.py EXE [--egl-vendor JSON].
 
-Needs headless Sway/grim, PipeWire CLI, SPA audiotestsrc, WirePlumber's policy
+Needs headless Sway/grim, PipeWire CLI (including pw-play), SPA audiotestsrc, WirePlumber's policy
 profile and stdbuf. No bus, hardware discovery, default-device setters or desktop
 services. Evidence includes continuous graph events (not just graph snapshots).
 """
@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import wave
 
 S = runpy.run_path(str(Path(__file__).with_name('output-reconnect.py')))
 until, Failure = S['until'], S['Failure']
@@ -105,7 +107,7 @@ def linked(d, endpoint):
 
 
 @contextlib.contextmanager
-def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
+def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, shutdown=None):
     env = {**d.env, **(extra or {}), 'WAYLAND_DEBUG': 'client'}
     if managed:
         env['PAPERTOY_MANAGED'] = '1'
@@ -128,6 +130,17 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
                         'expected managed READY')
             yield p
             d.check()
+            if shutdown:
+                # Keep the group alive: only the renderer may stop its recorders.
+                if shutdown == 'term':
+                    p.terminate()
+                else:
+                    p.stdin.close()
+                require(p.wait(timeout=3) == 0, label + ': renderer did not exit cleanly')
+                require(not recordings(d, check=False), label + ': recording streams survived shutdown')
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, 0)
+                    raise Failure(label + ': child survived renderer')
         finally:
             d.children.pop(label)
             p.stdin.close()
@@ -140,6 +153,14 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None):
                     os.killpg(p.pid, signal.SIGKILL)
                 p.wait(timeout=2)
                 p.stdout.close()
+
+
+def recordings(d, check=True):
+    if check:
+        d.check()
+    graph = json.loads(sp.check_output(['pw-dump', 'Node'], cwd=d.cwd, env=d.env, timeout=5))
+    return {n['info']['props']['object.serial'] for n in graph
+            if n['info']['props'].get('media.class') == 'Stream/Input/Audio'}
 
 
 def all_displays_audio(d, shader):
@@ -230,6 +251,123 @@ void mainImage(out vec4 c, in vec2 p) {
         linked(d, endpoint)
         pixel('flipped waveform and FFT', (0, 255, 0))
 
+    shader.write_text(original.replace('peak > .7', 'iAudioEnergy > .01 && peak > .7'))
+    monitor = A + ':monitor'
+    for label, mode, allowed, shutdown in [
+            ('managed-source', 'source', [endpoint], 'eof'),
+            ('managed-both-eof', 'both', [monitor, endpoint], 'eof')]:
+        args = ['--audio-reactive', '--audio-capture', mode, *channel]
+        with watch(d, label, allowed), renderer(d, label, args, managed=True, shutdown=shutdown) as proc:
+            for port in allowed:
+                linked(d, port)
+            initial = recordings(d)
+            require(len(initial) == len(allowed), f'{label}: unexpected recorders {initial}')
+            pixel('managed live energy, FFT and PCM', (0, 255, 0))
+            if label == 'managed-both-eof':
+                candidate = shader.read_bytes().replace(b'c = vec4(0,1,0,1)', b'c = vec4(0,1,1,1)')
+                for op, data, reply, rgb in [(1, candidate, 0x81, (0, 255, 255)), (3, b'', 0x83, (0, 255, 0))]:
+                    proc.stdin.write(struct.pack('>2sBBQI', b'PT', 1, op, 1, len(data)) + data)
+                    proc.stdin.flush()
+                    require(select.select([proc.stdout], [], [], 4)[0] and
+                            proc.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, reply, 1, 0),
+                            'missing managed audio channel transaction reply')
+                    pixel('live audio channel across Apply and Rollback', rgb)
+                    require(recordings(d) == initial, 'transaction changed the dual recorders')
+    mixed_channels(d)
+
+
+def mixed_channels(d):
+    # The SPA source produces 440 Hz (bins 9-10). Put playback exactly on
+    # bin 64 (3000 Hz) so neither signal alone can satisfy the mixed probe.
+    wav = d.root / 'playback.wav'
+    with wave.open(str(wav), 'wb') as tone:
+        tone.setparams((2, 2, 48000, 0, 'NONE', ''))
+        period = [int(6000 * math.sin(i * math.pi / 8)) for i in range(16)]
+        tone.writeframes(b''.join(struct.pack('<hh', s, s) for s in period) * (3000 * 60))
+
+    def playback(stage):
+        require(default_is(d, 'Sink', A), 'private playback sink not selected')
+        return d.process('playback-' + stage, 'pw-play', '--target', A, '-P',
+                         'node.name=privacy-tone node.dont-fallback=true node.dont-move=true node.dont-reconnect=true', wav)
+
+    shader = d.root / 'mixed.glsl'
+    shader.write_text("""
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(1,0,0,1);
+    if (iSampleRate != 48000. || iChannelResolution[0] != vec3(512,2,1)) return;
+    float peak = 0., low = 1., high = 0.;
+    for (int i = 0; i < 512; ++i) {
+        peak = max(peak, texelFetch(iChannel0, ivec2(i,0), 0).r);
+        float pcm = texelFetch(iChannel0, ivec2(i,1), 0).r;
+        low = min(low, pcm);
+        high = max(high, pcm);
+    }
+    if (peak == 0. && high == 0. && iChannelTime[0] == 0. &&
+        iAudioBands == vec4(0) && iAudioState.xy == vec2(0) && iAudioVisualizer == vec4(0))
+        c = vec4(0,0,1,1);
+    if (iChannelTime[0] <= .05 || iAudioEnergy <= .01 || low >= .49 || high <= .51) return;
+    float mic = max(texelFetch(iChannel0, ivec2(9,0), 0).r, texelFetch(iChannel0, ivec2(10,0), 0).r);
+    float sink = texelFetch(iChannel0, ivec2(64,0), 0).r;
+    if (mic > .9 && sink > .9) c = vec4(0,1,0,1);
+    if (mic > .9 && sink < .4) c = vec4(0,1,1,1);
+    if (mic < .4 && sink > .9) c = vec4(1,1,0,1);
+}
+""")
+    monitor, source = A + ':monitor', MIC + ':capture'
+    edges = [('privacy-tone:output_' + ch, A + ':playback_' + ch) for ch in ('FL', 'FR')]
+    args = ['--audio-reactive', '--audio-capture', 'both', '--channel', '0=audio', shader]
+
+    def remove(*names):
+        for name in names:
+            d.run('pw-cli', 'destroy', str(devices(d)[name][0]))
+
+    def probe(label, rgb):
+        until(label, lambda: S['center'](d, 'HEADLESS-1') == rgb)
+
+    def mixed(label, survivor=None):
+        linked(d, monitor)
+        linked(d, source)
+        probe(label + ': simultaneous 440 and 3000 Hz', (0, 255, 0))
+        current = recordings(d)
+        require(len(current) == 2 and (not survivor or survivor < current),
+                f'{label}: expected two recorders preserving {survivor}, got {current}')
+        return current
+
+    def remaining(port, initial, rgb):
+        until('one recording stream remains', lambda: len(recordings(d)) == 1)
+        time.sleep(2.5)  # Cross a discovery pass and the stale-data deadline.
+        linked(d, port)
+        probe('only the surviving tone from ' + port, rgb)
+        current = recordings(d)
+        require(len(current) == 1 and current < initial, 'healthy recorder was replaced')
+        return current
+
+    with watch(d, 'managed-both', [monitor, source], playback_edges=edges), \
+            renderer(d, 'managed-both', args, managed=True, shutdown='term'):
+        remove(B, SPARE)  # No automatic replacements when a default disappears.
+        with playback('initial'):
+            initial = mixed('initial')
+        remove(A)
+        mic = remaining(source, initial, (0, 255, 255))
+        device(d, A, 'Sink', 900)
+        until('playback restored', lambda: default_is(d, 'Sink', A))
+        with playback('restored'):
+            recovered = mixed('sink restored', mic)
+            remove(MIC)
+            sink = remaining(monitor, recovered, (255, 255, 0))
+            device(d, MIC, 'Source', 900)
+            mixed('source restored', sink)
+        remove(A, MIC)
+        until('both recorders gone', lambda: not recordings(d))
+        probe('zero uniforms, FFT, PCM and channel clock', (0, 0, 255))
+        device(d, A, 'Sink', 900)
+        device(d, MIC, 'Source', 900)
+        until('private defaults restored', lambda: default_is(d, 'Sink', A) and default_is(d, 'Source', MIC))
+        with playback('restarted'):
+            mixed('both restored before SIGTERM')
+    device(d, B, 'Sink', 100)
+    device(d, SPARE, 'Source', 100)
+
 
 def run(d):
     shader = d.root / 'quiet.glsl'
@@ -241,8 +379,9 @@ def run(d):
         return name + ':capture'
     play = ['--audio-reactive']
     with contextlib.ExitStack() as app, contextlib.ExitStack() as audio:
-        endpoints = private_audio(d, audio)
+        private_audio(d, audio)
         audio_channels(d)
+        endpoints = devices(d)  # Both channel probes recreate synthetic devices.
         def quiet(label, args, **opts):
             with watch(d, label, silent=True), renderer(d, label, args, **opts):
                 time.sleep(.5)
@@ -254,12 +393,15 @@ def run(d):
         quiet('pipeline-off', ['--pipeline', pipeline, '--no-audio'])
         quiet('managed-default', [shader], managed=True)
         quiet('managed-off', ['--no-audio', *play, shader], managed=True)
+        for mode in ('source', 'both'):
+            quiet('managed-off-' + mode, ['--no-audio', *play, '--audio-capture', mode, shader], managed=True)
         all_displays_audio(d, shader)
-        with watch(d, 'managed-source-rejected', silent=True):
-            rejected = sp.run([d.args.binary, '--output', OUTPUT, *play, '--audio-capture', 'source', shader],
-                              cwd=d.cwd, env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
-            require(rejected.returncode == 1 and b'managed mode requires' in rejected.stderr,
-                    'managed source was not rejected')
+        for mode in ('source', 'both'):
+            with watch(d, f'managed-{mode}-rejected', silent=True):
+                rejected = sp.run([d.args.binary, '--output', OUTPUT, '--audio-capture', mode, shader],
+                                  cwd=d.cwd, env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
+                require(rejected.returncode == 1 and b'managed mode requires' in rejected.stderr,
+                        f'managed {mode} was not rejected')
         helpers = d.root / 'helpers'
         helpers.mkdir()
         (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))
@@ -269,6 +411,7 @@ def run(d):
             linked(d, monitor(A))
         with watch(d, 'managed-playback', [monitor(A)]), renderer(d, 'managed-playback', [*play, shader], managed=True):
             linked(d, monitor(A))
+            require(len(recordings(d)) == 1, 'expected exactly one default sink recorder')
         # Remove the pinned device while its alternative is healthy; never set a default.
         for label, name, mode, endpoint, pin in [('pinned-sink', B, 'sink', monitor(B), str(endpoints[B][1])),
                                                 ('pinned-source', MIC, 'source', capture(MIC), MIC)]:
@@ -287,6 +430,15 @@ def run(d):
         quiet('no-sink', [*play, shader])
         device(d, A, 'Sink', 900)
         until('private sink restored', lambda: default_is(d, 'Sink', A))
+        args = [*play, '--audio-capture', 'both', '--audio-debug', shader]
+        with watch(d, 'dual-debug', [monitor(A), capture(MIC)]), renderer(d, 'dual-debug', args):
+            log = d.logs / 'dual-debug.log'
+            until('both debug targets', lambda: f'sink={A} source={MIC}' in log.read_text())
+            d.run('pw-cli', 'destroy', str(devices(d)[A][0]))
+            until('remaining debug target', lambda: f'sink=(none) source={MIC}' in log.read_text())
+            linked(d, capture(MIC))
+        device(d, A, 'Sink', 900)
+        until('private sink restored after debug', lambda: default_is(d, 'Sink', A))
         with watch(d, 'backend-before-outage', [monitor(A)]):
             app.enter_context(renderer(d, 'backend-restart', [*play, shader]))
             linked(d, monitor(A))

@@ -1168,7 +1168,11 @@ const ChannelCLI = struct {
 fn validateChannels(opts: Options, is_managed: bool) !void {
     if (opts.common != null and (is_managed or opts.pipeline != null or opts.demo)) return error.StandaloneCommon;
     if (!channels.hasAny(cli_channels)) return;
-    if (is_managed) return error.ManagedChannels;
+    if (is_managed) {
+        if (!opts.@"audio-reactive") return error.ManagedChannels;
+        for (cli_channels) |spec| if (spec.source != .none and spec.source != .audio)
+            return error.ManagedChannels;
+    }
     if (opts.pipeline != null) return error.PipelineChannels;
     if (opts.demo) return error.DemoChannels;
     for (cli_channels) |spec| if (spec.source == .buffer) return error.BufferRequiresPipeline;
@@ -1275,6 +1279,7 @@ const RenderInput = union(enum) { demo, pipeline: []const u8, shader: []const u8
 
 const CliAudio = struct {
     capture: bool,
+    mode: CaptureMode,
     time: TimeModulation,
     visual: VisualModulation,
     recipe: ?PostProcessConfig = null,
@@ -1290,11 +1295,17 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         if (opts.@"audio-recipe" == null) return error.MissingRecipe;
     }
     const modulation = opts.@"audio-time-reactive" or opts.@"audio-visual-reactive";
-    if (is_managed and (opts.@"audio-overlay" or opts.@"audio-target" != null or opts.@"audio-capture" != null or
+    const mode = try parseCaptureMode(opts.@"audio-capture" orelse "sink");
+    if (mode == .both and opts.@"audio-target" != null) return error.AmbiguousAudioTarget;
+    if (opts.screensaver and (opts.@"audio-capture" != null or opts.@"audio-reactive" or opts.@"audio-target" != null))
+        return error.ScreensaverAudio;
+    if (is_managed and (opts.@"audio-overlay" or opts.@"audio-target" != null or
+        (opts.@"audio-capture" != null and !opts.@"audio-reactive") or
         opts.@"audio-debug" or opts.@"audio-visual-style" != null or
         (modulation and !opts.@"audio-reactive" and !opts.@"no-audio"))) return error.InvalidManagedAudio;
 
     var result = CliAudio{
+        .mode = mode,
         .capture = !opts.@"no-audio" and (opts.@"audio-reactive" or
             (!channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
         .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
@@ -1344,6 +1355,10 @@ test "audio channels require explicit capture permission" {
     try std.testing.expect(!(try testCliAudio(&(args ++ .{ "--audio-overlay", "--audio-time-reactive" }), false)).capture);
     cli_channels = channels.empty;
     try std.testing.expectError(error.ManagedChannels, testCliAudio(&args, true));
+    cli_channels = channels.empty;
+    try std.testing.expect((try testCliAudio(&(.{ "--audio-reactive", "--audio-capture", "both" } ++ args), true)).capture);
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.ManagedChannels, testCliAudio(&(.{ "--audio-reactive", "--channel", "1=noise-gray-256" } ++ args), true));
 }
 
 test "CLI channels collect distinct slots and require standalone shaders" {
@@ -1384,7 +1399,26 @@ test "CLI audio strengths tune only explicitly selected responses" {
     }
     try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{"--audio-time-reactive"}, true));
     try std.testing.expect((try testCliAudio(&.{"--audio-time-reactive"}, false)).capture);
-    try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", "--audio-capture", "source" }, true));
+}
+
+test "capture direction is explicit and never overrides no-audio" {
+    for ([_]bool{ false, true }) |managed_mode| {
+        try std.testing.expectEqual(CaptureMode.sink, (try testCliAudio(&.{"--audio-reactive"}, managed_mode)).mode);
+        inline for (.{ CaptureMode.sink, CaptureMode.source, CaptureMode.both }) |mode| {
+            const args = [_][:0]const u8{ "--audio-reactive", "--audio-capture", @tagName(mode) };
+            const enabled = try testCliAudio(&args, managed_mode);
+            try std.testing.expect(enabled.capture and enabled.mode == mode);
+            try std.testing.expect(!(try testCliAudio(&(.{"--no-audio"} ++ args), managed_mode)).capture);
+            if (managed_mode) try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(args[1..], true));
+        }
+        try std.testing.expectError(error.InvalidCaptureMode, testCliAudio(&.{ "--audio-reactive", "--audio-capture", "mic" }, managed_mode));
+        try std.testing.expectError(error.AmbiguousAudioTarget, testCliAudio(&.{ "--audio-capture", "both", "--audio-target", "pin" }, managed_mode));
+    }
+    try std.testing.expectError(error.ScreensaverAudio, testCliAudio(&.{ "--screensaver", "--no-audio", "--audio-capture", "both" }, false));
+    inline for (.{ "--audio-debug", "--audio-overlay" }) |flag|
+        try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", flag }, true));
+    inline for (.{ "--audio-visual-style", "--audio-target" }) |flag|
+        try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", flag, "blend" }, true));
 }
 
 test "CLI Soft Glow scales energy and brightness without changing shader uniforms" {
@@ -1777,8 +1811,8 @@ pub fn printUsage() !void {
         \\  --screensaver      Pause managed backgrounds under these standalone overlays
         \\                     (requires --no-audio and explicit layer=overlay outputs)
         \\
-        \\  --audio-capture <mode> Capture mode: sink (default) or source
-        \\  --audio-target <n> Set the PipeWire capture target node name or serial
+        \\  --audio-capture <mode> sink (playback, default), source (input), or both (mix)
+        \\  --audio-target <n> Set one PipeWire node name or serial (not with both)
         \\  --audio-time-reactive  Modulate iTime using audio energy for unmodified shaders
         \\  --audio-time-strength <f> Time strength from 0 to 10 (default: 1.35)
         \\  --audio-visual-reactive  Apply generic audio-driven coordinate and color modulation
@@ -1896,6 +1930,7 @@ fn outputConfigErrorMessage(err: anyerror) []const u8 {
 fn parseCaptureMode(mode: []const u8) !CaptureMode {
     if (std.mem.eql(u8, mode, "sink")) return .sink;
     if (std.mem.eql(u8, mode, "source")) return .source;
+    if (std.mem.eql(u8, mode, "both")) return .both;
     return error.InvalidCaptureMode;
 }
 
@@ -2131,7 +2166,7 @@ const Paper = struct {
     fn prepare(self: *Paper, source: []const u8) !void {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
-        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, channels.empty, null, .image);
+        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, cli_channels, null, .image);
     }
 
     fn exchange(self: *Paper) void {
@@ -2250,7 +2285,7 @@ const ManagedSet = struct {
         return true;
     }
 
-    fn control(self: *ManagedSet, req: managed.Request, papers: []const *Paper, snapshot: @import("audio.zig").Snapshot) !managed.Status {
+    fn control(self: *ManagedSet, req: managed.Request, papers: []const *Paper, analyzer: *const AudioAnalyzer) !managed.Status {
         if (req.op == .apply) {
             if (req.id <= self.last_id) return .stale_or_no_trial;
             self.last_id = req.id;
@@ -2275,7 +2310,7 @@ const ManagedSet = struct {
             self.trial = .{ .id = req.id, .source = try self.allocator.dupe(u8, req.source) };
             for (papers) |p| {
                 p.exchange();
-                try p.drawFrame(snapshot, &.{}, false);
+                try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
             }
             return .swapped;
         }
@@ -2284,7 +2319,7 @@ const ManagedSet = struct {
         if (req.op == .finalize) return .finalized;
         for (papers) |p| {
             p.exchange();
-            try p.drawFrame(snapshot, &.{}, false);
+            try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
         }
         return .rolled_back;
     }
@@ -2361,6 +2396,12 @@ test "a list allocation failure consumes only this output global's attempt" {
     try std.testing.expect((try reservePaper(&slots, std.testing.allocator, &replacement, policy)) != null);
 }
 
+var terminating = std.atomic.Value(bool).init(false);
+
+fn requestTermination(_: c_int) callconv(.c) void {
+    terminating.store(true, .monotonic);
+}
+
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
     // A separate, exact invocation, before managed pipes, audio or Wayland.
@@ -2415,7 +2456,7 @@ pub fn main() !u8 {
     const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
     validateChannels(options.options, is_managed) catch |err| {
         std.log.err("{s}", .{switch (err) {
-            error.ManagedChannels => "--channel is unavailable in managed mode; use a standalone shader",
+            error.ManagedChannels => "managed --channel requires audio slots and --audio-reactive",
             error.BufferRequiresPipeline => "buffer channels require --pipeline with [[buffers]] definitions",
             error.StandaloneCommon => "--common requires a standalone shader; use [pipeline].common in pipeline files",
             error.PipelineChannels => "cannot combine --channel with --pipeline; set channels on the base pass instead",
@@ -2436,7 +2477,10 @@ pub fn main() !u8 {
             error.InvalidRecipeStrength => "--audio-recipe-strength must be a finite number from 0 to 1",
             error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe soft-glow",
             error.InvalidRecipe => "--audio-recipe requires soft-glow, a plain shader and --audio-reactive without --no-audio",
-            error.InvalidManagedAudio => "managed mode requires playback only; use --audio-reactive for modulation, without capture, target, style, debug or overlay options",
+            error.InvalidCaptureMode => "--audio-capture requires sink, source or both",
+            error.AmbiguousAudioTarget => "--audio-target selects one device and cannot be used with --audio-capture both",
+            error.ScreensaverAudio => "--screensaver cannot request audio capture",
+            error.InvalidManagedAudio => "managed mode requires --audio-reactive for capture; target, style, debug and overlay options are unavailable",
             error.InvalidStyle => "audio visual style must be one of: blend, pulse, drift, strobe, heat",
         }});
         return 1;
@@ -2640,14 +2684,6 @@ pub fn main() !u8 {
         global_output_configs.deinit(allocator);
     }
 
-    const cli_capture_mode = if (options.options.@"audio-capture") |mode|
-        parseCaptureMode(mode) catch {
-            std.log.err("audio capture mode must be 'sink' or 'source', got {s}", .{mode});
-            return 1;
-        }
-    else
-        .sink;
-
     const requested = if (pipeline_file_config) |config| config.channels else cli_channels;
     var failed_slot: usize = undefined;
     var prepared = channels.Prepared.initWithinBudget(allocator, requested, &failed_slot, &remaining_png_bytes) catch |err| {
@@ -2656,14 +2692,22 @@ pub fn main() !u8 {
     };
     defer prepared.deinit(allocator);
     const slots = prepared.slots;
+    const capture_enabled = if (pipeline_file_config) |config|
+        config.captureEnabled(options.options.@"no-audio", options.options.@"audio-overlay")
+    else
+        audio.capture;
+    // Let the render loop unwind and reap recorder children even when only
+    // the renderer receives SIGTERM. Bound its poll when no output is active.
+    if (capture_enabled) std.posix.sigaction(std.posix.SIG.TERM, &.{
+        .handler = .{ .handler = requestTermination },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
         .texture_requested = if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
-        .enabled = if (pipeline_file_config) |config|
-            config.captureEnabled(options.options.@"no-audio", options.options.@"audio-overlay")
-        else
-            audio.capture,
+        .enabled = capture_enabled,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
-        .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else cli_capture_mode,
+        .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode,
     });
     defer audio_analyzer.deinit();
 
@@ -2749,7 +2793,7 @@ pub fn main() !u8 {
     var reader = managed.Reader{};
     defer reader.reset(allocator);
 
-    while (true) {
+    while (!terminating.load(.monotonic)) {
         // Always dispatch pending events first.
         const dispatched = display.dispatchPending();
         if (dispatched != .SUCCESS) return error.DispatchFailed;
@@ -2848,7 +2892,7 @@ pub fn main() !u8 {
         }
 
         const watch_overlay = quiet != null or (claim_overlay and handoff != null);
-        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay);
+        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled);
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
@@ -2865,7 +2909,7 @@ pub fn main() !u8 {
                     // HUP can wake poll even with readable-data interest off.
                     // Never admit queued bytes on an incompletely joined set.
                     if (!group.ready or !accept) return error.ManagedOutputNotReady;
-                    const status = group.control(req, papers.items, audio_snapshot) catch |err| {
+                    const status = group.control(req, papers.items, &audio_analyzer) catch |err| {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
                         return err;
                     };
@@ -3068,11 +3112,15 @@ test "strength validation checks bounds before narrowing to f32" {
 
 fn logAudioDebug(audio_analyzer: *const AudioAnalyzer, snapshot: @import("audio.zig").Snapshot) void {
     const target = audio_analyzer.activeTarget() orelse "(none)";
+    const both = audio_analyzer.capture_mode == .both;
     std.log.info(
-        "audio-debug mode={s} target={s} active={d:.0} level={d:.2} bass={d:.2} mid={d:.2} treble={d:.2} beat={d:.2} impact={d:.2} energy={d:.2} drive={d:.2} brightness={d:.2}",
+        "audio-debug mode={s} {s}={s}{s}{s} active={d:.0} level={d:.2} bass={d:.2} mid={d:.2} treble={d:.2} beat={d:.2} impact={d:.2} energy={d:.2} drive={d:.2} brightness={d:.2}",
         .{
             audio_analyzer.captureModeLabel(),
+            if (both) "sink" else "target",
             target,
+            if (both) " source=" else "",
+            if (both) audio_analyzer.source_target orelse "(none)" else "",
             snapshot.active,
             snapshot.level,
             snapshot.bass,

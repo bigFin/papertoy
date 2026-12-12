@@ -25,7 +25,7 @@ from the existing recorder. Slots 0–3 share the same capture and FFT.
 For pipelines use `channels = ["0=audio"]` on the base pass and
 `enabled = true` under `[audio]`. With an audio channel configured, only
 that table or `--audio-reactive` authorizes capture. `--no-audio` always
-prevents it. Managed playback does not accept `--channel`.
+prevents it. Managed playback accepts only audio channels with `--audio-reactive`.
 
 Read the red component of this 512×2 texture:
 
@@ -76,12 +76,15 @@ This captures audio and exposes shader uniforms:
 ```console
 papertoy --audio-reactive --audio-capture sink SHADER_FILE
 papertoy --audio-reactive --audio-capture source SHADER_FILE
+papertoy --audio-reactive --audio-capture both --channel 0=audio SHADER_FILE
 ```
 
 Capture modes:
 
 - `sink`: capture the output of the selected/default playback device
 - `source`: capture the selected/default source, such as a microphone
+- `both`: mix the default playback monitor and default input. Omit
+  `--audio-target`: a single pin cannot select both devices.
 
 The default is `sink`.
 
@@ -124,8 +127,10 @@ postprocess pass, not the original shader's audio uniforms.
 papertoy --audio-reactive --audio-recipe soft-glow --audio-recipe-strength 0.45 SHADER_FILE
 ```
 
-Managed mode requires `--audio-reactive` for playback and never selects a
-microphone. Without an audio channel, standalone time and visual switches can
+Managed mode requires `--audio-reactive` with any `--audio-capture` selection.
+It monitors playback only unless you explicitly select `source` or `both`.
+It rejects target pins, overlays, debug output and visual styles.
+Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
 Soft Glow requires `--audio-reactive` without `--no-audio`; its strength
 requires the recipe. For pipelines, set strengths in the pipeline file.
@@ -173,6 +178,11 @@ When no explicit `--audio-target` is provided:
 
 - `--audio-capture sink` resolves `@DEFAULT_AUDIO_SINK@`
 - `--audio-capture source` resolves `@DEFAULT_AUDIO_SOURCE@`
+- `--audio-capture both` resolves both independently. Each recorder is
+  downmixed to mono at 48 kHz. Both the uniforms and FFT/PCM texture use
+  `clamp(playback + input, -1, 1)`, so a silent side doesn't halve the
+  other side's level. If one device disappears, the other continues while
+  Papertoy retries. If neither supplies frames for 500 ms, both outputs clear.
 
 The selected target is printed to the terminal when the backend starts or
 rebinds.

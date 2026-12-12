@@ -148,7 +148,12 @@ visual_style = blend
 Notes:
 
 - `path` may be absolute, relative to the pipeline file, or `${ENV_VAR}`.
-- `capture` is `sink` or `source`.
+- `capture` is `sink` (playback only, the default), `source` (input such as a
+  microphone), or `both` (mix default playback and input). With `both`, omit
+  `target` or use `"auto"`; `--audio-target` cannot pin two devices either.
+  Managed rendering uses a plain shader rather than a pipeline. It requires
+  `--audio-reactive` with `--audio-capture sink|source|both`, defaults to
+  playback only, and honors `--no-audio` regardless of mode.
 - `target = "auto"` means use automatic device selection.
 - `visual_style` is one of `blend`, `pulse`, `drift`, `strobe`, `heat`.
 - enum-style values such as `kind`, `effect`, `capture`, and `visual_style`

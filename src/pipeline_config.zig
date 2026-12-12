@@ -349,6 +349,23 @@ test "loadFileConfig parses pass pipeline audio and modulation sections" {
     try std.testing.expectEqual(shader.VisualStyle.heat, config.visual_modulation.style);
 }
 
+test "both selects default devices only and rejects unknown modes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(allocator, &tmp, "pipeline.toml");
+    defer allocator.free(path);
+    const base = "[pipeline]\nbase=\"shader.glsl\"\n[audio]\nenabled=true\n";
+    try tmp.dir.writeFile(.{ .sub_path = "pipeline.toml", .data = base ++ "capture = both\n" });
+    var config = try loadFileConfig(allocator, path);
+    defer config.deinit(allocator);
+    try std.testing.expectEqual(audio.CaptureMode.both, config.audio_capture_mode);
+    inline for (.{ "capture=invalid", "target=\"mic\"\ncapture=\"both\"", "capture=both\ntarget=\"sink\"" }) |bad| {
+        try tmp.dir.writeFile(.{ .sub_path = "pipeline.toml", .data = base ++ bad });
+        try std.testing.expectError(error.InvalidPipelineValue, loadFileConfig(allocator, path));
+    }
+}
+
 test "loadFileConfig treats auto audio target as default target" {
     const allocator = std.testing.allocator;
 
@@ -1136,7 +1153,7 @@ const PipelineFileParser = struct {
                     };
                 } else if (std.mem.eql(u8, key, "capture")) {
                     self.result.audio_capture_mode = parseCaptureMode(value) catch |err| {
-                        try self.setDiagnostic(self.line_number, "invalid audio capture mode \"{s}\"; supported: sink, source", .{value});
+                        try self.setDiagnostic(self.line_number, "invalid audio capture mode \"{s}\"; supported: sink, source, both", .{value});
                         return err;
                     };
                 } else if (std.mem.eql(u8, key, "target")) {
@@ -1250,6 +1267,10 @@ const PipelineFileParser = struct {
     }
 
     fn finish(self: *PipelineFileParser) !FileConfig {
+        if (self.result.audio_capture_mode == .both and self.result.audio_target != null) {
+            try self.setDiagnostic(self.line_number, "[audio].target cannot pin one device with capture = both", .{});
+            return error.InvalidPipelineValue;
+        }
         if (self.in_pass) {
             try self.finalizePass();
             self.in_pass = false;
@@ -1423,6 +1444,7 @@ fn parseCaptureMode(value: []const u8) !audio.CaptureMode {
     const parsed = try parseIdentifierValue(value);
     if (std.mem.eql(u8, parsed, "sink")) return .sink;
     if (std.mem.eql(u8, parsed, "source")) return .source;
+    if (std.mem.eql(u8, parsed, "both")) return .both;
     return error.InvalidPipelineValue;
 }
 

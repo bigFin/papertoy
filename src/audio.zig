@@ -105,9 +105,11 @@ pub const Config = struct {
 pub const CaptureMode = enum {
     sink,
     source,
+    both,
 
     fn matches(self: CaptureMode, class: []const u8) bool {
         return switch (self) {
+            .both => false, // Only individual directions may resolve a node.
             .sink => std.mem.eql(u8, class, "Audio/Sink") or std.mem.eql(u8, class, "Audio/Sink/Virtual"),
             .source => std.mem.eql(u8, class, "Audio/Source") or std.mem.eql(u8, class, "Audio/Source/Virtual"),
         };
@@ -132,14 +134,24 @@ const target_refresh_interval_ns = 2 * std.time.ns_per_s;
 const failure_retry_interval_ns = 10 * std.time.ns_per_s;
 
 const SharedState = struct {
+    mixer: Mixer = .{},
+    mix_into: ?*SharedState = null,
     mutex: std.Thread.Mutex = .{},
     texture_requested: bool = false,
     image: TextureSnapshot = .{},
     snapshot: Snapshot = .{},
     terminated: bool = false,
+    stalled: bool = false,
     stop_reader: std.Thread.ResetEvent = .{},
     target: ?[]u8 = null,
     target_changed: bool = false,
+
+    // Caller holds mutex; return the previous name for off-thread disposal.
+    fn takeTarget(self: *SharedState, cached: *?[]u8) void {
+        if (!self.target_changed) return;
+        std.mem.swap(?[]u8, cached, &self.target);
+        self.target_changed = false;
+    }
 
     fn publishImage(self: *SharedState, image: *const TextureSnapshot) void {
         self.mutex.lock();
@@ -277,10 +289,8 @@ const AnalyzerState = struct {
     brightness_smooth: f32 = 0,
 
     // Specialize for null or *texture.Analyzer outside the sample loop.
-    fn update(self: *AnalyzerState, shared: *SharedState, bytes: []const u8, fft: anytype) void {
-        const frame_size = 4; // stereo s16le
-        const usable_len = bytes.len - (bytes.len % frame_size);
-        if (usable_len == 0) return;
+    fn update(self: *AnalyzerState, shared: *SharedState, samples: []const f32, fft: anytype) void {
+        if (samples.len == 0) return;
 
         var level_energy: f32 = 0;
         var bass_energy: f32 = 0;
@@ -288,11 +298,7 @@ const AnalyzerState = struct {
         var treble_energy: f32 = 0;
         var frame_count: usize = 0;
 
-        var i: usize = 0;
-        while (i < usable_len) : (i += frame_size) {
-            const left = sampleToFloat(bytes[i], bytes[i + 1]);
-            const right = sampleToFloat(bytes[i + 2], bytes[i + 3]);
-            const mono = 0.5 * (left + right);
+        for (samples) |mono| {
             if (@TypeOf(fft) != @TypeOf(null) and fft.push(mono)) {
                 const image = fft.analyze();
                 shared.publishImage(&image);
@@ -381,9 +387,110 @@ const AnalyzerState = struct {
     }
 };
 
+fn downmix(bytes: []const u8, samples: []f32) []f32 {
+    const frames = samples[0 .. bytes.len / 4];
+    for (frames, 0..) |*sample, i| {
+        const b = bytes[i * 4 ..];
+        sample.* = 0.5 * (AnalyzerState.sampleToFloat(b[0], b[1]) + AnalyzerState.sampleToFloat(b[2], b[3]));
+    }
+    return frames;
+}
+
+// Only readers take this lock. Pair frames in order despite different pipe
+// read sizes. Bound skew to one block (~21 ms); never wait on a missing peer.
+const Mixer = struct {
+    mutex: std.Thread.Mutex = .{},
+    live: [2]bool = .{ false, false },
+    pos: [2]u64 = .{ 0, 0 },
+    out_pos: u64 = 0,
+    ahead: u1 = 0,
+    pending: [1024]f32 = undefined,
+    len: usize = 0,
+    analyzer: AnalyzerState = .{},
+    fft: texture.Analyzer = .{},
+
+    fn publish(self: *Mixer, shared: *SharedState, samples: []const f32) void {
+        self.out_pos += samples.len;
+        if (shared.texture_requested) {
+            self.analyzer.update(shared, samples, &self.fft);
+        } else self.analyzer.update(shared, samples, null);
+    }
+
+    // Synchronize on the first complete PCM frame, not process launch:
+    // PipeWire can take several blocks to establish the new links.
+    fn joinTimeline(self: *Mixer, side: u1) void {
+        self.live[side] = true;
+        self.pos[side] = self.out_pos;
+    }
+
+    // Only a block with usable frames refreshes the reader's stall timer.
+    // A dropped graph cycle can otherwise leave a recorder permanently late.
+    fn push(self: *Mixer, shared: *SharedState, side: u1, samples: []f32) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        // Rejoin at the current output frame after a stall. Otherwise count
+        // even late input, but never emit a frame we already played solo.
+        if (!self.live[side]) self.joinTimeline(side);
+        const late = self.out_pos -| self.pos[side];
+        self.pos[side] += samples.len;
+        if (late >= samples.len) return false;
+        var rest = samples[@intCast(late)..];
+        if (!self.live[~side]) {
+            self.publish(shared, rest);
+            return true;
+        }
+        if (self.ahead != side) {
+            const n = @min(self.len, rest.len);
+            for (rest[0..n], self.pending[0..n]) |*s, peer|
+                s.* = std.math.clamp(s.* + peer, -1, 1);
+            self.publish(shared, rest[0..n]);
+            self.consume(n);
+            rest = rest[n..];
+        }
+        if (rest.len == 0) return true;
+        self.ahead = side;
+        const excess = (self.len + rest.len) -| self.pending.len;
+        if (excess != 0) {
+            const buffered = @min(self.len, excess);
+            self.publish(shared, self.pending[0..buffered]);
+            self.consume(buffered);
+            self.publish(shared, rest[0 .. excess - buffered]);
+            rest = rest[excess - buffered ..];
+        }
+        @memcpy(self.pending[self.len..][0..rest.len], rest);
+        self.len += rest.len;
+        return true;
+    }
+
+    fn consume(self: *Mixer, n: usize) void {
+        self.len -= n;
+        std.mem.copyForwards(f32, self.pending[0..self.len], self.pending[n..][0..self.len]);
+    }
+
+    fn disconnect(self: *Mixer, shared: *SharedState, side: u1) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.live[side]) return;
+        self.live[side] = false;
+        defer self.len = 0;
+        if (self.live[~side]) {
+            if (self.ahead != side) self.publish(shared, self.pending[0..self.len]);
+            return;
+        }
+        self.out_pos = 0;
+        self.analyzer = .{};
+        self.fft = .{};
+        shared.mutex.lock();
+        defer shared.mutex.unlock();
+        shared.snapshot = .{};
+        if (shared.texture_requested) shared.image.clear();
+    }
+};
+
 fn snapshotFromAnalyzer(analyzer: *AnalyzerState, bytes: []const u8) Snapshot {
     var shared: SharedState = .{};
-    analyzer.update(&shared, bytes, null);
+    var samples: [4096]f32 = undefined;
+    analyzer.update(&shared, downmix(bytes, &samples), null);
     shared.mutex.lock();
     defer shared.mutex.unlock();
     return shared.snapshot;
@@ -490,33 +597,49 @@ test "UniformPayload derives visual and postprocess effect channels" {
 /// value moves on return from init. Disabled audio needs no allocation.
 pub const AudioAnalyzer = struct {
     supervisor: ?*Supervisor = null,
+    source: ?*Supervisor = null,
     capture_mode: CaptureMode = .sink,
     active_target: ?[]u8 = null,
+    source_target: ?[]u8 = null,
     latest: Snapshot = .{},
     image: TextureSnapshot = .{},
 
     pub fn init(allocator: Allocator, config: Config) AudioAnalyzer {
         var self = AudioAnalyzer{ .capture_mode = config.capture_mode };
-        if (!config.enabled) return self;
-        const owner = allocator.create(Supervisor) catch return self;
+        if (!config.enabled or (config.capture_mode == .both and config.target != null)) return self;
+        self.supervisor = start(allocator, config, null) orelse return self;
+        if (config.capture_mode == .both)
+            self.source = start(allocator, config, &self.supervisor.?.shared);
+        return self;
+    }
+
+    fn start(allocator: Allocator, config: Config, mix_into: ?*SharedState) ?*Supervisor {
+        const owner = allocator.create(Supervisor) catch return null;
         owner.* = .{
             .allocator = allocator,
             .requested_target = config.target,
-            .shared = .{ .texture_requested = config.texture_requested },
-            .capture_mode = config.capture_mode,
+            .shared = .{ .texture_requested = config.texture_requested, .mix_into = mix_into },
+            .capture_mode = if (mix_into != null) .source else if (config.capture_mode == .both) .sink else config.capture_mode,
         };
         owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
             allocator.destroy(owner);
             audioLog("warning: cannot start audio supervisor: {}", .{err});
-            return self;
+            return null;
         };
-        self.supervisor = owner;
-        return self;
+        return owner;
     }
 
     pub fn deinit(self: *AudioAnalyzer) void {
         const owner = self.supervisor orelse return;
         owner.stop.set();
+        // The secondary reader borrows the primary's mixer until joined.
+        if (self.source) |source| {
+            source.stop.set();
+            source.thread.join();
+            if (self.source_target) |name| source.allocator.free(name);
+            if (source.shared.target) |name| source.allocator.free(name);
+            source.allocator.destroy(source);
+        }
         owner.thread.join();
         if (self.active_target) |name| owner.allocator.free(name);
         if (owner.shared.target) |name| owner.allocator.free(name);
@@ -526,17 +649,19 @@ pub const AudioAnalyzer = struct {
 
     pub fn update(self: *AudioAnalyzer) void {
         const owner = self.supervisor orelse return;
+        if (self.source) |source| {
+            if (source.shared.mutex.tryLock()) {
+                source.shared.takeTarget(&self.source_target);
+                source.shared.mutex.unlock();
+            }
+        }
         const shared = &owner.shared;
         if (!shared.mutex.tryLock()) return;
         defer shared.mutex.unlock();
         self.latest = shared.snapshot;
         if (shared.texture_requested and self.image.generation != shared.image.generation)
             self.image = shared.image;
-        // Hand the previous debug string back for off-thread disposal.
-        if (shared.target_changed) {
-            std.mem.swap(?[]u8, &self.active_target, &shared.target);
-            shared.target_changed = false;
-        }
+        shared.takeTarget(&self.active_target);
     }
 
     pub fn snapshot(self: *const AudioAnalyzer) Snapshot {
@@ -553,7 +678,11 @@ pub const AudioAnalyzer = struct {
 };
 
 fn modeLabel(mode: CaptureMode) []const u8 {
-    return if (mode == .sink) "sink-monitor" else "microphone/source";
+    return switch (mode) {
+        .sink => "sink-monitor",
+        .source => "microphone/source",
+        .both => "sink-monitor + microphone/source",
+    };
 }
 
 const Supervisor = struct {
@@ -584,7 +713,7 @@ const Supervisor = struct {
             self.resolveDefaultTarget()) catch |err| {
             self.clearBackend();
             if (self.stop.isSet()) return 0;
-            audioLog("warning: failed to resolve {s} audio target: {s}; continuing with inactive audio inputs", .{ self.requested_target orelse "default", resolveTargetErrorMessage(err) });
+            audioLog("warning: failed to resolve {s} audio target ({s}): {s}; retrying", .{ self.requested_target orelse "default", modeLabel(self.capture_mode), resolveTargetErrorMessage(err) });
             return failure_retry_interval_ns;
         };
         const target_changed = self.active_target == null or !std.mem.eql(u8, self.active_target.?, target);
@@ -600,7 +729,7 @@ const Supervisor = struct {
             defer self.allocator.free(target);
             self.clearBackend();
             if (self.stop.isSet()) return 0;
-            audioLog("warning: failed to start audio-reactive capture via pw-record for target '{s}': {s}; continuing with inactive audio inputs", .{
+            audioLog("warning: failed to start audio-reactive capture via pw-record for target '{s}': {s}; retrying", .{
                 target,
                 pipeWireStartErrorMessage(err),
             });
@@ -621,6 +750,7 @@ const Supervisor = struct {
             switch (self.capture_mode) {
                 .sink => "stream.capture.sink=true",
                 .source => "stream.capture.sink=false",
+                .both => unreachable,
             },
             "--raw",
             "--rate",
@@ -647,7 +777,7 @@ const Supervisor = struct {
         self.shared.target = target;
         self.shared.target_changed = true;
         self.shared.terminated = false;
-        self.shared.snapshot = .{};
+        self.shared.stalled = false;
         self.shared.mutex.unlock();
         if (old) |name| self.allocator.free(name);
     }
@@ -667,7 +797,7 @@ const Supervisor = struct {
     fn backendTerminated(self: *Supervisor) bool {
         self.shared.mutex.lock();
         defer self.shared.mutex.unlock();
-        return self.shared.terminated;
+        return self.shared.terminated or self.shared.stalled;
     }
 
     fn query(self: *Supervisor, argv: []const []const u8, limit: usize, failure: anyerror) ![]u8 {
@@ -743,6 +873,7 @@ const Supervisor = struct {
         const default_object = switch (self.capture_mode) {
             .sink => "@DEFAULT_AUDIO_SINK@",
             .source => "@DEFAULT_AUDIO_SOURCE@",
+            .both => unreachable,
         };
         const argv: []const []const u8 = &.{ "wpctl", "inspect", default_object };
         const output = try self.query(self.inspect_override orelse argv, 64 * 1024, error.WpctlFailed);
@@ -767,25 +898,23 @@ const Supervisor = struct {
         return switch (self.capture_mode) {
             .sink => error.DefaultAudioSinkNotFound,
             .source => error.DefaultAudioSourceNotFound,
+            .both => unreachable,
         };
     }
 
     fn captureMain(shared: *SharedState, stdout: std.fs.File) void {
+        const output = shared.mix_into orelse shared;
+        const side: u1 = @intFromBool(shared.mix_into != null);
         defer {
+            output.mixer.disconnect(output, side);
             shared.mutex.lock();
-            shared.snapshot = .{};
-            if (shared.texture_requested) shared.image.clear();
             shared.terminated = true;
             shared.mutex.unlock();
         }
 
-        var analyzer: AnalyzerState = .{};
-        var fft: texture.Analyzer = undefined;
-        var idle: std.time.Timer = undefined;
-        if (shared.texture_requested) {
-            fft = .{};
-            idle = std.time.Timer.start() catch return;
-        }
+        var samples: [1024]f32 = undefined;
+        var idle = std.time.Timer.start() catch return;
+        var stalled = false;
         var buffer: [4096]u8 = undefined;
         var framed_buffer: [4099]u8 = undefined;
         var carry: [3]u8 = undefined;
@@ -793,10 +922,14 @@ const Supervisor = struct {
 
         while (!shared.stop_reader.isSet()) {
             const ready = Tool.readable(stdout.handle) catch return;
-            if (shared.texture_requested and fft.expire(idle.read())) {
+            if (!stalled and idle.read() >= 500 * std.time.ns_per_ms) {
+                output.mixer.disconnect(output, side);
+                // Accept a spontaneous resume, but replace a stuck recorder
+                // on its next discovery pass, without touching its peer.
                 shared.mutex.lock();
-                shared.image.clear();
+                shared.stalled = true;
                 shared.mutex.unlock();
+                stalled = true;
             }
             if (!ready) continue;
             const bytes_read = stdout.read(&buffer) catch |err| {
@@ -818,10 +951,13 @@ const Supervisor = struct {
             }
             const frames = input[0 .. input.len - carry_len];
             if (frames.len == 0) continue;
-            if (shared.texture_requested) {
-                idle.reset();
-                analyzer.update(shared, frames, &fft);
-            } else analyzer.update(shared, frames, null);
+            if (stalled) {
+                shared.mutex.lock();
+                shared.stalled = false;
+                shared.mutex.unlock();
+                stalled = false;
+            }
+            if (output.mixer.push(output, side, downmix(frames, &samples))) idle.reset();
         }
     }
 };
@@ -862,6 +998,101 @@ test "disabled audio never launches a supervisor" {
     try std.testing.expectEqualDeep(TextureSnapshot{}, audio.image);
 }
 
+test "mixer preserves single inputs, pairs uneven reads, clips and clears on last loss" {
+    for ([_]u1{ 0, 1 }) |first| {
+        var shared: SharedState = .{ .texture_requested = true };
+        const mixer = &shared.mixer;
+        var solo = [_]f32{0.25} ** 512;
+        try std.testing.expect(mixer.push(&shared, first, &solo));
+        try std.testing.expectEqual(0.25, mixer.fft.ring[0]);
+        try std.testing.expect(shared.snapshot.energy > 0 and shared.image.available);
+        var a = [_]f32{ 0.75, -0.75, 0.125 };
+        var b = [_]f32{ 0.75, -0.75, 0.25 };
+        try std.testing.expect(mixer.push(&shared, ~first, &a));
+        try std.testing.expect(mixer.push(&shared, first, b[0..1]));
+        try std.testing.expect(mixer.push(&shared, first, b[1..]));
+        try std.testing.expectEqualSlices(f32, &.{ 1, -1, 0.375 }, mixer.fft.ring[512..515]);
+        try std.testing.expect(mixer.push(&shared, first, &solo));
+        mixer.disconnect(&shared, ~first);
+        try std.testing.expectEqual(1027, mixer.fft.frames);
+        try std.testing.expect(shared.snapshot.energy > 0 and shared.image.available);
+        mixer.disconnect(&shared, first);
+        try std.testing.expectEqual(Snapshot{}, shared.snapshot);
+        try std.testing.expectEqualDeep(TextureSnapshot{ .generation = 3 }, shared.image);
+    }
+}
+
+test "alternating three-block bursts advance one timeline, dropping already published late frames" {
+    var shared: SharedState = .{ .texture_requested = true };
+    const mixer = &shared.mixer;
+    mixer.joinTimeline(0);
+    mixer.joinTimeline(1);
+    for ([_]u1{ 0, 1, 0, 1 }, 1..) |leader, round| {
+        for (0..3) |block| {
+            var early = [_]f32{@as(f32, @floatFromInt(block + 1)) / 8} ** 1024;
+            try std.testing.expect(mixer.push(&shared, leader, &early));
+        }
+        const end = round * 3072;
+        try std.testing.expectEqual(end - 1024, mixer.fft.frames);
+        try std.testing.expectEqual(0.25, mixer.fft.ring[0]);
+        for (0..3) |block| {
+            var delayed = [_]f32{if (block == 2) 0.5 else -0.5} ** 1024;
+            try std.testing.expectEqual(block == 2, mixer.push(&shared, ~leader, &delayed));
+            try std.testing.expectEqual(if (block == 2) end else end - 1024, mixer.fft.frames);
+        }
+        try std.testing.expectEqual(end, shared.image.capture_frames);
+        for (mixer.fft.ring) |sample| try std.testing.expectEqual(0.875, sample);
+    }
+}
+
+test "uneven reads straddle the late cutoff and recovered inputs rejoin at the output cursor" {
+    var shared: SharedState = .{ .texture_requested = true };
+    const mixer = &shared.mixer;
+    mixer.joinTimeline(0);
+    mixer.joinTimeline(1);
+    var early = [_]f32{0.25} ** 1200;
+    try std.testing.expect(mixer.push(&shared, 0, &early));
+    try std.testing.expectEqual(176, mixer.out_pos);
+    var delayed = [_]f32{-0.25} ** 200;
+    try std.testing.expect(!mixer.push(&shared, 1, delayed[0..57]));
+    try std.testing.expect(mixer.push(&shared, 1, delayed[57..]));
+    try std.testing.expectEqual(200, mixer.out_pos);
+    try std.testing.expectEqual(0.25, mixer.fft.ring[175]);
+    try std.testing.expectEqual(0, mixer.fft.ring[176]);
+    mixer.disconnect(&shared, 1);
+    try std.testing.expect(mixer.push(&shared, 0, early[0..111]));
+    try std.testing.expectEqual(1311, mixer.out_pos);
+    // Spontaneous resume, then a full recorder replacement.
+    for ([_]bool{ false, true }) |restart| {
+        if (restart) mixer.joinTimeline(1);
+        const before = mixer.out_pos;
+        var resumed = [_]f32{0.5} ** 23;
+        try std.testing.expect(mixer.push(&shared, 1, &resumed));
+        var current = [_]f32{0.125} ** 23;
+        try std.testing.expect(mixer.push(&shared, 0, current[0..7]));
+        try std.testing.expect(mixer.push(&shared, 0, current[7..]));
+        try std.testing.expectEqual(before + 23, mixer.fft.frames);
+        try std.testing.expectEqual(0.625, mixer.fft.ring[before % 1024]);
+        mixer.disconnect(&shared, 1);
+        try std.testing.expect(mixer.push(&shared, 0, early[0..91]));
+    }
+}
+
+test "a delayed peer cannot block the healthy stream or leave stale uniforms without a texture" {
+    var shared: SharedState = .{};
+    var block = [_]f32{0.25} ** 1024;
+    try std.testing.expect(shared.mixer.push(&shared, 0, &block));
+    const energy = shared.snapshot.energy;
+    try std.testing.expect(shared.mixer.push(&shared, 1, &block));
+    try std.testing.expect(shared.mixer.push(&shared, 1, &block));
+    try std.testing.expect(shared.snapshot.energy > energy);
+    shared.mixer.disconnect(&shared, 0);
+    try std.testing.expect(shared.snapshot.energy > energy);
+    shared.mixer.disconnect(&shared, 1);
+    try std.testing.expectEqual(Snapshot{}, shared.snapshot);
+    try std.testing.expectEqualDeep(TextureSnapshot{}, shared.image);
+}
+
 test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
     const pipe = try std.posix.pipe();
     defer std.posix.close(pipe[0]);
@@ -874,7 +1105,7 @@ test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
         owner.shared.stop_reader.set();
         reader.join();
     }
-    const pcm = [_]u8{0} ** 4096;
+    const pcm = [_]u8{ 0, 64 } ** 2048;
     for ([_]u64{ 2, 3, 5, 6 }) |generation| {
         if (generation == 2 or generation == 5) {
             try std.testing.expectEqual(pcm.len, try std.posix.write(pipe[1], &pcm));
@@ -883,7 +1114,7 @@ test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
             closed = true;
         }
         var timer = try std.time.Timer.start();
-        while (audio.image.generation < generation and timer.read() < 2 * std.time.ns_per_s) {
+        while ((audio.image.generation < generation or (audio.image.available and audio.latest.energy == 0)) and timer.read() < 2 * std.time.ns_per_s) {
             std.Thread.sleep(std.time.ns_per_ms);
             audio.update();
         }
@@ -891,8 +1122,12 @@ test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
         if (generation == 2 or generation == 5) {
             try std.testing.expect(audio.image.available);
             try std.testing.expectEqual(1024, audio.image.capture_frames);
-            try std.testing.expectEqual(128, audio.image.pixels[512]);
-        } else try std.testing.expectEqualDeep(TextureSnapshot{ .generation = generation }, audio.image);
+            try std.testing.expectEqual(191, audio.image.pixels[512]);
+            try std.testing.expect(audio.latest.energy > 0);
+        } else {
+            try std.testing.expectEqualDeep(TextureSnapshot{ .generation = generation }, audio.image);
+            try std.testing.expectEqual(Snapshot{}, audio.latest);
+        }
     }
 }
 
