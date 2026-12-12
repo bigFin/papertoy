@@ -116,12 +116,67 @@ const SharedState = struct {
     mutex: std.Thread.Mutex = .{},
     snapshot: Snapshot = .{},
     terminated: bool = false,
+    stop_reader: std.Thread.ResetEvent = .{},
+    target: ?[]u8 = null,
+    target_changed: bool = false,
 };
 
 const CaptureBackend = struct {
-    child: std.process.Child,
+    child: Tool,
     thread: std.Thread,
-    shared: *SharedState,
+};
+
+// Poll both the exec handshake and stdout: even a tool that closes stdout
+// before hanging, or ignores SIGTERM, must not hold up shutdown.
+const Tool = struct {
+    pid: std.posix.pid_t,
+    stdout: std.fs.File,
+    reaped: bool = false,
+
+    fn start(owner: *Supervisor, argv: []const []const u8, recorder: bool) !Tool {
+        if (owner.stop.isSet()) return error.Stopped;
+        var child = std.process.Child.init(argv, owner.allocator);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = if (recorder) .Inherit else .Ignore;
+        try child.spawn();
+        // We own the pipe and use waitpid(WNOHANG) instead of Child.wait().
+        var tool = Tool{ .pid = child.id, .stdout = child.stdout.? };
+        errdefer tool.close();
+        if (child.err_pipe) |fd| {
+            errdefer std.posix.close(fd);
+            var timer = try std.time.Timer.start();
+            while (!try readable(fd)) {
+                if (owner.stop.isSet()) return error.Stopped;
+                if (timer.read() >= target_refresh_interval_ns) return error.Timeout;
+            }
+        }
+        try child.waitForSpawn();
+        return tool;
+    }
+
+    fn readable(fd: std.posix.fd_t) !bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        return try std.posix.poll(&fds, 25) != 0;
+    }
+
+    fn reap(self: *Tool) ?u32 {
+        const result = std.posix.waitpid(self.pid, std.posix.W.NOHANG);
+        if (result.pid == 0) return null;
+        self.reaped = true;
+        return result.status;
+    }
+
+    fn close(self: *Tool) void {
+        self.stdout.close();
+        if (self.reaped) return;
+        std.posix.kill(self.pid, std.posix.SIG.KILL) catch {};
+        for (0..100) |_| {
+            if (self.reap() != null) return;
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
+        std.log.warn("audio child {d} did not exit after SIGKILL", .{self.pid});
+    }
 };
 
 const AnalyzerState = struct {
@@ -344,53 +399,57 @@ test "UniformPayload derives visual and postprocess effect channels" {
     try expectVec4Approx(.{ 1.5, 0.75, 0.75, 0.375 }, payload.withEffectStrength(1.5).visualizer);
 }
 
-/// Render-facing API for audio-reactive state.
-///
-/// The current implementation reads raw PCM from `pw-record` in a background
-/// thread. If PipeWire capture cannot be started, the analyzer falls back to
-/// inactive audio inputs and the renderer continues normally.
+/// Render-thread cache. The supervisor has a stable address even when this
+/// value moves on return from init. Disabled audio needs no allocation.
 pub const AudioAnalyzer = struct {
-    allocator: Allocator,
-    enabled: bool = false,
-    requested_target: ?[]const u8 = null,
+    supervisor: ?*Supervisor = null,
     capture_mode: CaptureMode = .sink,
     active_target: ?[]u8 = null,
-    serial_pin_name: ?[]u8 = null,
-    next_refresh_ns: u64 = 0,
-    backend: ?CaptureBackend = null,
+    latest: Snapshot = .{},
 
     pub fn init(allocator: Allocator, config: Config) AudioAnalyzer {
-        var self = AudioAnalyzer{
+        var self = AudioAnalyzer{ .capture_mode = config.capture_mode };
+        if (!config.enabled) return self;
+        const owner = allocator.create(Supervisor) catch return self;
+        owner.* = .{
             .allocator = allocator,
-            .enabled = config.enabled,
             .requested_target = config.target,
             .capture_mode = config.capture_mode,
         };
-
-        if (!config.enabled) return self;
-
-        self.refresh(true);
-
+        owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
+            allocator.destroy(owner);
+            std.log.warn("cannot start audio supervisor: {}", .{err});
+            return self;
+        };
+        self.supervisor = owner;
         return self;
     }
 
     pub fn deinit(self: *AudioAnalyzer) void {
-        self.clearBackend();
-        if (self.serial_pin_name) |name| self.allocator.free(name);
+        const owner = self.supervisor orelse return;
+        owner.stop.set();
+        owner.thread.join();
+        if (self.active_target) |name| owner.allocator.free(name);
+        if (owner.shared.target) |name| owner.allocator.free(name);
+        owner.allocator.destroy(owner);
+        self.* = .{};
     }
 
     pub fn update(self: *AudioAnalyzer) void {
-        self.refresh(false);
+        const owner = self.supervisor orelse return;
+        const shared = &owner.shared;
+        if (!shared.mutex.tryLock()) return;
+        defer shared.mutex.unlock();
+        self.latest = shared.snapshot;
+        // Hand the previous debug string back for off-thread disposal.
+        if (shared.target_changed) {
+            std.mem.swap(?[]u8, &self.active_target, &shared.target);
+            shared.target_changed = false;
+        }
     }
 
     pub fn snapshot(self: *const AudioAnalyzer) Snapshot {
-        if (self.backend) |backend| {
-            backend.shared.mutex.lock();
-            defer backend.shared.mutex.unlock();
-            return backend.shared.snapshot;
-        }
-
-        return .{};
+        return self.latest;
     }
 
     pub fn activeTarget(self: *const AudioAnalyzer) ?[]const u8 {
@@ -398,58 +457,69 @@ pub const AudioAnalyzer = struct {
     }
 
     pub fn captureModeLabel(self: *const AudioAnalyzer) []const u8 {
-        return switch (self.capture_mode) {
-            .sink => "sink-monitor",
-            .source => "microphone/source",
-        };
+        return modeLabel(self.capture_mode);
+    }
+};
+
+fn modeLabel(mode: CaptureMode) []const u8 {
+    return if (mode == .sink) "sink-monitor" else "microphone/source";
+}
+
+const Supervisor = struct {
+    allocator: Allocator,
+    requested_target: ?[]const u8 = null,
+    capture_mode: CaptureMode = .sink,
+    active_target: ?[]u8 = null,
+    serial_pin_name: ?[]u8 = null,
+    backend: ?CaptureBackend = null,
+    shared: SharedState = .{},
+    stop: std.Thread.ResetEvent = .{},
+    thread: std.Thread = undefined,
+    inspect_override: ?[]const []const u8 = null,
+
+    fn run(self: *Supervisor) void {
+        defer if (self.serial_pin_name) |name| self.allocator.free(name);
+        defer self.clearBackend();
+        while (!self.stop.isSet()) {
+            const delay = self.refresh();
+            self.stop.timedWait(delay) catch continue;
+        }
     }
 
-    fn refresh(self: *AudioAnalyzer, force: bool) void {
-        if (!self.enabled) return;
-
-        const now_ns = nowNs() catch return;
-        if (!force and now_ns < self.next_refresh_ns) return;
-        const backend_dead = self.backend == null or self.backendTerminated();
-        self.next_refresh_ns = now_ns + target_refresh_interval_ns;
-
+    fn refresh(self: *Supervisor) u64 {
         const target = (if (self.requested_target) |manual_target|
             self.resolvePinnedTarget(manual_target)
         else
             self.resolveDefaultTarget()) catch |err| {
             self.clearBackend();
-            self.next_refresh_ns = now_ns + failure_retry_interval_ns;
+            if (self.stop.isSet()) return 0;
             std.log.warn("failed to resolve {s} audio target: {s}; continuing with inactive audio inputs", .{ self.requested_target orelse "default", resolveTargetErrorMessage(err) });
-            return;
+            return failure_retry_interval_ns;
         };
-        defer self.allocator.free(target);
-
         const target_changed = self.active_target == null or !std.mem.eql(u8, self.active_target.?, target);
-        if (!backend_dead and !target_changed) return;
+        if (!target_changed and !self.backendTerminated()) {
+            self.allocator.free(target);
+            return target_refresh_interval_ns;
+        }
 
         self.clearBackend();
 
-        self.active_target = self.allocator.dupe(u8, target) catch return;
-        if (self.requested_target) |_| {
-            std.log.info("audio-reactive target: {s} ({s}, manual)", .{ self.active_target.?, self.captureModeLabel() });
-        } else {
-            std.log.info("audio-reactive target: {s} ({s}, auto)", .{ self.active_target.?, self.captureModeLabel() });
-        }
-        self.startPipeWire(self.active_target.?) catch |err| {
-            self.next_refresh_ns = now_ns + failure_retry_interval_ns;
+        std.log.info("audio-reactive target: {s} ({s}, {s})", .{ target, modeLabel(self.capture_mode), if (self.requested_target != null) "manual" else "auto" });
+        self.startPipeWire(target) catch |err| {
+            defer self.allocator.free(target);
+            self.clearBackend();
+            if (self.stop.isSet()) return 0;
             std.log.warn("failed to start audio-reactive capture via pw-record for target '{s}': {s}; continuing with inactive audio inputs", .{
-                self.active_target.?,
+                target,
                 pipeWireStartErrorMessage(err),
             });
-            self.allocator.free(self.active_target.?);
-            self.active_target = null;
+            return failure_retry_interval_ns;
         };
+        self.active_target = target;
+        return target_refresh_interval_ns;
     }
 
-    fn startPipeWire(self: *AudioAnalyzer, target: []const u8) !void {
-        const shared = try self.allocator.create(SharedState);
-        errdefer self.allocator.destroy(shared);
-        shared.* = .{};
-
+    fn startPipeWire(self: *Supervisor, target: []const u8) !void {
         const argv = [_][]const u8{
             "pw-record",
             "--target",
@@ -471,62 +541,84 @@ pub const AudioAnalyzer = struct {
             "-",
         };
 
-        var child = std.process.Child.init(&argv, self.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Inherit;
-        try child.spawn();
-        errdefer {
-            _ = child.kill() catch {};
-        }
-        try child.waitForSpawn();
-
-        const stdout = child.stdout orelse return error.MissingChildStdout;
-        child.stdout = null;
-        errdefer stdout.close();
-
-        const thread = try std.Thread.spawn(.{}, captureMain, .{ shared, stdout });
-
-        self.backend = .{
-            .child = child,
-            .thread = thread,
-            .shared = shared,
-        };
+        var child = try Tool.start(self, &argv, true);
+        errdefer child.close();
+        const name = try self.allocator.dupe(u8, target);
+        self.shared.stop_reader.reset();
+        self.publishTarget(name);
+        const thread = try std.Thread.spawn(.{}, captureMain, .{ &self.shared, child.stdout });
+        self.backend = .{ .child = child, .thread = thread };
     }
 
-    fn clearBackend(self: *AudioAnalyzer) void {
+    fn publishTarget(self: *Supervisor, target: ?[]u8) void {
+        self.shared.mutex.lock();
+        const old = self.shared.target;
+        self.shared.target = target;
+        self.shared.target_changed = true;
+        self.shared.terminated = false;
+        self.shared.snapshot = .{};
+        self.shared.mutex.unlock();
+        if (old) |name| self.allocator.free(name);
+    }
+
+    fn clearBackend(self: *Supervisor) void {
         if (self.backend) |*backend| {
-            _ = backend.child.kill() catch {};
+            self.shared.stop_reader.set();
             backend.thread.join();
-            self.allocator.destroy(backend.shared);
+            backend.child.close();
             self.backend = null;
         }
+        self.publishTarget(null);
         if (self.active_target) |target| self.allocator.free(target);
         self.active_target = null;
     }
 
-    fn backendTerminated(self: *const AudioAnalyzer) bool {
-        const backend = self.backend orelse return true;
-        backend.shared.mutex.lock();
-        defer backend.shared.mutex.unlock();
-        return backend.shared.terminated;
+    fn backendTerminated(self: *Supervisor) bool {
+        self.shared.mutex.lock();
+        defer self.shared.mutex.unlock();
+        return self.shared.terminated;
     }
 
-    fn resolvePinnedTarget(self: *AudioAnalyzer, pin: []const u8) ![]u8 {
+    fn query(self: *Supervisor, argv: []const []const u8, limit: usize, failure: anyerror) ![]u8 {
+        var tool = try Tool.start(self, argv, false);
+        defer tool.close();
+        var output: std.ArrayList(u8) = .empty;
+        errdefer output.deinit(self.allocator);
+        var timer = try std.time.Timer.start();
+        var eof = false;
+        while (!self.stop.isSet()) {
+            if (timer.read() >= target_refresh_interval_ns) return error.Timeout;
+            if (eof) {
+                if (tool.reap()) |status| {
+                    if (status != 0) return failure;
+                    return output.toOwnedSlice(self.allocator);
+                }
+                self.stop.timedWait(std.time.ns_per_ms) catch continue;
+                return error.Stopped;
+            }
+            const stdout = tool.stdout;
+            if (!try Tool.readable(stdout.handle)) continue;
+            var buffer: [16384]u8 = undefined;
+            const n = try stdout.read(&buffer);
+            if (n > limit - output.items.len) return error.StdoutStreamTooLong;
+            try output.appendSlice(self.allocator, buffer[0..n]);
+            eof = n == 0;
+        }
+        return error.Stopped;
+    }
+
+    fn resolvePinnedTarget(self: *Supervisor, pin: []const u8) ![]u8 {
         // wpctl inspect accepts numeric *global IDs*, not node names or serials.
         // Query Node objects only; compare the pin as data, never as a pattern.
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "pw-dump", "Node" },
-            .max_output_bytes = 16 * 1024 * 1024,
-        });
-        defer self.allocator.free(result.stdout);
-        defer self.allocator.free(result.stderr);
-        if (result.term != .Exited or result.term.Exited != 0) return error.PipeWireQueryFailed;
+        const output = try self.query(&.{ "pw-dump", "Node" }, 16 * 1024 * 1024, error.PipeWireQueryFailed);
+        defer self.allocator.free(output);
+        return self.parsePinnedTarget(pin, output);
+    }
 
+    fn parsePinnedTarget(self: *Supervisor, pin: []const u8, output: []const u8) ![]u8 {
         const Props = struct { @"node.name": []const u8 = "", @"media.class": []const u8 = "", @"object.serial": ?u64 = null, @"object.path": []const u8 = "" };
         const Node = struct { type: []const u8, info: struct { props: Props } };
-        const nodes = try std.json.parseFromSlice([]Node, self.allocator, result.stdout, .{ .ignore_unknown_fields = true });
+        const nodes = try std.json.parseFromSlice([]Node, self.allocator, output, .{ .ignore_unknown_fields = true });
         defer nodes.deinit();
         const serial = std.fmt.parseUnsigned(u64, pin, 10) catch null;
         var found: ?[]const u8 = null;
@@ -556,27 +648,21 @@ pub const AudioAnalyzer = struct {
         return self.allocator.dupe(u8, name);
     }
 
-    fn resolveDefaultTarget(self: *AudioAnalyzer) ![]u8 {
+    fn resolveDefaultTarget(self: *Supervisor) ![]u8 {
         const default_object = switch (self.capture_mode) {
             .sink => "@DEFAULT_AUDIO_SINK@",
             .source => "@DEFAULT_AUDIO_SOURCE@",
         };
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "wpctl", "inspect", default_object },
-            .max_output_bytes = 64 * 1024,
-        });
-        defer self.allocator.free(result.stdout);
-        defer self.allocator.free(result.stderr);
+        const argv: []const []const u8 = &.{ "wpctl", "inspect", default_object };
+        const output = try self.query(self.inspect_override orelse argv, 64 * 1024, error.WpctlFailed);
+        defer self.allocator.free(output);
+        return self.parseDefaultTarget(output);
+    }
 
-        switch (result.term) {
-            .Exited => |code| if (code != 0) return error.WpctlFailed,
-            else => return error.WpctlFailed,
-        }
-
+    fn parseDefaultTarget(self: *Supervisor, output: []const u8) ![]u8 {
         var name: ?[]const u8 = null;
         var class: ?[]const u8 = null;
-        var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+        var lines = std.mem.splitScalar(u8, output, '\n');
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             inline for (.{ "* node.name = \"", "* media.class = \"" }, .{ &name, &class }) |prefix, out| {
@@ -593,13 +679,7 @@ pub const AudioAnalyzer = struct {
         };
     }
 
-    fn nowNs() !u64 {
-        const now = try std.time.Instant.now();
-        return now.since(std.mem.zeroes(std.time.Instant));
-    }
-
     fn captureMain(shared: *SharedState, stdout: std.fs.File) void {
-        defer stdout.close();
         defer {
             shared.mutex.lock();
             shared.snapshot = .{};
@@ -613,7 +693,8 @@ pub const AudioAnalyzer = struct {
         var carry: [3]u8 = undefined;
         var carry_len: usize = 0;
 
-        while (true) {
+        while (!shared.stop_reader.isSet()) {
+            if (!(Tool.readable(stdout.handle) catch return)) continue;
             const bytes_read = stdout.read(&buffer) catch |err| {
                 std.log.warn("audio capture stream closed: {}", .{err});
                 return;
@@ -661,4 +742,69 @@ test "audio backend error messages name missing commands" {
     try std.testing.expect(std.mem.indexOf(u8, resolveTargetErrorMessage(error.FileNotFound), "wpctl") != null);
     try std.testing.expectEqualStrings("pw-record was not found in PATH", pipeWireStartErrorMessage(error.FileNotFound));
     try std.testing.expectEqualStrings("CustomFailure", pipeWireStartErrorMessage(error.CustomFailure));
+}
+
+test "disabled audio never launches a supervisor" {
+    var audio = AudioAnalyzer.init(std.testing.allocator, .{});
+    defer audio.deinit();
+    audio.update();
+    try std.testing.expect(audio.supervisor == null);
+    try std.testing.expectEqual(Snapshot{}, audio.snapshot());
+}
+
+test "blocked discovery never stalls a frame and deinit kills and reaps the tool" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const marker = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pid", .{tmp.sub_path});
+    defer std.testing.allocator.free(marker);
+    const owner = try std.testing.allocator.create(Supervisor);
+    owner.* = .{
+        .allocator = std.testing.allocator,
+        .inspect_override = &.{ "sh", "-c", "trap '' TERM; echo $$ > \"$1\"; exec sleep 5", "inspect", marker },
+    };
+    owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
+        std.testing.allocator.destroy(owner);
+        return err;
+    };
+    var audio = AudioAnalyzer{ .supervisor = owner };
+    defer audio.deinit();
+    var timer = try std.time.Timer.start();
+    var buf: [32]u8 = undefined;
+    const pid = while (timer.read() < std.time.ns_per_s) {
+        std.Thread.sleep(std.time.ns_per_ms);
+        const text = tmp.dir.readFile("pid", &buf) catch continue;
+        if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+    } else return error.DiscoveryNotStarted;
+
+    timer.reset();
+    audio.update();
+    const snapshot = audio.snapshot();
+    try std.testing.expect(timer.read() < 10 * std.time.ns_per_ms);
+    try std.testing.expectEqual(Snapshot{}, snapshot);
+    try std.posix.kill(pid, 0);
+    timer.reset();
+    audio.deinit();
+    try std.testing.expect(timer.read() < 500 * std.time.ns_per_ms);
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, 0));
+}
+
+test "default and pinned playback never substitute a source or a reassigned serial" {
+    var owner = Supervisor{ .allocator = std.testing.allocator };
+    defer if (owner.serial_pin_name) |name| owner.allocator.free(name);
+    const sink =
+        \\[{"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"speakers","media.class":"Audio/Sink","object.serial":42}}}]
+    ;
+    const replacement =
+        \\[{"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"other","media.class":"Audio/Sink","object.serial":42}}}]
+    ;
+    const mic =
+        \\[{"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic","media.class":"Audio/Source","object.serial":43}}}]
+    ;
+    try std.testing.expectError(error.InvalidAudioTarget, owner.parseDefaultTarget("* node.name = \"mic\"\n* media.class = \"Audio/Source\""));
+    try std.testing.expectError(error.InvalidAudioTarget, owner.parsePinnedTarget("mic", mic));
+    try std.testing.expectError(error.PinnedAudioTargetNotFound, owner.parsePinnedTarget("absent", sink));
+    const name = try owner.parsePinnedTarget("42", sink);
+    defer owner.allocator.free(name);
+    try std.testing.expectEqualStrings("speakers", name);
+    try std.testing.expectError(error.InvalidAudioTarget, owner.parsePinnedTarget("42", replacement));
 }
