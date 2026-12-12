@@ -362,6 +362,22 @@ test "tracked example pipeline files parse" {
     }
 }
 
+test "four custom passes parse and a fifth reports the offending section" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = "[[passes]]\nkind = base\npath = \"base.glsl\"\n";
+    const custom = "[[passes]]\nkind = postprocess\npath = \"custom.post.glsl\"\n";
+    try tmp.dir.writeFile(.{ .sub_path = "four.toml", .data = base ++ custom ** 4 });
+    const path = try testingTmpPath(allocator, &tmp, "four.toml");
+    defer allocator.free(path);
+    var config = try loadFileConfig(allocator, path);
+    defer config.deinit(allocator);
+    try std.testing.expectEqual(4, config.post_count);
+    try tmp.dir.writeFile(.{ .sub_path = "five.toml", .data = base ++ custom ** 5 });
+    try expectLoadDiagnostic(allocator, &tmp, "five.toml", error.InvalidPipelineSyntax, 16, "pipeline supports at most 4 postprocess passes");
+}
+
 test "loadFileConfig rejects oversized pipeline files" {
     const allocator = std.testing.allocator;
 

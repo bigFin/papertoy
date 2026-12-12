@@ -39,7 +39,8 @@ void main() {
     vec2 direction = normalize(centered + vec2(0.0001));
     vec2 drift = direction * sin(radius * 44.0 - uTime * (2.8 + energy * 4.2)) * pull;
 
-    vec3 color = texture(uInputTexture, vUv).rgb * 0.48;
+    vec4 src = texture(uInputTexture, vUv);
+    vec3 color = src.rgb * 0.48;
     color += sampleTunnel(centered, 0.90 - pull * 0.40, spin + angle * 0.010, drift * 0.35) * 0.26;
     color += sampleTunnel(centered, 0.78 - pull * 0.65, spin * 1.7, drift * 0.70) * 0.17;
     color += sampleTunnel(centered, 0.64 - pull * 0.80, spin * 2.4, drift * 1.05) * 0.11;
@@ -52,5 +53,5 @@ void main() {
     color = ((color - 0.5) * (1.0 + flash * 0.20 + mid * 0.08)) + 0.5;
     color += vec3(0.015, 0.05, 0.11) * tunnel * energy * uStrength;
     color += vec3(0.08, 0.035, 0.01) * flash * (1.0 - smoothstep(0.15, 0.90, radius));
-    fragColor = vec4(max(color, vec3(0.0)), 1.0);
+    fragColor = vec4(max(color, vec3(0.0)), src.a);
 }

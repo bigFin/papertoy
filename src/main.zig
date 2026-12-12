@@ -65,6 +65,7 @@ const Output = struct {
     /// Whether the `done` event has been received. This flag is cleared if any property
     /// is updated until the compositor sends the `done` event again.
     ready: bool = false,
+    revision: u64 = 0,
 
     /// The registry global name for this output. This is the value reported by
     /// `wl_registry.global` and `wl_registry.global_remove`.
@@ -158,6 +159,7 @@ const Output = struct {
                 self.description = new_description;
             },
             .mode => |mode| {
+                if (!mode.flags.current) return;
                 self.ready = false;
 
                 if (mode.width <= 0 or mode.height <= 0) {
@@ -168,9 +170,8 @@ const Output = struct {
 
                 self.width = @intCast(mode.width);
                 self.height = @intCast(mode.height);
-                const refresh_hz = if (mode.refresh > 0) @divTrunc(mode.refresh, 1000) else 0;
-                self.refresh_rate = if (refresh_hz > 0) @intCast(refresh_hz) else 60;
-                if (refresh_hz <= 0) {
+                self.refresh_rate = refreshHz(mode.refresh);
+                if (mode.refresh < 500) {
                     std.log.warn("output global {} reported unknown refresh rate, using 60Hz for shader metadata", .{self.global_name});
                 }
                 self.invalid_geometry = false;
@@ -193,6 +194,7 @@ const Output = struct {
                     std.log.err("output global {} did not report a name", .{self.global_name});
                 }
                 self.ready = !self.isInvalid();
+                if (self.ready) self.revision +%= 1;
                 self.invalid_done = !self.ready;
             },
             .geometry => |geometry| {
@@ -202,6 +204,28 @@ const Output = struct {
         }
     }
 };
+
+fn refreshHz(millihertz: i32) u32 {
+    if (millihertz < 500) return 60;
+    return (@as(u32, @intCast(millihertz)) + 500) / 1000;
+}
+
+test "shader refresh rounds millihertz and defaults unknown rates to 60" {
+    try std.testing.expectEqual(60, refreshHz(59940));
+    try std.testing.expectEqual(144, refreshHz(143998));
+    try std.testing.expectEqual(60, refreshHz(0));
+}
+
+test "only current output modes change active geometry and refresh" {
+    var out = Output{ .allocator = std.testing.allocator, .output = undefined, .global_name = 1, .id = 1, .name = "test" };
+    out.handle(undefined, .{ .mode = .{ .flags = .{ .current = true }, .width = 1920, .height = 1080, .refresh = 143998 } });
+    out.handle(undefined, .done);
+    out.handle(undefined, .{ .mode = .{ .flags = .{ .preferred = true }, .width = 800, .height = 600, .refresh = 59940 } });
+    try std.testing.expect(out.ready);
+    try std.testing.expectEqual(1920, out.width);
+    try std.testing.expectEqual(1080, out.height);
+    try std.testing.expectEqual(144, out.refresh_rate);
+}
 
 /// A registry listener. This is used to listen for and instantiate global objects.
 const RegistryListener = struct {
@@ -320,6 +344,8 @@ const GLDisplay = struct {
             else => return error.EglUnknownError,
         }
 
+        errdefer self.deinit();
+
         self.egl_config = egl_config: {
             // zig fmt: off
             const egl_attributes = [_:egl.EGL_NONE]egl.EGLint{
@@ -336,6 +362,7 @@ const GLDisplay = struct {
             var egl_config_count: egl.EGLint = 0;
             if (egl.eglChooseConfig(self.egl_display, &egl_attributes, &egl_config, 1, &egl_config_count) == egl.EGL_TRUE) {
                 std.log.debug("EGL config count: {}", .{egl_config_count});
+                if (egl_config_count < 1) return error.UnsupportedConfig;
             } else switch (egl.eglGetError()) {
                 egl.EGL_BAD_ATTRIBUTE => return error.EglBadAttribute,
                 else => return error.EglUnknownError,
@@ -415,6 +442,12 @@ fn isDisplayFailure(err: anyerror) bool {
 
 /// A wlroots surface object. This is used for the wlroots shell layer to display a surface.
 const WlrSurface = struct {
+    const LayerConfig = struct {
+        serial: ?u32,
+        width: u32,
+        height: u32,
+    };
+
     allocator: Allocator,
 
     // --- EGL ---
@@ -460,12 +493,8 @@ const WlrSurface = struct {
     wlr_surface: *zwlr.LayerSurfaceV1,
 
     /// Pending configuration from the compositor.
-    pending_config: ?struct {
-        serial: u32,
-        width: u32,
-        height: u32,
-    } = null,
-    config_dirty: bool = false,
+    pending_config: ?LayerConfig = null,
+    output_revision: u64 = 0,
     closed: bool = false,
 
     /// Create a wlroots surface with EGL for GPU rendering.
@@ -483,7 +512,7 @@ const WlrSurface = struct {
         self.output = output;
         self.gl_display = gl_display;
         self.pending_config = null;
-        self.config_dirty = false;
+        self.output_revision = output.revision;
         self.closed = false;
         self.fractional_scale = null;
         self.viewport = null;
@@ -618,16 +647,21 @@ const WlrSurface = struct {
         return self.wl_surface.frame();
     }
 
-    /// Handle any pending configuration events from the compositor.
-    /// Returns whether the surface size changed.
-    pub fn handleConfiguration(self: *WlrSurface) !bool {
-        const config = self.pending_config orelse return false;
+    // Keep the logical size for metadata-only changes, not the consumed serial.
+    fn takeConfiguration(self: *WlrSurface) ?LayerConfig {
+        const config = self.pending_config orelse return null;
+        const scale_dirty = if (self.fractional_scale) |fs| fs.dirty else false;
+        if (config.serial == null and !scale_dirty and self.output_revision == self.output.revision) return null;
+        self.pending_config.?.serial = null;
+        self.output_revision = self.output.revision;
+        if (self.fractional_scale) |fs| fs.dirty = false;
+        return config;
+    }
 
-        // Output metadata and preferred_scale can change independently of
-        // layer configure. Reuse its logical size, but acknowledge it only once.
-        const new_config = self.config_dirty;
-        self.config_dirty = false;
-        if (new_config) self.wlr_surface.ackConfigure(config.serial);
+    /// Apply pending changes and report whether the pixel dimensions changed.
+    pub fn handleConfiguration(self: *WlrSurface) !bool {
+        const config = self.takeConfiguration() orelse return false;
+        if (config.serial) |serial| self.wlr_surface.ackConfigure(serial);
 
         const fractional_scale_ready = if (self.fractional_scale) |fs|
             if (fs.ready) fs.preferred_scale else null
@@ -656,7 +690,7 @@ const WlrSurface = struct {
         // Set the destination even if the first configure matches our initial guess.
         // With no source rectangle, the viewport uses the whole buffer.
         if (self.viewport) |viewport| {
-            if (new_config or dest_width_changed or dest_height_changed)
+            if (config.serial != null or dest_width_changed or dest_height_changed)
                 viewport.setDestination(@intCast(configured.destination_width), @intCast(configured.destination_height));
         }
 
@@ -669,11 +703,12 @@ const WlrSurface = struct {
         self.scale = @intCast(configured.buffer_scale);
 
         self.wl_surface.setBufferScale(configured.buffer_scale);
-        self.wl_egl_window.resize(@intCast(self.width), @intCast(self.height), 0, 0);
+        if (width_changed or height_changed)
+            self.wl_egl_window.resize(@intCast(self.width), @intCast(self.height), 0, 0);
 
         std.log.debug("Surface configured: Buffer={}x{}, Logical={}x{}, Scale={}", .{ self.width, self.height, self.destination_width, self.destination_height, configured.buffer_scale });
 
-        return true;
+        return width_changed or height_changed;
     }
 
     /// Handle a wlroots surface event.
@@ -687,7 +722,6 @@ const WlrSurface = struct {
                     .width = configure.width,
                     .height = configure.height,
                 };
-                self.config_dirty = true;
             },
             .closed => {
                 self.closed = true;
@@ -766,6 +800,7 @@ const FractionalScale = struct {
     preferred_scale: u32 = undefined,
     /// Whether an initial `preferred_scale` event has been received.
     ready: bool = false,
+    dirty: bool = false,
 
     /// Create a new fractional scale object.
     pub fn create(allocator: Allocator, manager: *wp.FractionalScaleManagerV1, surface: *wl.Surface) !*FractionalScale {
@@ -790,12 +825,34 @@ const FractionalScale = struct {
 
         switch (event) {
             .preferred_scale => |preferred_scale| {
+                if (!self.ready or self.preferred_scale != preferred_scale.scale) self.dirty = true;
                 self.preferred_scale = preferred_scale.scale;
                 self.ready = true;
             },
         }
     }
 };
+
+test "preferred scale reuses layer dimensions without acknowledging its serial again" {
+    var out = Output{ .allocator = std.testing.allocator, .output = undefined, .global_name = 1, .id = 1 };
+    var fs = FractionalScale{ .fractional_scale = undefined };
+    var surface: WlrSurface = undefined;
+    surface.output = &out;
+    surface.output_revision = out.revision;
+    surface.fractional_scale = &fs;
+    surface.pending_config = null;
+    FractionalScale.listener(undefined, .{ .preferred_scale = .{ .scale = 120 } }, &fs);
+    try std.testing.expect(surface.takeConfiguration() == null);
+    WlrSurface.listener(undefined, .{ .configure = .{ .serial = 7, .width = 800, .height = 600 } }, &surface);
+    try std.testing.expectEqual(7, surface.takeConfiguration().?.serial.?);
+    try std.testing.expect(surface.takeConfiguration() == null);
+    FractionalScale.listener(undefined, .{ .preferred_scale = .{ .scale = 150 } }, &fs);
+    const change = surface.takeConfiguration().?;
+    try std.testing.expectEqual(800, change.width);
+    try std.testing.expectEqual(600, change.height);
+    try std.testing.expect(change.serial == null);
+    try std.testing.expect(surface.takeConfiguration() == null);
+}
 
 const Resolution = struct {
     width: u32,
@@ -1823,6 +1880,9 @@ const Paper = struct {
             try self.pipeline.resize(.{ .width = self.surface.width, .height = self.surface.height });
         }
         gl.viewport(0, 0, self.surface.width, self.surface.height);
+        // An explicit FPS cap takes precedence over live output metadata.
+        if (self.frame_pacing.target_frame_interval_ns == null and self.surface.output.ready)
+            self.pipeline.base_pass.frame_rate = self.surface.output.refresh_rate;
         self.global_attributes.bind();
         try self.pipeline.render(snapshot);
         if (show_overlay) {
@@ -2548,23 +2608,8 @@ pub fn main() !u8 {
                     try managed.reply(req.id, status);
                 },
             };
-        } else if (watch_overlay) {
-            // Read and flush Wayland even during capped waits; close/removal
-            // and Quiet must retire an overlay without waiting for animation.
+        } else {
             _ = try waitForEvents(display, timeout, null);
-        } else if (!rendered) {
-            // If nothing was rendered, wait for events or the next capped frame time.
-            if (smallest_frame_cap_sleep_time) |sleep_time| {
-                var fds = [_]std.posix.pollfd{.{
-                    .fd = display.getFd(),
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                }};
-                _ = try std.posix.poll(&fds, @intCast(sleep_time / 1_000_000));
-            } else {
-                // If no custom frame rates, and nothing rendered, just block for events.
-                if (display.dispatch() != .SUCCESS) return error.DispatchFailed;
-            }
         }
     }
 
@@ -2628,6 +2673,29 @@ fn frameTimeout(rendered: bool, sleep_ns: ?u64, bounded: bool) i32 {
         return if (bounded) @min(ms, screensaver.recheck_ms) else ms;
     }
     return if (bounded) screensaver.recheck_ms else -1;
+}
+
+test "standalone frame timeout rounds up only positive delays" {
+    try std.testing.expectEqual(1, frameTimeout(false, 1, false));
+    try std.testing.expectEqual(1, frameTimeout(false, 500 * std.time.ns_per_us, false));
+    try std.testing.expectEqual(0, frameTimeout(false, 0, false));
+    try std.testing.expectEqual(-1, frameTimeout(false, null, false));
+}
+
+test "uncapped callbacks do not consume another output's capped deadline" {
+    var capped = FramePacing{ .callback = undefined, .target_frame_interval_ns = 10_000_000, .next_frame_time = 5_000_000 };
+    var uncapped = FramePacing{ .callback = undefined };
+    var ready = true;
+    var other_ready = true;
+    var delay: ?u64 = null;
+    try std.testing.expect(!capped.due(0, &delay, &ready, false, false));
+    try std.testing.expect(uncapped.due(0, &delay, &other_ready, false, false));
+    try std.testing.expectEqual(0, frameTimeout(true, delay, false));
+    delay = null;
+    try std.testing.expect(!uncapped.due(1, &delay, &other_ready, false, false));
+    try std.testing.expect(!capped.due(1, &delay, &ready, false, false));
+    try std.testing.expectEqual(5, frameTimeout(false, delay, false));
+    try std.testing.expect(capped.due(5_000_000, &delay, &ready, false, false));
 }
 
 test "handoff rechecks a stalled compositor without delaying sooner frames or control" {

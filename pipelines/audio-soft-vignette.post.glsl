@@ -18,9 +18,10 @@ void main() {
     float energy = uAudioVisualizer.y;
     float brightness = uAudioVisualizer.w;
     float wave = sin((centered.x - centered.y) * 28.0 + uTime * 2.0) * impact * 0.006 * uStrength;
-    vec3 color = texture(uInputTexture, clamp(vUv + vec2(wave, -wave), 0.0, 1.0)).rgb;
+    vec4 src = texture(uInputTexture, clamp(vUv + vec2(wave, -wave), 0.0, 1.0));
+    vec3 color = src.rgb;
     float vignette = 1.0 - smoothstep(0.35, 0.82, radius);
     color = mix(color * (0.92 + vignette * 0.08), color, 0.55 + brightness * 0.18);
     color += vec3(0.03, 0.02, 0.01) * energy * vignette * uStrength;
-    fragColor = vec4(max(color, vec3(0.0)), 1.0);
+    fragColor = vec4(max(color, vec3(0.0)), src.a);
 }

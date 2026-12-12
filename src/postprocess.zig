@@ -49,11 +49,38 @@ pub const RenderTarget = struct {
     }
 
     pub fn resize(self: *RenderTarget, resolution: shader.Resolution) !void {
+        try resizeTarget(self, resolution);
+    }
+
+    fn replace(self: *RenderTarget, resolution: shader.Resolution) !void {
         const new_target = try init(resolution);
         self.deinit();
         self.* = new_target;
     }
 };
+
+fn resizeTarget(target: anytype, resolution: shader.Resolution) !void {
+    if (std.meta.eql(target.resolution, resolution)) return;
+    try target.replace(resolution);
+}
+
+test "same-size resize preserves target state without reallocation" {
+    const Target = struct {
+        resolution: shader.Resolution,
+        allocations: usize = 1,
+
+        fn replace(self: *@This(), size: shader.Resolution) !void {
+            self.allocations += 1;
+            self.resolution = size;
+        }
+    };
+    const original = Target{ .resolution = .{ .width = 800, .height = 600 } };
+    var target = original;
+    try resizeTarget(&target, original.resolution);
+    try std.testing.expectEqualDeep(original, target);
+    try resizeTarget(&target, .{ .width = 801, .height = 600 });
+    try std.testing.expectEqual(2, target.allocations);
+}
 
 fn configureTexture2D(texture: gl.Texture, resolution: shader.Resolution) void {
     bindTexture2D(texture);

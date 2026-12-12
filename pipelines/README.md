@@ -49,11 +49,6 @@ strength = 0.55
 
 [[passes]]
 kind = postprocess
-effect = impact_flash
-strength = 0.75
-
-[[passes]]
-kind = postprocess
 path = "audio-soft-vignette.post.glsl"
 strength = 0.85
 
@@ -114,7 +109,7 @@ values are tuning hints, not hard validation limits.
 
 Custom postprocess shader files are full GLSL 330 core fragment shaders. They
 sample the previous pass from `uInputTexture` using normalized coordinates and
-write `fragColor`.
+write `fragColor`. Preserve the sampled alpha so `--opacity` still applies.
 
 Available inputs:
 
@@ -140,9 +135,9 @@ uniform vec4 uAudioVisualizer;
 uniform float uStrength;
 
 void main() {
-    vec3 color = texture(uInputTexture, vUv).rgb;
-    color += vec3(0.08, 0.04, 0.02) * uAudioVisualizer.x * uStrength;
-    fragColor = vec4(color, 1.0);
+    vec4 src = texture(uInputTexture, vUv);
+    src.rgb += vec3(0.08, 0.04, 0.02) * uAudioVisualizer.x * uStrength;
+    fragColor = src;
 }
 ```
 

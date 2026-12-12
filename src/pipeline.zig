@@ -98,13 +98,14 @@ pub const PipelineRunner = struct {
     }
 
     pub fn resize(self: *PipelineRunner, resolution: shader.Resolution) !void {
-        self.base_pass.resolution = resolution;
+        if (std.meta.eql(self.base_pass.resolution, resolution)) return;
         if (self.render_targets) |targets| {
             for (targets[0..self.render_target_count]) |*target| try target.resize(resolution);
         }
         if (self.post_passes) |passes| {
             for (passes[0..self.post_pass_count]) |*pass| pass.resolution = resolution;
         }
+        self.base_pass.resolution = resolution;
     }
 
     // The last draw writes RGB * gain and the shader's unchanged alpha.
