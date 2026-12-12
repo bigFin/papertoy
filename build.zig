@@ -76,6 +76,10 @@ pub fn build(b: *std.Build) void {
     exe_unit_tests.linkSystemLibrary("wayland-client");
     exe_unit_tests.linkSystemLibrary("wayland-egl");
     exe_unit_tests.linkSystemLibrary("EGL");
+    for ([_]*std.Build.Step.Compile{ exe, exe_unit_tests }) |artifact| {
+        artifact.linkSystemLibrary("png");
+        artifact.addCSourceFile(.{ .file = b.path("src/png_reader.c") });
+    }
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
     run_exe_unit_tests.setEnvironmentVariable("PAPERTOY_DEFAULT_SHADER", "test-shader.glsl");
 

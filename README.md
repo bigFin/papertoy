@@ -38,8 +38,8 @@ Shader: *Auroras* by Nimitz - https://www.shadertoy.com/view/XtGGRt
 
 You'll most likely have these installed if you have a Wayland compositor anyway.
 
-- Debian and variants: `libwayland-client0 libwayland-egl1 libegl1 libglvnd0 libffi8`
-- Gentoo: `dev-util/wayland media-libs/glvnd dev-libs/libffi`
+- Debian and variants: `libwayland-client0 libwayland-egl1 libegl1 libglvnd0 libffi8 libpng16-16` (or `libpng16-16t64`)
+- Gentoo: `dev-util/wayland media-libs/glvnd dev-libs/libffi media-libs/libpng`
 
 ## Install
 
@@ -74,8 +74,8 @@ $ papertoy /path/to/shader.glsl
 ```
 
 > [!IMPORTANT]
-> Use `--channel` for [noise and audio textures](#shadertoy-texture-channels).
-> Local images and buffers are not yet supported as channel sources.
+> Use `--channel` for [local PNG, noise and audio textures](#shadertoy-texture-channels).
+> Buffer passes are not yet supported as channel sources.
 
 ### Check a shader without changing the wallpaper
 
@@ -150,6 +150,7 @@ feedback-tunnel, and custom GLSL postprocess presets under
 ```sh
 papertoy shader.glsl --channel 0=noise-rgba-256,filter=mipmap --channel 1=noise-gray-256
 papertoy shader.glsl --audio-reactive --channel 0=audio
+papertoy shader.glsl --channel 0=path/to/image.png,filter=mipmap,wrap=repeat,vflip=true
 ```
 
 Use `--channel` once per slot (0–3) with a standalone shader. Sample
@@ -160,6 +161,19 @@ The number is the width and height in pixels. Options are `filter=linear|nearest
 `wrap=repeat|clamp` and `vflip=false|true` (first value is the noise default).
 `iChannelResolution[i]` is `(width, height, 1)` for a texture and zero otherwise.
 With channels enabled, missing slots sample opaque black.
+
+For a local PNG, use a `.png` path or `file=` for other extensions, built-in
+names or commas (e.g. `--channel 0=file=my,tex.png,filter=nearest`). With
+`file=`, only `,filter=`, `,wrap=` and `,vflip=` start options. CLI paths are
+relative to the working directory; pipeline paths are relative to the TOML file.
+Paper Toy reads regular files at startup, never downloads images, and uploads
+RGBA8 without gamma or sRGB conversion. Limits: 32 MiB per file, 4096 pixels
+per axis, 64 MiB decoded per image, 128 MiB decoded across slots. The same
+path and orientation share storage even with different samplers.
+
+PNG defaults are `filter=linear,wrap=repeat,vflip=false`. The top PNG row
+maps to `uv.y = 0`. Use `vflip=true` to put it at `uv.y = 1` for shaders
+using bottom-left `gl_FragCoord` coordinates.
 
 `audio` defaults to linear filtering, clamp and no flip. Read `.r` at `y=0.25`
 for the spectrum and `y=0.75` for the waveform. `vflip=true` swaps these rows
@@ -228,6 +242,7 @@ the smaller default package: `nix run . -- --demo`.
 #### Dependencies
 
 - Zig 0.15.2
+- `libpng` (Debian: `libpng-dev`; Gentoo: `media-libs/libpng`)
 - `libwayland`
   - Debian and variants: `libwayland-dev`
   - Gentoo: `dev-util/wayland`

@@ -1351,6 +1351,8 @@ test "CLI channels collect distinct slots and require standalone shaders" {
     try std.testing.expectError(error.PipelineChannels, testCliAudio(&(args ++ .{ "--pipeline", "p.toml" }), false));
     cli_channels = channels.empty;
     try std.testing.expectError(error.DemoChannels, testCliAudio(&(args ++ .{"--demo"}), false));
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.ManagedChannels, testCliAudio(&.{ "--channel", "0=file=missing,local.png" }, true));
 }
 
 test "CLI audio strengths tune only explicitly selected responses" {
@@ -1744,7 +1746,7 @@ pub fn printUsage() !void {
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
         \\  --pipeline <file> Use a TOML pipeline file instead of a direct shader path
         \\  --channel <spec>  Repeat for slots 0..3: 0=noise-rgba-256[,filter=linear,wrap=repeat,vflip=false]
-        \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64, audio (standalone only)
+        \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64, audio, path.png or file=path
         \\                    Audio defaults to clamp and requires --audio-reactive for capture
         \\  --output <config>  Configure individual outputs. Can be specified multiple times.
         \\                     Format: "id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]"
@@ -2571,7 +2573,14 @@ pub fn main() !u8 {
     else
         .sink;
 
-    const slots = if (pipeline_file_config) |config| config.channels else cli_channels;
+    const requested = if (pipeline_file_config) |config| config.channels else cli_channels;
+    var failed_slot: usize = undefined;
+    var prepared = channels.Prepared.init(allocator, requested, &failed_slot) catch |err| {
+        std.log.err("failed to load PNG for iChannel{d} '{s}': {s}", .{ failed_slot, requested[failed_slot].source.image.path, @errorName(err) });
+        return 1;
+    };
+    defer prepared.deinit(allocator);
+    const slots = prepared.slots;
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
         .texture_requested = channels.hasAudio(slots),
         .enabled = if (pipeline_file_config) |config|

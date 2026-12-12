@@ -39,6 +39,7 @@
         ++ (with env.pkgs; [
           wayland
           libglvnd
+          libpng
         ]);
     in
       with env.pkgs.lib; rec {
@@ -54,6 +55,7 @@
           buildInputs = with env.pkgs; [
             wayland
             libglvnd
+            libpng
           ];
 
           # We're linking against stuff like libwayland-client.so so we need the system

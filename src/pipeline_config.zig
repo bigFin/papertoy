@@ -229,6 +229,9 @@ pub const FileConfig = struct {
 
     pub fn deinit(self: *FileConfig, allocator: Allocator) void {
         allocator.free(self.base_path);
+        for (self.channels) |spec| {
+            if (spec.source == .image) allocator.free(spec.source.image.path);
+        }
         if (self.audio_target) |target| allocator.free(target);
         for (self.postprocess_passes[0..self.post_count]) |*pass| {
             if (pass.path) |path| allocator.free(path);
@@ -468,6 +471,28 @@ test "pipeline audio textures require explicit permission even with modulation" 
     cfg.audio_enabled = true;
     try std.testing.expect(cfg.captureEnabled(false, false));
     try std.testing.expect(!cfg.captureEnabled(true, true));
+}
+
+test "base PNG paths are owned and relative to the pipeline, not cwd" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(a, &tmp, "pipeline.toml");
+    defer a.free(path);
+    const text =
+        \\[[passes]]
+        \\kind=base
+        \\path="a"
+        \\channels=["0=textures/a.png,filter=mipmap,vflip=true", "1=file=/tmp/a,b.png"]
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "pipeline.toml", .data = text });
+    var cfg = try loadFileConfig(a, path);
+    defer cfg.deinit(a);
+    const expected = try testingTmpPath(a, &tmp, "textures/a.png");
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, cfg.channels[0].source.image.path);
+    try std.testing.expect(cfg.channels[0].vflip and cfg.channels[0].filter == .mipmap);
+    try std.testing.expectEqualStrings("/tmp/a,b.png", cfg.channels[1].source.image.path);
 }
 
 test "base channels accept inline and multiline arrays with quoted options" {
@@ -1143,8 +1168,16 @@ const PipelineFileParser = struct {
             return error.InvalidPipelineSyntax;
         }
 
+        // Parsed paths still borrow the TOML source. Transfer only resolved,
+        // owned paths so partial failures are safe for FileConfig.deinit.
+        for (self.current_pass_channels, &self.result.channels) |spec, *dest| {
+            var resolved = spec;
+            if (spec.source == .image) {
+                resolved.source.image.path = try resolvePipelinePath(self.allocator, self.pipeline_path, spec.source.image.path);
+            }
+            dest.* = resolved;
+        }
         self.base_value = path;
-        self.result.channels = self.current_pass_channels;
         self.base_value_line = self.current_pass_path_line;
         self.current_pass_path = null;
     }

@@ -2,12 +2,22 @@
 const std = @import("std");
 const gl = @import("zgl").binding;
 const noise = @import("noise.zig");
+const png = @import("image_texture.zig");
 const TextureSnapshot = @import("audio_texture.zig").TextureSnapshot;
 
 pub const NoiseKind = noise.NoiseKind;
 pub const Wrap = enum { repeat, clamp };
 pub const Filter = enum { linear, nearest, mipmap };
-pub const ChannelSource = union(enum) { none, audio, noise: NoiseKind };
+pub const ChannelSource = union(enum) {
+    none,
+    audio,
+    noise: NoiseKind,
+    image: struct {
+        path: []const u8,
+        decoded: ?png.Image = null,
+        shared_with: ?usize = null,
+    },
+};
 pub const ChannelSpec = struct {
     source: ChannelSource = .none,
     wrap: Wrap = .repeat,
@@ -29,9 +39,21 @@ pub fn hasAudio(self: Channels) bool {
 
 pub fn parseChannelArg(text: []const u8) !struct { slot: u2, spec: ChannelSpec } {
     if (text.len < 2 or text[0] < '0' or text[0] > '3' or text[1] != '=') return error.InvalidChannelSlot;
-    var parts = std.mem.splitScalar(u8, text[2..], ',');
-    const source = parts.next().?;
-    const kind: ChannelSource = if (std.mem.eql(u8, source, "audio"))
+    const explicit = std.mem.startsWith(u8, text[2..], "file=");
+    const body = if (explicit) text[2 + "file=".len ..] else text[2..];
+    // With file= only a comma introducing an option starts the option list.
+    var end: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, end, ',')) |comma| {
+        end = comma;
+        const tail = body[comma + 1 ..];
+        if (!explicit or std.mem.startsWith(u8, tail, "filter=") or std.mem.startsWith(u8, tail, "wrap=") or std.mem.startsWith(u8, tail, "vflip=")) break;
+        end += 1;
+    } else end = body.len;
+    const source = body[0..end];
+    if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.UnknownChannelSource;
+    const kind: ChannelSource = if (explicit or std.ascii.endsWithIgnoreCase(source, ".png"))
+        .{ .image = .{ .path = source } }
+    else if (std.mem.eql(u8, source, "audio"))
         .audio
     else if (std.mem.eql(u8, source, "noise-rgba-256"))
         .{ .noise = .rgba_256 }
@@ -44,6 +66,8 @@ pub fn parseChannelArg(text: []const u8) !struct { slot: u2, spec: ChannelSpec }
     var spec = ChannelSpec{ .source = kind, .wrap = if (kind == .audio) .clamp else .repeat };
     const Option = enum { wrap, filter, vflip };
     var seen = std.EnumSet(Option).initEmpty();
+    var parts = std.mem.splitScalar(u8, body[end..], ',');
+    _ = parts.next();
     while (parts.next()) |part| {
         const eq = std.mem.indexOfScalar(u8, part, '=') orelse return error.InvalidChannelOption;
         const key = std.meta.stringToEnum(Option, part[0..eq]) orelse return error.UnknownChannelOption;
@@ -70,10 +94,48 @@ const AudioTexture = struct {
     mipmap: bool = false,
 };
 
-// All handles belong to the base shader's unshared context. No CPU storage
-// survives init, so abandoning the context needs no separate cleanup.
+// One owner across all outputs, including outputs connected after startup.
+// Paths are borrowed from the CLI arguments or the pipeline file config.
+pub const Prepared = struct {
+    slots: Channels,
+
+    pub fn init(allocator: std.mem.Allocator, slots: Channels, failed_slot: *usize) !Prepared {
+        var self = Prepared{ .slots = empty };
+        errdefer self.deinit(allocator);
+        var remaining: usize = png.budget;
+        for (slots, &self.slots, 0..) |source, *spec, i| {
+            spec.* = source;
+            if (spec.source != .image) continue;
+            const image = &spec.source.image;
+            image.* = .{ .path = source.source.image.path };
+            for (self.slots[0..i], 0..) |prev, j| {
+                if (prev.source != .image or prev.vflip != spec.vflip or !std.mem.eql(u8, prev.source.image.path, image.path)) continue;
+                image.shared_with = j;
+                image.decoded = prev.source.image.decoded;
+                break;
+            } else {
+                failed_slot.* = i;
+                image.decoded = try png.load(allocator, image.path, spec.vflip, remaining);
+                remaining -= image.decoded.?.pixels.len;
+            }
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Prepared, allocator: std.mem.Allocator) void {
+        for (self.slots) |spec| {
+            if (spec.source != .image or spec.source.image.shared_with != null) continue;
+            if (spec.source.image.decoded) |image| image.deinit(allocator);
+        }
+        self.slots = empty;
+    }
+};
+
+// All handles belong to the base shader's unshared context. CPU image
+// storage stays with Prepared, never with the context.
 pub const ChannelResources = struct {
-    noise_textures: [4]u32 = @splat(0),
+    static_textures: [4]u32 = @splat(0),
+    static_slots: [4]usize = .{ 0, 1, 2, 3 },
     samplers: [4]u32 = @splat(0),
     black: u32 = 0,
     // Index 0 is normal, 1 is flipped. Slots borrow the orientation's texture.
@@ -94,6 +156,7 @@ pub const ChannelResources = struct {
         var self: ChannelResources = .{};
         errdefer self.deinit();
         gl.activeTexture(gl.TEXTURE0);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         defer gl.bindTexture(gl.TEXTURE_2D, 0);
         gl.genTextures(1, &self.black);
         gl.bindTexture(gl.TEXTURE_2D, self.black);
@@ -122,13 +185,24 @@ pub const ChannelResources = struct {
                     }
                     resolution[i] = .{ 512, 2, 1, 0 };
                 },
+                .image => |ref| {
+                    const image = ref.decoded orelse return error.ChannelUploadFailed;
+                    const index = ref.shared_with orelse i;
+                    self.static_slots[i] = index;
+                    const id = &self.static_textures[index];
+                    if (index == i) gl.genTextures(1, id);
+                    gl.bindTexture(gl.TEXTURE_2D, id.*);
+                    if (index == i) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(image.width), @intCast(image.height), 0, gl.RGBA, gl.UNSIGNED_BYTE, image.pixels.ptr);
+                    if (spec.filter == .mipmap) gl.generateMipmap(gl.TEXTURE_2D);
+                    resolution[i] = .{ @floatFromInt(image.width), @floatFromInt(image.height), 1, 0 };
+                },
                 .noise => |kind| {
                     const n = kind.side();
                     const bytes = try allocator.alloc(u8, n * n * 4);
                     defer allocator.free(bytes);
                     noise.generate(kind, spec.vflip, bytes);
-                    gl.genTextures(1, &self.noise_textures[i]);
-                    gl.bindTexture(gl.TEXTURE_2D, self.noise_textures[i]);
+                    gl.genTextures(1, &self.static_textures[i]);
+                    gl.bindTexture(gl.TEXTURE_2D, self.static_textures[i]);
                     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(n), @intCast(n), 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes.ptr);
                     if (spec.filter == .mipmap) gl.generateMipmap(gl.TEXTURE_2D);
                     resolution[i] = .{ @floatFromInt(n), @floatFromInt(n), 1, 0 };
@@ -168,7 +242,7 @@ pub const ChannelResources = struct {
     pub fn bind(self: *const ChannelResources) void {
         for (0..4) |i| {
             gl.activeTexture(gl.TEXTURE0 + @as(u32, @intCast(i)));
-            const id = if (self.audio_slots[i]) |orientation| self.audio[orientation].id else self.noise_textures[i];
+            const id = if (self.audio_slots[i]) |orientation| self.audio[orientation].id else self.static_textures[self.static_slots[i]];
             gl.bindTexture(gl.TEXTURE_2D, if (id == 0) self.black else id);
             gl.bindSampler(@intCast(i), self.samplers[i]);
         }
@@ -185,7 +259,7 @@ pub const ChannelResources = struct {
 
     pub fn deinit(self: *ChannelResources) void {
         gl.deleteSamplers(4, &self.samplers);
-        gl.deleteTextures(4, &self.noise_textures);
+        gl.deleteTextures(4, &self.static_textures);
         for (&self.audio) |*texture| {
             if (texture.id != 0) gl.deleteTextures(1, &texture.id);
         }
@@ -193,6 +267,52 @@ pub const ChannelResources = struct {
         self.* = .{};
     }
 };
+
+test "PNG slots distinguish sampler options and explicit filenames with commas" {
+    var slots = empty;
+    try add(&slots, "0=file=my,tex.png,filter=nearest");
+    try add(&slots, "1=file=my,tex.png,wrap=clamp,filter=linear,vflip=true");
+    try add(&slots, "2=a.PNG");
+    try add(&slots, "3=file=audio");
+    try std.testing.expectEqualStrings("audio", slots[3].source.image.path);
+    try std.testing.expectEqualStrings("my,tex.png", slots[0].source.image.path);
+    try std.testing.expectEqualStrings(slots[0].source.image.path, slots[1].source.image.path);
+    try std.testing.expect(slots[0].filter == .nearest and slots[0].wrap == .repeat and !slots[0].vflip);
+    try std.testing.expect(slots[1].filter == .linear and slots[1].wrap == .clamp and slots[1].vflip);
+    try std.testing.expect(slots[2].filter == .linear and slots[2].wrap == .repeat and !slots[2].vflip);
+}
+
+test "PNG preparation shares by orientation and cleans up after a later slot fails" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "test.png" });
+    defer a.free(path);
+    const missing = try std.fs.path.join(a, &.{ dir, "missing.png" });
+    defer a.free(missing);
+    var buf: [128]u8 = undefined;
+    const gray = try std.fmt.hexToBytes(&buf, "89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a49444154789c63300300003800370ba8cab70000000049454e44ae426082");
+    try tmp.dir.writeFile(.{ .sub_path = "test.png", .data = gray });
+    var slots = empty;
+    for (&slots) |*spec| spec.source = .{ .image = .{ .path = path } };
+    slots[0].filter = .nearest;
+    slots[1].wrap = .clamp;
+    slots[1].vflip = true;
+    slots[2].filter = .mipmap;
+    slots[3].source.image.path = missing;
+    var failed: usize = undefined;
+    try std.testing.expectError(error.FileNotFound, Prepared.init(a, slots, &failed));
+    try std.testing.expectEqual(3, failed);
+    slots[3] = .{};
+    var ready = try Prepared.init(a, slots, &failed);
+    defer ready.deinit(a);
+    const first = ready.slots[0].source.image.decoded.?.pixels;
+    try std.testing.expect(first.ptr != ready.slots[1].source.image.decoded.?.pixels.ptr);
+    try std.testing.expect(first.ptr == ready.slots[2].source.image.decoded.?.pixels.ptr);
+    try std.testing.expectEqual(0, ready.slots[2].source.image.shared_with.?);
+}
 
 test "audio slots have independent samplers" {
     var slots = empty;
@@ -240,6 +360,9 @@ test "reject malformed channel arguments" {
         "01=noise-rgba-64",
         "0noise-rgba-64",
         "0=",
+        "0=file=",
+        "0=file=,filter=linear",
+        "0=tex.png,filter=bogus",
         "0=unknown",
         "0=noise-rgba-64,",
         "0=noise-rgba-64,,wrap=repeat",

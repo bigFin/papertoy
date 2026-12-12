@@ -23,14 +23,18 @@ Put `channels` on the base pass only, instead of passing `--channel` with
 kind = base
 path = "shader.glsl"
 channels = [
-  "0=noise-rgba-256,filter=mipmap,wrap=repeat",
+  "0=textures/albedo.png,filter=mipmap,wrap=repeat,vflip=true",
   "1=noise-gray-256",
   "2=audio",
   "3=noise-rgba-64,filter=nearest,wrap=clamp,vflip=true",
 ]
 ```
 
-These are built-in sources, not file paths. The
+Local PNG paths resolve from the directory containing the pipeline file,
+just like shader paths. Slot 0 above reads `textures/albedo.png` beside the
+pipeline and places its top row at `uv.y = 1`. The default `vflip=false`
+places that row at `uv.y = 0`. Files must be regular files up to 32 MiB,
+at most 4096 pixels per axis and 64 MiB decoded (128 MiB across slots). The
 [same sampler options and defaults](../README.md#shadertoy-texture-channels)
 apply as on the command line. The array can also fit on one line.
 

@@ -5,12 +5,67 @@ import argparse
 import contextlib
 from pathlib import Path
 import signal
+import struct
 import tempfile
+import zlib
 
-from wayland_fixture import Desktop, TARGET, PEER, Failure, center, checkpoint, interrupt, pixels, start_sway, until
+from wayland_fixture import Desktop, TARGET, PEER, Failure, center, checkpoint, frame, interrupt, pixels, start_sway, until
+
+
+def check_png(d):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+    red, green, blue, yellow = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)
+    image = d.root / 'textures' / 'four,colors.png'
+    image.parent.mkdir()
+    raw = bytes((0, *red, *green, 0, *blue, *yellow))
+    image.write_bytes(b'\x89PNG\r\n\x1a\n'
+                      + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+                      + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+    shader = d.root / 'png.glsl'
+    pipeline = d.root / 'png.toml'
+    for flip in (False, True):
+        label = 'png-pipeline' if flip else 'png-cli'
+        path = image.relative_to(pipeline.parent) if flip else image
+        specs = [f'0=file={path},wrap=repeat,filter=nearest,vflip=false',
+                 f'1=file={path},wrap=clamp,filter=linear,vflip=true',
+                 f'3=file={path},filter=mipmap']
+        shader.write_text("""
+void mainImage(out vec4 c, in vec2 p) {
+    bool ok = iChannelResolution[0] == vec3(2,2,1) && iChannelResolution[1] == vec3(2,2,1)
+        && iChannelResolution[3] == vec3(2,2,1) && textureSize(iChannel3,1) == ivec2(1)
+        && iChannelTime[0] == 0. && iChannelTime[1] == 0. && iChannelTime[3] == 0.
+        && texture(iChannel0,vec2(1.375,.25)) == vec4(1,0,0,1)
+        && texture(iChannel1,vec2(1.375,.25)) == vec4(1,1,0,1)
+        && all(lessThan(abs(texture(iChannel1,vec2(.5,.25)).rgb - vec3(.5)),vec3(.005)))
+        && all(lessThan(abs(textureLod(iChannel3,vec2(.5),1.).rgb - vec3(.5,.5,.25)),vec3(.005)));
+    vec2 uv = .25 + .5 * floor(2. * p / iResolution.xy);
+    c = ok ? texture(CHANNEL, uv) : vec4(1,0,1,1);
+}
+""".replace('CHANNEL', 'iChannel1' if flip else 'iChannel0'))
+        if flip:
+            assert d.cwd != pipeline.parent
+            pipeline.write_text('[[passes]]\nkind=base\npath="png.glsl"\nchannels=['
+                                + ','.join(f'"{spec}"' for spec in specs) + ']\n')
+            args = ['--pipeline', pipeline]
+        else:
+            args = [arg for spec in specs for arg in ('--channel', spec)] + [shader]
+        with d.app(label, '--no-audio', *args):
+            for output in (TARGET, PEER):
+                def sample():
+                    w, h, data, ppm = frame(d, output)
+                    rgb = [tuple(data[i:i+3]) for y in (h//4, 3*h//4) for x in (w//4, 3*w//4)
+                           for i in [(y*w+x)*3]]
+                    (d.logs / f'{label}-{output}.ppm').write_bytes(ppm)
+                    # The compositor captures top first, opposite GL's y axis.
+                    if rgb == ([red, green, blue, yellow] if flip else [blue, yellow, red, green]):
+                        return rgb
+                print(label, output, until(label + output, sample), flush=True)
 
 
 def check(d):
+    check_png(d)
     shader = d.root / 'channels.glsl'
     shader.write_text("""
 void mainImage(out vec4 c, in vec2 p) {
