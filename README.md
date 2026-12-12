@@ -93,20 +93,22 @@ For managed playback, see the [pipe protocol](tests/managed-apply.py).
 
 - `--output <config>`: Configure individual outputs. Can be specified multiple times.
 
-  **Format:** `id=<name>[,resolution=<WxH>][,frame-rate=<fps>][,layer=<layer>]`
+  **Format:** `id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]`
 
   For compatibility with older versions, `--output <name>` is also accepted as shorthand for `--output "id=<name>"`.
 
   **Parameters:**
   - `id`: The name of the output (e.g., `DP-1`, `HDMI-A-1`). Run `swaymsg -t get_outputs` or similar to find yours.
   - `resolution`: Set the shader's render size in pixels (e.g., `1920x1080`). The result is scaled to fill the output. Requires `wp_viewporter` from the compositor.
+  - `render-scale`: Render at a fraction of this output's native pixel dimensions, e.g. `--output "id=DP-1,render-scale=0.75,frame-rate=30"`.
   - `frame-rate`: Limit the frame rate (e.g., `30`, `60`). Defaults to compositor frame callbacks.
   - `layer`: Set the layer-shell level: `background`, `bottom`, `top`, or `overlay`. Defaults to `background`.
 
 - `--opacity <f>`: Multiply the final shader alpha by a finite value from `0.0` (fully transparent) to `1.0` (opaque). Defaults to `1.0`.
 
 - `--frame-rate <fps>`: Set the default frame rate for selected outputs. Per-output `frame-rate` values override this.
-- `--resolution <WxH>`: Set the default render size in pixels for selected outputs. Per-output `resolution` values override this.
+- `--resolution <WxH>`: Set the default render size in pixels for selected outputs.
+- `--render-scale <factor>`: Multiply each native pixel dimension by `0.25` to `1.0` (default `1.0`). Below `1.0`, dimensions round down to even pixels (minimum 2, except a 1-pixel axis stays 1) and `wp_viewporter` stretches the result to fill the output. `iResolution` reports the render size. Choose either resolution or render scale globally and at most one per output. Either per-output setting replaces the global size setting.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback (the default); `--audio-capture source` selects an input such as a microphone.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
@@ -141,7 +143,7 @@ feedback-tunnel, and custom GLSL postprocess presets under
 **1. Performance Mode (Recommended for 4K)**
 Render at half resolution (1080p on 4K) to save GPU power, but keep the window fullscreen.
 ```console
-$ papertoy shader.glsl --output "id=HDMI-A-1,resolution=1920x1080"
+$ papertoy shader.glsl --render-scale 0.5
 ```
 
 **2. Multi-Monitor Setup**

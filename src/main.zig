@@ -437,6 +437,7 @@ const WlrSurface = struct {
     /// The custom resolution to use for the surface set by the user. If set,
     /// overrides the output resolution.
     custom_resolution: ?Resolution = null,
+    render_scale: f64,
 
     // --- Wayland Core ---
     /// The Wayland EGL window.
@@ -468,10 +469,11 @@ const WlrSurface = struct {
     closed: bool = false,
 
     /// Create a wlroots surface with EGL for GPU rendering.
-    pub fn createEgl(allocator: Allocator, gl_display: *GLDisplay, compositor: *wl.Compositor, layer_shell: *zwlr.LayerShellV1, fractional_scale_manager: ?*wp.FractionalScaleManagerV1, viewporter: ?*wp.Viewporter, output: *Output, custom_resolution: ?Resolution, layer: Layer) !*WlrSurface {
-        const needs_viewport = fractional_scale_manager != null or custom_resolution != null;
+    pub fn createEgl(allocator: Allocator, gl_display: *GLDisplay, compositor: *wl.Compositor, layer_shell: *zwlr.LayerShellV1, fractional_scale_manager: ?*wp.FractionalScaleManagerV1, viewporter: ?*wp.Viewporter, output: *Output, config: OutputConfig) !*WlrSurface {
+        const render_scale = config.render_scale orelse 1.0;
+        const needs_viewport = fractional_scale_manager != null or config.resolution != null or render_scale < 1.0;
         if (needs_viewport and viewporter == null) {
-            std.log.err("compositor must support wp_viewporter for custom render resolution or fractional scaling", .{});
+            std.log.err("compositor must support wp_viewporter for --resolution, reduced render-scale or fractional scaling", .{});
             return error.NoViewporter;
         }
         const self = try allocator.create(WlrSurface);
@@ -488,7 +490,8 @@ const WlrSurface = struct {
         self.gl_context = try GLContext.init(gl_display);
         errdefer self.gl_context.deinit();
 
-        self.custom_resolution = custom_resolution;
+        self.custom_resolution = config.resolution;
+        self.render_scale = render_scale;
         const initial = computeSurfaceConfiguration(.{
             .configure_width = 0,
             .configure_height = 0,
@@ -498,7 +501,8 @@ const WlrSurface = struct {
             .output_transform = output.transform,
             .has_fractional_scale = fractional_scale_manager != null,
             .fractional_scale = null,
-            .custom_resolution = custom_resolution,
+            .custom_resolution = config.resolution,
+            .render_scale = render_scale,
         });
         self.destination_width = initial.destination_width;
         self.destination_height = initial.destination_height;
@@ -528,7 +532,7 @@ const WlrSurface = struct {
         };
         errdefer _ = egl.eglDestroySurface(self.gl_display.egl_display, self.egl_surface);
 
-        self.wlr_surface = try layer_shell.getLayerSurface(self.wl_surface, output.output, layer.toWlr(), "papertoy");
+        self.wlr_surface = try layer_shell.getLayerSurface(self.wl_surface, output.output, config.layer.toWlr(), "papertoy");
 
         errdefer self.wlr_surface.destroy();
 
@@ -617,11 +621,13 @@ const WlrSurface = struct {
     /// Handle any pending configuration events from the compositor.
     /// Returns whether the surface size changed.
     pub fn handleConfiguration(self: *WlrSurface) !bool {
-        if (!self.config_dirty) return false;
         const config = self.pending_config orelse return false;
 
+        // Output metadata and preferred_scale can change independently of
+        // layer configure. Reuse its logical size, but acknowledge it only once.
+        const new_config = self.config_dirty;
         self.config_dirty = false;
-        self.wlr_surface.ackConfigure(config.serial);
+        if (new_config) self.wlr_surface.ackConfigure(config.serial);
 
         const fractional_scale_ready = if (self.fractional_scale) |fs|
             if (fs.ready) fs.preferred_scale else null
@@ -637,6 +643,7 @@ const WlrSurface = struct {
             .has_fractional_scale = self.fractional_scale != null,
             .fractional_scale = fractional_scale_ready,
             .custom_resolution = self.custom_resolution,
+            .render_scale = self.render_scale,
         });
 
         const width_changed = self.width != configured.buffer_width;
@@ -649,7 +656,8 @@ const WlrSurface = struct {
         // Set the destination even if the first configure matches our initial guess.
         // With no source rectangle, the viewport uses the whole buffer.
         if (self.viewport) |viewport| {
-            viewport.setDestination(@intCast(configured.destination_width), @intCast(configured.destination_height));
+            if (new_config or dest_width_changed or dest_height_changed)
+                viewport.setDestination(@intCast(configured.destination_width), @intCast(configured.destination_height));
         }
 
         if (!width_changed and !height_changed and !dest_width_changed and !dest_height_changed and !scale_changed) return false;
@@ -698,6 +706,7 @@ const SurfaceConfigurationInput = struct {
     has_fractional_scale: bool,
     fractional_scale: ?u32,
     custom_resolution: ?Resolution,
+    render_scale: f64 = 1.0,
 };
 
 const SurfaceConfiguration = struct {
@@ -708,61 +717,44 @@ const SurfaceConfiguration = struct {
     buffer_scale: i32,
 };
 
+const SurfaceAxis = struct { logical: u32, native: u32 };
+
+fn surfaceAxis(configured: u32, physical: u32, scale_120: u64) SurfaceAxis {
+    // A zero configure axis leaves sizing to us. Keep the mode pixels
+    // directly: converting through rounded logical units can lose pixels.
+    if (configured == 0) {
+        return .{
+            .logical = @intCast(@max(1, @as(u64, physical) * 120 / scale_120)),
+            .native = physical,
+        };
+    }
+    return .{ .logical = configured, .native = @intCast(configured * scale_120 / 120) };
+}
+
 fn computeSurfaceConfiguration(input: SurfaceConfigurationInput) SurfaceConfiguration {
-    var logical_width = input.configure_width;
-    var logical_height = input.configure_height;
-
-    if (logical_width == 0 or logical_height == 0) {
-        var output_width = input.output_width;
-        var output_height = input.output_height;
-
-        switch (input.output_transform) {
-            .@"90", .@"270", .flipped_90, .flipped_270 => {
-                std.mem.swap(u32, &output_width, &output_height);
-            },
-            else => {},
-        }
-
-        if (logical_width == 0) logical_width = output_width / input.output_scale;
-        if (logical_height == 0) logical_height = output_height / input.output_scale;
-    }
-
-    if (input.custom_resolution) |resolution| {
-        return .{
-            .buffer_width = resolution.width,
-            .buffer_height = resolution.height,
-            .destination_width = logical_width,
-            .destination_height = logical_height,
-            .buffer_scale = 1,
-        };
-    }
-
-    if (input.has_fractional_scale) {
-        const buffer_width = scaleWithFractionalScale(input.fractional_scale, logical_width);
-        const buffer_height = scaleWithFractionalScale(input.fractional_scale, logical_height);
-        return .{
-            .buffer_width = buffer_width,
-            .buffer_height = buffer_height,
-            .destination_width = logical_width,
-            .destination_height = logical_height,
-            .buffer_scale = 1,
-        };
-    }
-
+    const rotated = switch (input.output_transform) {
+        .@"90", .@"270", .flipped_90, .flipped_270 => true,
+        else => false,
+    };
+    const preferred = if (input.has_fractional_scale) input.fractional_scale else null;
+    const scale_120: u64 = preferred orelse @as(u64, input.output_scale) * 120;
+    const width = surfaceAxis(input.configure_width, if (rotated) input.output_height else input.output_width, scale_120);
+    const height = surfaceAxis(input.configure_height, if (rotated) input.output_width else input.output_height, scale_120);
     return .{
-        .buffer_width = logical_width * input.output_scale,
-        .buffer_height = logical_height * input.output_scale,
-        .destination_width = logical_width,
-        .destination_height = logical_height,
-        .buffer_scale = @intCast(input.output_scale),
+        .buffer_width = if (input.custom_resolution) |r| r.width else renderDimension(width.native, input.render_scale),
+        .buffer_height = if (input.custom_resolution) |r| r.height else renderDimension(height.native, input.render_scale),
+        .destination_width = width.logical,
+        .destination_height = height.logical,
+        .buffer_scale = if (input.custom_resolution != null or input.has_fractional_scale or input.render_scale < 1.0) 1 else @intCast(input.output_scale),
     };
 }
 
-fn scaleWithFractionalScale(preferred_scale: ?u32, size: u32) u32 {
-    return if (preferred_scale) |scale|
-        (size * scale) / 120
-    else
-        size;
+fn renderDimension(native: u32, factor: f64) u32 {
+    if (native <= 1 or factor == 1.0) return native;
+    const raw = @as(f64, @floatFromInt(native)) * factor;
+    // A decimal factor can put an exact even boundary one ULP below it.
+    const pairs: u32 = @intFromFloat(std.math.nextAfter(f64, raw, std.math.inf(f64)) / 2);
+    return std.math.clamp(pairs * 2, 2, native);
 }
 
 /// A fractional scale object, getting the fractional scale for a Wayland surface.
@@ -791,12 +783,6 @@ const FractionalScale = struct {
     pub fn destroy(self: *FractionalScale, allocator: Allocator) void {
         self.fractional_scale.destroy();
         allocator.destroy(self);
-    }
-
-    /// Scale the given size by the preferred scale. If no preferred scale has been set yet,
-    /// this will return the original size.
-    pub fn scaleSize(self: *FractionalScale, size: u32) u32 {
-        return scaleWithFractionalScale(if (self.ready) self.preferred_scale else null, size);
     }
 
     /// The listener callback. This should be passed to `wp.FractionalScaleV1.setListener`.
@@ -877,6 +863,135 @@ test "computeSurfaceConfiguration applies fractional scale with buffer scale one
     try std.testing.expectEqual(@as(i32, 1), configured.buffer_scale);
 }
 
+test "zero configure axes preserve physical pixels at fractional and integer scales" {
+    var input = SurfaceConfigurationInput{
+        .configure_width = 0,
+        .configure_height = 0,
+        .output_width = 3840,
+        .output_height = 2160,
+        .output_scale = 2,
+        .output_transform = .normal,
+        .has_fractional_scale = true,
+        .fractional_scale = 150,
+        .custom_resolution = null,
+        .render_scale = 0.5,
+    };
+    for ([_][3]u32{ .{ 150, 3072, 1728 }, .{ 180, 2560, 1440 }, .{ 0, 1920, 1080 } }) |row| {
+        input.has_fractional_scale = row[0] != 0;
+        input.fractional_scale = if (row[0] == 0) null else row[0];
+        const result = computeSurfaceConfiguration(input);
+        try std.testing.expectEqual(1920, result.buffer_width);
+        try std.testing.expectEqual(1080, result.buffer_height);
+        try std.testing.expectEqual(row[1], result.destination_width);
+        try std.testing.expectEqual(row[2], result.destination_height);
+    }
+}
+
+test "rotated partial configure uses physical mode only on the unspecified axis" {
+    var input = SurfaceConfigurationInput{
+        .configure_width = 0,
+        .configure_height = 800,
+        .output_width = 3840,
+        .output_height = 2160,
+        .output_scale = 2,
+        .output_transform = .@"90",
+        .has_fractional_scale = true,
+        .fractional_scale = 150,
+        .custom_resolution = null,
+        .render_scale = 0.5,
+    };
+    const portrait = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(1080, portrait.buffer_width);
+    try std.testing.expectEqual(500, portrait.buffer_height);
+    try std.testing.expectEqual(1728, portrait.destination_width);
+    try std.testing.expectEqual(800, portrait.destination_height);
+
+    input.output_transform = .@"270";
+    input.configure_width = 800;
+    input.configure_height = 0;
+    input.fractional_scale = 180;
+    input.output_width = 3844; // A logical round trip would lose one physical pixel.
+    const fractional = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(600, fractional.buffer_width);
+    try std.testing.expectEqual(1922, fractional.buffer_height);
+    try std.testing.expectEqual(800, fractional.destination_width);
+    try std.testing.expectEqual(2562, fractional.destination_height);
+
+    input.has_fractional_scale = false;
+    input.fractional_scale = null;
+    const integer = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(800, integer.buffer_width);
+    try std.testing.expectEqual(1922, integer.buffer_height);
+    try std.testing.expectEqual(800, integer.destination_width);
+    try std.testing.expectEqual(1922, integer.destination_height);
+}
+
+test "decimal render factors preserve exact even boundaries but floor smaller values" {
+    try std.testing.expectEqual(1008, renderDimension(1440, try parseRenderScale("0.7")));
+    try std.testing.expectEqual(928, renderDimension(1600, try parseRenderScale("0.58")));
+    try std.testing.expectEqual(1006, renderDimension(1440, 0.699999999));
+    try std.testing.expectEqual(0.5, try parseRenderScale("5e-1"));
+}
+
+test "relative render dimensions round down to pairs only below native" {
+    for ([_][4]u32{
+        .{ 3840, 2160, 1920, 1080 },
+        .{ 2560, 1440, 1280, 720 },
+        .{ 1920, 1080, 960, 540 },
+        .{ 1919, 1079, 958, 538 },
+        .{ 3, 2, 2, 2 },
+    }) |row| {
+        try std.testing.expectEqual(row[2], renderDimension(row[0], 0.5));
+        try std.testing.expectEqual(row[3], renderDimension(row[1], 0.5));
+        try std.testing.expectEqual(row[0], renderDimension(row[0], 1.0));
+    }
+    try std.testing.expectEqual(0, renderDimension(0, 0.25));
+    try std.testing.expectEqual(1, renderDimension(1, 0.25));
+    try std.testing.expectEqual(2, renderDimension(7, 0.25));
+}
+
+test "relative sizing follows backing scale, transform and logical destination" {
+    var input = SurfaceConfigurationInput{
+        .configure_width = 0,
+        .configure_height = 0,
+        .output_width = 3840,
+        .output_height = 2160,
+        .output_scale = 2,
+        .output_transform = .@"90",
+        .has_fractional_scale = false,
+        .fractional_scale = null,
+        .custom_resolution = null,
+        .render_scale = 0.75,
+    };
+    const rotated = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(1620, rotated.buffer_width);
+    try std.testing.expectEqual(2880, rotated.buffer_height);
+    try std.testing.expectEqual(1080, rotated.destination_width);
+    try std.testing.expectEqual(1920, rotated.destination_height);
+    try std.testing.expectEqual(1, rotated.buffer_scale);
+    input.has_fractional_scale = true;
+    try std.testing.expectEqualDeep(rotated, computeSurfaceConfiguration(input));
+    input.has_fractional_scale = false;
+    input.render_scale = 1.0;
+    const native = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(2160, native.buffer_width);
+    try std.testing.expectEqual(2, native.buffer_scale);
+
+    input.configure_width = 1535;
+    input.configure_height = 863;
+    input.has_fractional_scale = true;
+    input.fractional_scale = 150;
+    input.render_scale = 0.5;
+    const fractional = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(958, fractional.buffer_width);
+    try std.testing.expectEqual(538, fractional.buffer_height);
+    try std.testing.expectEqual(1535, fractional.destination_width);
+    try std.testing.expectEqual(863, fractional.destination_height);
+    try std.testing.expectEqual(1, fractional.buffer_scale);
+    input.fractional_scale = 180;
+    try std.testing.expectEqual(1150, computeSurfaceConfiguration(input).buffer_width);
+}
+
 test "custom render resolution keeps the compositor's fullscreen destination" {
     for ([_]?u32{ null, 120, 150 }) |fractional_scale| {
         const configured = computeSurfaceConfiguration(.{
@@ -918,6 +1033,7 @@ const Layer = enum {
 const OutputConfig = struct {
     id: ?[]const u8 = null,
     resolution: ?Resolution = null,
+    render_scale: ?f64 = null,
     frame_rate: ?u32 = null,
     layer: Layer = .background,
 };
@@ -935,7 +1051,7 @@ const OutputConfigCLI = struct {
     }
 };
 
-// A render override is not an output selector. Split only the two numeric
+// A render override is not an output selector. Split only the size and fps
 // fields: the remaining bytes are the exact connector name, never an alias.
 var render_overrides = std.ArrayListUnmanaged(OutputConfig){};
 const RenderOverrideCLI = struct {
@@ -948,11 +1064,14 @@ const RenderOverrideCLI = struct {
         if (name.len == 0 or (size.len == 0 and cap.len == 0)) return error.InvalidRenderOverride;
         const fps = if (cap.len != 0) try std.fmt.parseInt(u32, cap, 10) else null;
         if (fps == 0) return error.FrameRateMustBePositive;
-        const resolution = if (size.len != 0) try parseResolution(size) else null;
+        const prefix = "render-scale=";
+        const relative = std.mem.startsWith(u8, size, prefix);
+        const resolution = if (size.len != 0 and !relative) try parseResolution(size) else null;
+        const factor = if (relative) try parseRenderScale(size[prefix.len..]) else null;
         const a = std.heap.c_allocator;
         const id = try a.dupe(u8, name);
         errdefer a.free(id);
-        try render_overrides.append(a, .{ .id = id, .resolution = resolution, .frame_rate = fps });
+        try render_overrides.append(a, .{ .id = id, .resolution = resolution, .render_scale = factor, .frame_rate = fps });
         return .{};
     }
 };
@@ -966,6 +1085,7 @@ const Options = struct {
     @"render-override": RenderOverrideCLI = .{},
     @"frame-rate": ?u32 = null,
     resolution: ?[]const u8 = null,
+    @"render-scale": ?[]const u8 = null,
     opacity: ?f32 = null,
     brightness: ?[]const u8 = null,
     @"audio-reactive": bool = false,
@@ -1051,6 +1171,22 @@ test "selectInput accepts exactly one of demo, pipeline, or shader" {
     try std.testing.expectError(error.ExpectedShader, selectInput(false, null, &.{ "a", "b" }));
 }
 
+fn parseRenderScale(s: []const u8) !f64 {
+    // parseFloat also accepts Zig literals with separators and hex notation.
+    if (std.mem.indexOfNone(u8, s, "0123456789.eE+-") != null) return error.InvalidRenderScale;
+    const factor = std.fmt.parseFloat(f64, s) catch return error.InvalidRenderScale;
+    if (!std.math.isFinite(factor) or factor < 0.25 or factor > 1.0) return error.InvalidRenderScale;
+    return factor;
+}
+
+fn parseDefaultSize(options: Options) !OutputConfig {
+    if (options.@"render-scale") |s| {
+        if (options.resolution != null) return error.ConflictingRenderSize;
+        return .{ .render_scale = try parseRenderScale(s) };
+    }
+    return .{ .resolution = if (options.resolution) |s| try parseResolution(s) else null };
+}
+
 fn parseResolution(s: []const u8) !Resolution {
     const trimmed = std.mem.trim(u8, s, " \t\r\n");
     var it = std.mem.splitScalar(u8, trimmed, 'x');
@@ -1100,6 +1236,9 @@ fn parseOutputConfigString(allocator: Allocator, s: []const u8) !OutputConfig {
         } else if (std.mem.eql(u8, key, "resolution")) {
             if (config.resolution != null) return error.DuplicateResolution;
             config.resolution = try parseResolution(value);
+        } else if (std.mem.eql(u8, key, "render-scale")) {
+            if (config.render_scale != null) return error.DuplicateRenderScale;
+            config.render_scale = try parseRenderScale(value);
         } else if (std.mem.eql(u8, key, "frame-rate")) {
             if (config.frame_rate != null) return error.DuplicateFrameRate;
             config.frame_rate = std.fmt.parseInt(u32, value, 10) catch |err| switch (err) {
@@ -1117,12 +1256,16 @@ fn parseOutputConfigString(allocator: Allocator, s: []const u8) !OutputConfig {
     }
 
     if (config.id == null) return error.OutputIdRequired;
+    if (config.resolution != null and config.render_scale != null) return error.ConflictingRenderSize;
     return config;
 }
 
-fn applyOutputConfigDefaults(config: *OutputConfig, resolution: ?Resolution, frame_rate: ?u32) void {
-    if (config.resolution == null) config.resolution = resolution;
-    if (config.frame_rate == null) config.frame_rate = frame_rate;
+fn applyOutputConfigDefaults(config: *OutputConfig, defaults: OutputConfig) void {
+    if (config.resolution == null and config.render_scale == null) {
+        config.resolution = defaults.resolution;
+        config.render_scale = defaults.render_scale;
+    }
+    if (config.frame_rate == null) config.frame_rate = defaults.frame_rate;
 }
 
 fn findDuplicateOutputConfig(configs: []const OutputConfig) ?[]const u8 {
@@ -1142,19 +1285,14 @@ const OutputPolicy = struct {
     defaults: OutputConfig,
 
     fn configFor(self: OutputPolicy, name: []const u8) ?OutputConfig {
-        if (self.explicit.len == 0) {
-            for (self.overrides) |sparse| {
-                if (!std.mem.eql(u8, sparse.id.?, name)) continue;
-                var config = sparse;
-                applyOutputConfigDefaults(&config, self.defaults.resolution, self.defaults.frame_rate);
-                return config;
-            }
-            return self.defaults;
+        const all = self.explicit.len == 0;
+        for (if (all) self.overrides else self.explicit) |sparse| {
+            if (!std.mem.eql(u8, sparse.id.?, name)) continue;
+            var config = sparse;
+            applyOutputConfigDefaults(&config, self.defaults);
+            return config;
         }
-        for (self.explicit) |config| {
-            if (std.mem.eql(u8, config.id.?, name)) return config;
-        }
-        return null;
+        return if (all) self.defaults else null;
     }
 };
 
@@ -1217,6 +1355,69 @@ test "parseOutputConfigString rejects ambiguous and duplicate fields" {
     try std.testing.expectError(error.ResolutionMustBePositive, parseOutputConfigString(allocator, "id=DP-1,resolution=0x1080"));
 }
 
+test "global and output render-scale accept only finite factors in range" {
+    const a = std.testing.allocator;
+    inline for (.{ "0.25", "0.5", "0.75", "1.0" }, 1..) |text, i| {
+        const expected: f64 = @as(f64, @floatFromInt(i)) / 4;
+        const defaults = try parseDefaultSize(.{ .@"render-scale" = text });
+        try std.testing.expectEqual(expected, defaults.render_scale.?);
+        const output = try parseOutputConfigString(a, "id=DP-1,render-scale=" ++ text ++ ",frame-rate=30");
+        defer a.free(output.id.?);
+        try std.testing.expectEqual(expected, output.render_scale.?);
+        try std.testing.expectEqual(30, output.frame_rate.?);
+    }
+    inline for (.{ "", "-1", "0.0", "0.1", "0.24999", "1.0001", "1.5", "nan", "inf", "-Inf", "1e500", "0.5px", "0.5.0", "0.5_", "abc" }) |text| {
+        try std.testing.expectError(error.InvalidRenderScale, parseDefaultSize(.{ .@"render-scale" = text }));
+        try std.testing.expectError(error.InvalidRenderScale, parseOutputConfigString(a, "id=DP-1,render-scale=" ++ text));
+    }
+}
+
+test "same scope render size conflicts include explicit native scale" {
+    try std.testing.expectError(error.ConflictingRenderSize, parseDefaultSize(.{ .resolution = "800x600", .@"render-scale" = "1.0" }));
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.ConflictingRenderSize, parseOutputConfigString(a, "id=A,resolution=800x600,render-scale=0.5"));
+    try std.testing.expectError(error.ConflictingRenderSize, parseOutputConfigString(a, "render-scale=1,id=A,resolution=800x600"));
+    try std.testing.expectError(error.DuplicateRenderScale, parseOutputConfigString(a, "id=A,render-scale=1,render-scale=0.5"));
+}
+
+test "output size replaces either global size without losing frame rate defaults" {
+    const a = std.testing.allocator;
+    const fixed = try parseOutputConfigString(a, "id=A,resolution=800x600");
+    defer a.free(fixed.id.?);
+    const relative = try parseOutputConfigString(a, "id=B,render-scale=0.75");
+    defer a.free(relative.id.?);
+    var policy = OutputPolicy{ .explicit = &.{ fixed, relative, .{ .id = "C" } }, .defaults = .{ .render_scale = 0.5, .frame_rate = 30 } };
+    const first = policy.configFor("A").?;
+    try std.testing.expectEqual(800, first.resolution.?.width);
+    try std.testing.expect(first.render_scale == null);
+    try std.testing.expectEqual(30, first.frame_rate.?);
+    try std.testing.expectEqual(0.5, policy.configFor("C").?.render_scale.?);
+    policy.defaults = .{ .resolution = fixed.resolution };
+    const second = policy.configFor("B").?;
+    try std.testing.expectEqual(0.75, second.render_scale.?);
+    try std.testing.expect(second.resolution == null);
+}
+
+test "managed size field accepts relative or absolute size and preserves connector suffix" {
+    const a = std.heap.c_allocator;
+    defer {
+        for (render_overrides.items) |config| a.free(config.id.?);
+        render_overrides.deinit(a);
+        render_overrides = .{};
+    }
+    _ = try RenderOverrideCLI.parse("render-scale=0.5:30:DP:1");
+    _ = try RenderOverrideCLI.parse("800x600::DP-2");
+    _ = try RenderOverrideCLI.parse(":20:DP-3");
+    try std.testing.expectError(error.InvalidRenderScale, RenderOverrideCLI.parse("render-scale=nan::X"));
+    const policy = OutputPolicy{ .explicit = &.{}, .overrides = render_overrides.items, .defaults = .{ .resolution = .{ .width = 640, .height = 480 } } };
+    const config = policy.configFor("DP:1").?;
+    try std.testing.expectEqual(0.5, config.render_scale.?);
+    try std.testing.expect(config.resolution == null);
+    try std.testing.expectEqual(30, config.frame_rate.?);
+    try std.testing.expectEqual(800, policy.configFor("DP-2").?.resolution.?.width);
+    try std.testing.expectEqual(640, policy.configFor("DP-3").?.resolution.?.width);
+}
+
 test "applyOutputConfigDefaults only fills missing values" {
     var config: OutputConfig = .{
         .id = "DP-1",
@@ -1224,7 +1425,7 @@ test "applyOutputConfigDefaults only fills missing values" {
         .frame_rate = null,
     };
 
-    applyOutputConfigDefaults(&config, .{ .width = 1920, .height = 1080 }, 30);
+    applyOutputConfigDefaults(&config, .{ .resolution = .{ .width = 1920, .height = 1080 }, .frame_rate = 30 });
     try std.testing.expectEqual(@as(u32, 1280), config.resolution.?.width);
     try std.testing.expectEqual(@as(u32, 720), config.resolution.?.height);
     try std.testing.expectEqual(@as(u32, 30), config.frame_rate.?);
@@ -1266,7 +1467,7 @@ pub fn printUsage() !void {
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
         \\  --pipeline <file> Use a TOML pipeline file instead of a direct shader path
         \\  --output <config>  Configure individual outputs. Can be specified multiple times.
-        \\                     Format: "id=<name>[,resolution=<WxH>][,frame-rate=<fps>][,layer=<layer>]"
+        \\                     Format: "id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]"
         \\                     Compatibility shorthand: --output <name>
         \\                     Layers: background, bottom, top, overlay (default: background)
         \\                     Example: --output "id=DP-1,frame-rate=60,layer=overlay"
@@ -1275,6 +1476,7 @@ pub fn printUsage() !void {
         \\  --opacity <f>       Multiply final shader alpha by this value (0.0-1.0, default: 1.0)
         \\  --brightness <n>    Final wallpaper RGB percentage (0-100, default: 100); alpha unchanged
         \\  --resolution <WxH> Set a default render size in pixels; the result fills the output
+        \\  --render-scale <factor> Render at 0.25 to 1.0 of native dimensions instead of --resolution
         \\  --audio-reactive   Enable audio-reactive shader inputs from PipeWire
         \\  --no-audio         Never open audio capture (overrides demo, pipeline and audio flags)
         \\  --screensaver      Pause managed backgrounds under these standalone overlays
@@ -1335,6 +1537,15 @@ fn handleArgsError(err: zig_args.Error) !void {
 }
 
 fn logOutputConfigArgsError(err: zig_args.Error) bool {
+    if (std.mem.eql(u8, err.option, "--render-override")) {
+        switch (err.kind) {
+            .invalid_value => |value| {
+                std.log.err("invalid --render-override '{s}': expected [WxH|render-scale=<factor>]:[fps]:name; {s}", .{ value, outputConfigErrorMessage(error.InvalidRenderScale) });
+                return true;
+            },
+            else => return false,
+        }
+    }
     if (!std.mem.eql(u8, err.option, "--output")) return false;
 
     switch (err.kind) {
@@ -1352,17 +1563,20 @@ fn logOutputConfigArgsError(err: zig_args.Error) bool {
 
 fn outputConfigErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
-        error.InvalidOutputConfig => "use --output <name> or --output \"id=<name>[,resolution=<WxH>][,frame-rate=<fps>][,layer=<layer>]\"",
+        error.InvalidOutputConfig => "use --output <name> or --output \"id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]\"",
         error.OutputIdRequired => "expected an output name or id=<name>",
         error.DuplicateFrameRate => "frame-rate was specified more than once",
         error.DuplicateLayer => "layer was specified more than once",
         error.DuplicateOutputId => "id was specified more than once",
         error.DuplicateResolution => "resolution was specified more than once",
+        error.DuplicateRenderScale => "render-scale was specified more than once",
+        error.InvalidRenderScale => "render-scale must be a finite number from 0.25 to 1.0",
+        error.ConflictingRenderSize => "cannot combine resolution and render-scale at the same scope",
         error.InvalidResolutionFormat => "resolution must be in WxH form",
         error.InvalidResolutionValue => "resolution width and height must be integers",
         error.ResolutionOverflow => "resolution is too large",
         error.ResolutionMustBePositive => "resolution width and height must be positive",
-        error.UnknownOutputConfigKey => "supported keys are id, resolution, frame-rate, and layer",
+        error.UnknownOutputConfigKey => "supported keys are id, resolution, render-scale, frame-rate, and layer",
         error.UnknownLayer => "layer must be one of: background, bottom, top, overlay",
         error.FrameRateOverflow => "frame-rate is too large",
         error.FrameRateMustBePositive => "frame-rate must be positive",
@@ -1472,8 +1686,7 @@ const Paper = struct {
             registry.fractional_scale_manager_v1,
             registry.viewporter_v1,
             output,
-            config.resolution,
-            config.layer,
+            config,
         );
 
         errdefer self.surface.deinit();
@@ -1901,15 +2114,12 @@ pub fn main() !u8 {
         }
     }
 
-    const default_resolution = if (options.options.resolution) |resolution|
-        parseResolution(resolution) catch |err| {
-            std.log.err("invalid --resolution '{s}': {}", .{ resolution, err });
-            return 1;
-        }
-    else
-        null;
+    var defaults = parseDefaultSize(options.options) catch |err| {
+        std.log.err("invalid render size: {s}", .{outputConfigErrorMessage(err)});
+        return 1;
+    };
 
-    const default_frame_rate = if (options.options.@"frame-rate") |frame_rate| frame_rate: {
+    defaults.frame_rate = if (options.options.@"frame-rate") |frame_rate| frame_rate: {
         if (frame_rate == 0) {
             std.log.err("frame rate must be positive, got 0", .{});
             return 1;
@@ -2100,13 +2310,10 @@ pub fn main() !u8 {
     else
         recipe_passes;
 
-    for (global_output_configs.items) |*config| {
-        applyOutputConfigDefaults(config, default_resolution, default_frame_rate);
-    }
     const policy = OutputPolicy{
         .explicit = global_output_configs.items,
         .overrides = render_overrides.items,
-        .defaults = .{ .resolution = default_resolution, .frame_rate = default_frame_rate },
+        .defaults = defaults,
     };
     if (findDuplicateOutputConfig(policy.explicit)) |id| {
         std.log.err("duplicate output id in --output config: {s}", .{id});
