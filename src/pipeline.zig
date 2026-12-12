@@ -8,10 +8,12 @@ const gl = @import("zgl");
 const pipeline_config = @import("pipeline_config.zig");
 const postprocess = @import("postprocess.zig");
 const shader = @import("shader.zig");
+const Graph = @import("shadertoy_graph.zig").Graph;
 
 pub const PipelineConfig = pipeline_config.PipelineConfig;
 
 pub const PipelineRunner = struct {
+    graph: ?*Graph = null,
     base_pass: *shader.Shader,
     gain: f32,
     post_passes: ?[]postprocess.PostProcessPass = null,
@@ -25,9 +27,13 @@ pub const PipelineRunner = struct {
 
         const base_config = passes[0];
         if (base_config.kind != .base) return error.InvalidPipelineValue;
-        var self = PipelineRunner{
-            .gain = gain,
-            .base_pass = try shader.Shader.create(
+        const graph = if (config.buffers != null) try Graph.create(allocator, &config) else null;
+        const base = blk: {
+            errdefer if (graph) |g| {
+                g.deinit();
+                g.freeStorage(allocator);
+            };
+            break :blk try shader.Shader.create(
                 allocator,
                 base_config.source orelse return error.InvalidPipelineValue,
                 config.resolution,
@@ -36,8 +42,11 @@ pub const PipelineRunner = struct {
                 base_config.time_modulation,
                 base_config.visual_modulation,
                 base_config.channels,
-            ),
+                config.common_source,
+                .image,
+            );
         };
+        var self = PipelineRunner{ .gain = gain, .base_pass = base, .graph = graph };
         errdefer self.destroy(allocator);
 
         const post_count = passes.len - 1;
@@ -90,6 +99,7 @@ pub const PipelineRunner = struct {
             for (targets[0..self.render_target_count]) |*target| target.deinit();
         }
         self.base_pass.deinit();
+        if (self.graph) |g| g.deinit();
         self.freeStorage(allocator);
     }
 
@@ -98,11 +108,16 @@ pub const PipelineRunner = struct {
         if (self.post_passes) |passes| allocator.free(passes);
         if (self.render_targets) |targets| allocator.free(targets);
         allocator.destroy(self.base_pass);
+        if (self.graph) |g| g.freeStorage(allocator);
     }
 
     pub fn resize(self: *PipelineRunner, resolution: shader.Resolution) !void {
         const targets: []postprocess.RenderTarget = if (self.render_targets) |all| all[0..self.render_target_count] else &.{};
-        if (!try resizeTargets(targets, self.base_pass.resolution, resolution)) return;
+        if (!try resizeOutput(self.graph, targets, self.base_pass.resolution, resolution)) return;
+        if (self.graph != null) {
+            self.base_pass.frame = 0;
+            self.base_pass.shader_time = 0;
+        }
         if (self.post_passes) |passes| {
             for (passes[0..self.post_pass_count]) |*pass| pass.resolution = resolution;
         }
@@ -123,11 +138,23 @@ pub const PipelineRunner = struct {
     }
 
     pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot, image: *const audio.TextureSnapshot) !void {
-        self.base_pass.updateAudioTexture(image);
+        const state = try self.base_pass.beginFrame(snapshot, image);
+        if (self.graph) |g| {
+            errdefer bindDefaultFramebuffer(self.base_pass.resolution);
+            try g.renderBuffers(self.base_pass, &state);
+            if (self.post_pass_count == 0) bindDefaultFramebuffer(self.base_pass.resolution);
+            try self.renderImage(&state);
+            if (gl.binding.getError() != gl.binding.NO_ERROR) return error.FeedbackDrawFailed;
+            g.commit(state.time);
+        } else try self.renderImage(&state);
+        self.base_pass.frame += 1;
+    }
+
+    fn renderImage(self: *PipelineRunner, state: *const shader.FrameState) !void {
         if (self.post_pass_count == 0) {
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            try self.base_pass.render(snapshot);
+            self.base_pass.renderFrame(state);
             return;
         }
 
@@ -136,7 +163,8 @@ pub const PipelineRunner = struct {
         const targets = self.render_targets.?[0..self.render_target_count];
 
         bindRenderTarget(&targets[0]);
-        try self.base_pass.render(snapshot);
+        self.base_pass.renderFrame(state);
+        const snapshot = state.audio_snapshot;
 
         var input_index: usize = 0;
         for (post_passes, 0..) |*pass, i| {
@@ -174,10 +202,61 @@ pub const PipelineRunner = struct {
     }
 };
 
+fn resizeOutput(graph: anytype, targets: anytype, base: shader.Resolution, size: shader.Resolution) !bool {
+    const feedback = graph orelse return resizeTargets(targets, base, size);
+    if (!feedback.invalid and std.meta.eql(base, size)) return false;
+    feedback.invalid = true;
+    try feedback.checkSize(size);
+    _ = try resizeTargets(targets, base, size);
+    try feedback.reset(size);
+    feedback.invalid = false;
+    return true;
+}
+
+test "feedback survives unchanged size but resets after a failed intermediate resize" {
+    const Feedback = struct {
+        invalid: bool = false,
+        fail: bool = true,
+        history: [2]u32 = .{ 11, 12 },
+        fn checkSize(_: *@This(), size: shader.Resolution) !void {
+            if (size.width > 4096) return error.FeedbackBudgetExceeded;
+        }
+        fn reset(self: *@This(), _: shader.Resolution) !void {
+            self.history[0] = 0;
+            if (self.fail) return error.FramebufferIncomplete;
+            self.history[1] = 0;
+        }
+    };
+    const initial = shader.Resolution{ .width = 640, .height = 480 };
+    var g = Feedback{};
+    const graph: ?*Feedback = &g;
+    const Target = struct {
+        fn resize(_: *@This(), _: shader.Resolution) !bool {
+            unreachable;
+        }
+    };
+    const targets: []Target = &.{};
+    try std.testing.expect(!try resizeOutput(graph, targets, initial, initial));
+    try std.testing.expectEqual([2]u32{ 11, 12 }, g.history);
+    try std.testing.expectError(error.FramebufferIncomplete, resizeOutput(graph, targets, initial, .{ .width = 800, .height = 600 }));
+    try std.testing.expect(g.invalid);
+    try std.testing.expectEqual([2]u32{ 0, 12 }, g.history);
+    g.fail = false;
+    try std.testing.expect(try resizeOutput(graph, targets, initial, initial));
+    try std.testing.expect(!g.invalid);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, g.history);
+    g.history = .{ 23, 24 };
+    try std.testing.expectError(error.FeedbackBudgetExceeded, resizeOutput(graph, targets, initial, .{ .width = 8192, .height = 8192 }));
+    try std.testing.expect(g.invalid);
+    try std.testing.expect(try resizeOutput(graph, targets, initial, initial));
+    try std.testing.expect(!g.invalid);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, g.history);
+}
+
 // A failed resize can leave earlier targets ahead of the base pass. Each
 // target already skips matching sizes, so check the base only after repair.
 fn resizeTargets(targets: anytype, base: shader.Resolution, resolution: shader.Resolution) !bool {
-    for (targets) |*target| try target.resize(resolution);
+    for (targets) |*target| _ = try target.resize(resolution);
     return !std.meta.eql(base, resolution);
 }
 

@@ -68,6 +68,31 @@ const VERTEX_SHADER_SOURCE =
     \\}
 ;
 const SHADERTOY_PREAMBLE = @embedFile("shadertoy_preamble.glsl");
+pub const PassRole = enum { image, buffer };
+pub const FrameState = struct {
+    time: f32,
+    time_delta: f32,
+    frame_rate: f32,
+    frame: u32,
+    audio_snapshot: AudioSnapshot,
+    audio_uniforms: AudioUniformPayload,
+    audio_texture: ?*const audio.TextureSnapshot,
+};
+
+const BUFFER_POSTAMBLE =
+    \\#undef mainImage
+    \\void main() {
+    \\    vec4 color = vec4(0.0);
+    \\    papertoyUserMainImage(color, gl_FragCoord.xy);
+    \\    _fragColor = color;
+    \\}
+;
+
+test "plain sources retain the 48 line prefix and feedback is passed through" {
+    try std.testing.expectEqual(48, std.mem.count(u8, SHADERTOY_PREAMBLE, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, SHADERTOY_PREAMBLE, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, BUFFER_POSTAMBLE, "_fragColor = color;") != null);
+}
 const SHADERTOY_POSTAMBLE =
     \\#undef mainImage
     \\
@@ -299,7 +324,7 @@ pub const Shader = struct {
     /// Link the same stages without creating render buffers or drawing. Only the
     /// validator requests logical source numbers; existing wallpapers keep their
     /// historical __LINE__/__FILE__ values.
-    pub fn buildProgram(source: []const u8, comptime mode: enum { render, validate, mapped_diagnostic }) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
+    pub fn buildProgram(source: []const u8, common_source: ?[]const u8, comptime role: PassRole, comptime mode: enum { render, validate, mapped_diagnostic }) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
         var log: [8192]u8 = undefined;
         var used: i32 = 0;
         const vert = gl.Shader.create(.vertex);
@@ -318,8 +343,12 @@ pub const Shader = struct {
             const prefix = if (mode == .mapped_diagnostic) SHADERTOY_PREAMBLE ++ "\n#line 1 1\n" else SHADERTOY_PREAMBLE;
             // OpenGL concatenates these strings directly. Keep the postamble's
             // #undef on its own line even if the shader ends without a newline.
-            const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ SHADERTOY_POSTAMBLE else "\n" ++ SHADERTOY_POSTAMBLE;
-            frag.source(3, &.{ prefix[0..], source, suffix[0..] });
+            const postamble = if (role == .image) SHADERTOY_POSTAMBLE else BUFFER_POSTAMBLE;
+            const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ postamble else "\n" ++ postamble;
+            if (common_source) |common|
+                frag.source(5, &.{ prefix[0..], common, "\n", source, suffix[0..] })
+            else
+                frag.source(3, &.{ prefix[0..], source, suffix[0..] });
             frag.compile();
 
             const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
@@ -346,8 +375,8 @@ pub const Shader = struct {
     }
 
     /// Create the shader program with the given source code and parameters.
-    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation, slots: channel.Channels) Error!*Shader {
-        const program = buildProgram(source, .render) catch |err| switch (err) {
+    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation, slots: channel.Channels, common_source: ?[]const u8, comptime role: PassRole) Error!*Shader {
+        const program = buildProgram(source, common_source, role, .render) catch |err| switch (err) {
             error.VertexFailedToCompile => return error.ShaderFailedToCompile,
             else => |e| return e,
         };
@@ -396,6 +425,12 @@ pub const Shader = struct {
 
     /// Render the shader to the currently bound framebuffer.
     pub fn render(self: *Shader, snapshot: AudioSnapshot) !void {
+        const state = try self.beginFrame(snapshot, null);
+        self.renderFrame(&state);
+        self.frame += 1;
+    }
+
+    pub fn beginFrame(self: *Shader, snapshot: AudioSnapshot, texture: ?*const audio.TextureSnapshot) !FrameState {
         if (self.frame == 0) {
             self.first_rendered = try std.time.Instant.now();
             self.last_rendered = self.first_rendered;
@@ -405,24 +440,41 @@ pub const Shader = struct {
         const total_ns: f32 = @floatFromInt(now.since(self.first_rendered));
         const delta_ns: f32 = @floatFromInt(now.since(self.last_rendered));
 
-        self.uniforms.data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 0 };
-        self.uniforms.data.frame_rate = @floatFromInt(self.frame_rate);
-        self.uniforms.data.frame = @intCast(self.frame);
-        const base_total_time = total_ns / std.time.ns_per_s;
-        const base_delta_time = delta_ns / std.time.ns_per_s;
-        const audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot);
+        var delta = delta_ns / std.time.ns_per_s;
+        const payload = AudioUniformPayload.fromSnapshot(snapshot);
         if (self.time_modulation.enabled) {
-            const modulated_delta = self.time_modulation.advance(&self.shader_time, base_delta_time, audio_uniforms);
-            self.uniforms.data.time = self.shader_time;
-            self.uniforms.data.time_delta = modulated_delta;
+            delta = self.time_modulation.advance(&self.shader_time, delta, payload);
         } else {
-            self.shader_time = base_total_time;
-            self.uniforms.data.time = base_total_time;
-            self.uniforms.data.time_delta = base_delta_time;
+            self.shader_time = total_ns / std.time.ns_per_s;
         }
-        self.draw(audio_uniforms);
         self.last_rendered = now;
-        self.frame += 1;
+        return .{
+            .time = self.shader_time,
+            .time_delta = delta,
+            .frame_rate = @floatFromInt(self.frame_rate),
+            .frame = self.frame,
+            .audio_snapshot = snapshot,
+            .audio_uniforms = payload,
+            .audio_texture = texture,
+        };
+    }
+
+    pub fn renderFrame(self: *Shader, state: *const FrameState) void {
+        if (state.audio_texture) |texture| self.updateAudioTexture(texture);
+        const data = &self.uniforms.data;
+        data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 0 };
+        data.frame_rate = state.frame_rate;
+        data.frame = @intCast(state.frame);
+        data.time = state.time;
+        data.time_delta = state.time_delta;
+        self.draw(state.audio_uniforms);
+    }
+
+    pub fn bindBuffer(self: *Shader, slot: usize, texture: gl.Texture, size: Resolution, time: f32) void {
+        const resources = &self.channels.?;
+        resources.textures[resources.texture_slots[slot]] = @intFromEnum(texture);
+        self.uniforms.data.channel_resolution[slot] = .{ @floatFromInt(size.width), @floatFromInt(size.height), 1, 0 };
+        self.uniforms.data.channel_time[slot] = .{ time, 0, 0, 0 };
     }
 
     /// Draw one silent frame without a wall clock or playback state.

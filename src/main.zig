@@ -56,6 +56,7 @@ test {
     _ = @import("pipeline_config.zig");
     _ = @import("postprocess.zig");
     _ = @import("shader.zig");
+    _ = @import("shadertoy_graph.zig");
     _ = @import("noise.zig");
 }
 
@@ -650,11 +651,16 @@ const WlrSurface = struct {
         return self.wl_surface.frame();
     }
 
+    fn hasConfiguration(self: *const WlrSurface) bool {
+        const config = self.pending_config orelse return false;
+        const scale_dirty = if (self.fractional_scale) |fs| fs.dirty else false;
+        return config.serial != null or scale_dirty or self.output_revision != self.output.revision;
+    }
+
     // Keep the logical size for metadata-only changes, not the consumed serial.
     fn takeConfiguration(self: *WlrSurface) ?LayerConfig {
-        const config = self.pending_config orelse return null;
-        const scale_dirty = if (self.fractional_scale) |fs| fs.dirty else false;
-        if (config.serial == null and !scale_dirty and self.output_revision == self.output.revision) return null;
+        if (!self.hasConfiguration()) return null;
+        const config = self.pending_config.?;
         self.pending_config.?.serial = null;
         self.output_revision = self.output.revision;
         if (self.fractional_scale) |fs| fs.dirty = false;
@@ -1160,10 +1166,12 @@ const ChannelCLI = struct {
 };
 
 fn validateChannels(opts: Options, is_managed: bool) !void {
+    if (opts.common != null and (is_managed or opts.pipeline != null or opts.demo)) return error.StandaloneCommon;
     if (!channels.hasAny(cli_channels)) return;
     if (is_managed) return error.ManagedChannels;
     if (opts.pipeline != null) return error.PipelineChannels;
     if (opts.demo) return error.DemoChannels;
+    for (cli_channels) |spec| if (spec.source == .buffer) return error.BufferRequiresPipeline;
 }
 
 // A render override is not an output selector. Split only the size and fps
@@ -1195,6 +1203,7 @@ const Options = struct {
     demo: bool = false,
     pipeline: ?[]const u8 = null,
     channel: ChannelCLI = .{},
+    common: ?[]const u8 = null,
     output: OutputConfigCLI = .{}, // Dummy field to trigger parsing
     @"all-displays": bool = false, // Explicit only on the private managed interface.
     @"audio-recipe": ?[]const u8 = null,
@@ -1339,6 +1348,9 @@ test "audio channels require explicit capture permission" {
 
 test "CLI channels collect distinct slots and require standalone shaders" {
     defer cli_channels = channels.empty;
+    try std.testing.expectError(error.BufferRequiresPipeline, testCliAudio(&.{ "--channel", "0=buffer:A" }, false));
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.StandaloneCommon, testCliAudio(&.{ "--common", "x" }, true));
     const args = [_][:0]const u8{ "--channel", "0=noise-rgba-256", "--channel", "2=noise-gray-256" };
     _ = try testCliAudio(&(args ++ .{ "--audio-reactive", "--audio-recipe", "soft-glow" }), false);
     try std.testing.expectEqual(channels.NoiseKind.rgba_256, cli_channels[0].source.noise);
@@ -1745,6 +1757,7 @@ pub fn printUsage() !void {
         \\Options:
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
         \\  --pipeline <file> Use a TOML pipeline file instead of a direct shader path
+        \\  --common <path>   Prepend shared GLSL to a standalone shader
         \\  --channel <spec>  Repeat for slots 0..3: 0=noise-rgba-256[,filter=linear,wrap=repeat,vflip=false]
         \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64, audio, path.png or file=path
         \\                    Audio defaults to clamp and requires --audio-reactive for capture
@@ -1912,13 +1925,20 @@ const FramePacing = struct {
     target_frame_interval_ns: ?u64 = null,
     next_frame_time: u64 = 0,
     overlay_gate: screensaver.Gate = .{},
+    resize_suspended: bool = false,
+
+    fn configured(self: *const FramePacing, surface: *const WlrSurface) bool {
+        // A failed resize consumed the last callback without swapping. Only
+        // a fresh configure can wake this paper; no timer or busy retry.
+        return if (self.resize_suspended) surface.hasConfiguration() else surface.pending_config != null;
+    }
 
     fn due(self: *FramePacing, now_ns: u64, smallest_sleep: *?u64, render_frame: *bool, first: bool, covered: bool) bool {
         // Do not consume a callback or advance a deadline while covered. A
         // compositor may not have delivered a callback for the hidden surface.
         const decision = self.overlay_gate.step(covered, first);
         if (decision == .pause) return false;
-        const forced = first or decision == .refresh;
+        const forced = first or self.resize_suspended or decision == .refresh;
         if (!forced and !render_frame.*) return false;
         if (self.target_frame_interval_ns) |interval| {
             if (!forced and now_ns < self.next_frame_time) {
@@ -2002,6 +2022,8 @@ const Paper = struct {
             settings.passes,
         );
         pipeline_configured.passes[0].channels = settings.channels;
+        pipeline_configured.common_source = settings.common_source;
+        pipeline_configured.buffers = settings.buffers;
         self.pipeline = try PipelineRunner.create(allocator, pipeline_configured, settings.opacity, settings.gain);
 
         errdefer self.pipeline.destroy(allocator);
@@ -2071,14 +2093,21 @@ const Paper = struct {
 
     fn frameDue(self: *Paper, now_ns: u64, smallest_sleep: *?u64) bool {
         // No first buffer until we can acknowledge this layer's configure.
-        if (self.surface.pending_config == null) return false;
+        if (!self.frame_pacing.configured(self.surface)) return false;
         return self.frame_pacing.due(now_ns, smallest_sleep, &self.render_frame, !self.presented, self.overlayClaimed());
     }
 
     fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
         try self.surface.makeCurrent();
-        if (try self.surface.handleConfiguration()) {
-            try self.pipeline.resize(.{ .width = self.surface.width, .height = self.surface.height });
+        if (try self.surface.handleConfiguration() or self.frame_pacing.resize_suspended) {
+            self.pipeline.resize(.{ .width = self.surface.width, .height = self.surface.height }) catch |err| switch (err) {
+                error.FeedbackBudgetExceeded, error.FeedbackTextureTooLarge, error.TargetAllocationFailed, error.FramebufferIncomplete, error.FeedbackMipmapFailed => {
+                    self.frame_pacing.resize_suspended = true;
+                    std.log.warn("suspending wallpaper on {s} until the next configuration: {s}", .{ self.surface.output.name.?, @errorName(err) });
+                    return error.ResizeSuspended;
+                },
+            };
+            self.frame_pacing.resize_suspended = false;
         }
         gl.viewport(0, 0, self.surface.width, self.surface.height);
         // An explicit FPS cap takes precedence over live output metadata.
@@ -2102,7 +2131,7 @@ const Paper = struct {
     fn prepare(self: *Paper, source: []const u8) !void {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
-        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, channels.empty);
+        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, channels.empty, null, .image);
     }
 
     fn exchange(self: *Paper) void {
@@ -2124,6 +2153,29 @@ const Paper = struct {
         return self.surface.closed or self.surface.output.removed;
     }
 };
+
+test "suspended resize waits for a fresh configuration then retries without a callback" {
+    var output = Output{ .allocator = std.testing.allocator, .output = undefined, .global_name = 1, .id = 1 };
+    var surface: WlrSurface = undefined;
+    surface.output = &output;
+    surface.output_revision = output.revision;
+    surface.fractional_scale = null;
+    surface.pending_config = .{ .serial = null, .width = 3072, .height = 3072 };
+    var pacing = FramePacing{ .callback = undefined, .resize_suspended = true };
+    var callback = false;
+    var delay: ?u64 = null;
+    try std.testing.expect(!pacing.configured(&surface));
+    WlrSurface.listener(undefined, .{ .configure = .{ .serial = 8, .width = 640, .height = 480 } }, &surface);
+    try std.testing.expect(pacing.configured(&surface));
+    try std.testing.expect(pacing.due(1, &delay, &callback, false, false));
+    try std.testing.expectEqual(8, surface.takeConfiguration().?.serial.?);
+    try std.testing.expect(!pacing.configured(&surface));
+    output.revision += 1;
+    try std.testing.expect(pacing.configured(&surface));
+    pacing.resize_suspended = false;
+    try std.testing.expect(!pacing.due(2, &delay, &callback, false, false));
+    try std.testing.expectEqual(null, delay);
+}
 
 test "covered pacing preserves callback and deadline, then draws without a callback" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -2194,7 +2246,7 @@ const ManagedSet = struct {
             if (!out.removed and self.includes(out)) count += 1;
         }
         if (count == 0 or count != papers.len) return false;
-        for (papers) |paper| if (paper.shouldStop() or paper.pipeline.frame() == 0) return false;
+        for (papers) |paper| if (paper.shouldStop() or paper.frame_pacing.resize_suspended or paper.pipeline.frame() == 0) return false;
         return true;
     }
 
@@ -2274,6 +2326,8 @@ fn pruneStoppedPapers(papers: *std.ArrayListUnmanaged(*Paper)) void {
 
 /// Shared startup resources outlive every paper, including replacements.
 const WallpaperSettings = struct {
+    common_source: ?[]const u8 = null,
+    buffers: ?*const pipeline_config.Buffers = null,
     channels: channels.Channels,
     opacity: f32,
     gain: f32,
@@ -2362,6 +2416,8 @@ pub fn main() !u8 {
     validateChannels(options.options, is_managed) catch |err| {
         std.log.err("{s}", .{switch (err) {
             error.ManagedChannels => "--channel is unavailable in managed mode; use a standalone shader",
+            error.BufferRequiresPipeline => "buffer channels require --pipeline with [[buffers]] definitions",
+            error.StandaloneCommon => "--common requires a standalone shader; use [pipeline].common in pipeline files",
             error.PipelineChannels => "cannot combine --channel with --pipeline; set channels on the base pass instead",
             error.DemoChannels => "cannot combine --channel with --demo; pass a shader file instead",
         }});
@@ -2537,8 +2593,27 @@ pub fn main() !u8 {
     } else null;
     defer if (file_source) |source| allocator.free(source);
     const shader_source = file_source orelse @embedFile("tidelines.glsl");
+    const common_path = if (pipeline_file_config) |*config| config.common_path else options.options.common;
+    const common_source = if (common_path) |path| std.fs.cwd().readFileAlloc(allocator, path, max_shader_file_size) catch |err| {
+        std.log.err("failed to read Common {s}: {s}", .{ path, @errorName(err) });
+        return 1;
+    } else null;
+    defer if (common_source) |source| allocator.free(source);
 
+    var remaining_png_bytes: usize = channels.Prepared.image_budget;
     if (pipeline_file_config) |*config| {
+        for (&config.buffers) |*entry| if (entry.*) |*b| {
+            b.source = std.fs.cwd().readFileAlloc(allocator, b.path, max_shader_file_size) catch |err| {
+                std.log.err("failed to read buffer {s}: {s}", .{ b.path, @errorName(err) });
+                return 1;
+            };
+            var failed: usize = undefined;
+            const ready = channels.Prepared.initWithinBudget(allocator, b.channels, &failed, &remaining_png_bytes) catch |err| {
+                std.log.err("failed to load {s} iChannel{d}: {s}", .{ b.path, failed, @errorName(err) });
+                return 1;
+            };
+            b.channels = ready.slots;
+        };
         for (config.postprocess_passes[0..config.post_count]) |*pass| {
             const path = pass.path orelse continue;
             pass.source = std.fs.cwd().readFileAlloc(allocator, path, max_shader_file_size) catch |err| switch (err) {
@@ -2575,14 +2650,14 @@ pub fn main() !u8 {
 
     const requested = if (pipeline_file_config) |config| config.channels else cli_channels;
     var failed_slot: usize = undefined;
-    var prepared = channels.Prepared.init(allocator, requested, &failed_slot) catch |err| {
+    var prepared = channels.Prepared.initWithinBudget(allocator, requested, &failed_slot, &remaining_png_bytes) catch |err| {
         std.log.err("failed to load PNG for iChannel{d} '{s}': {s}", .{ failed_slot, requested[failed_slot].source.image.path, @errorName(err) });
         return 1;
     };
     defer prepared.deinit(allocator);
     const slots = prepared.slots;
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
-        .texture_requested = channels.hasAudio(slots),
+        .texture_requested = if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
         .enabled = if (pipeline_file_config) |config|
             config.captureEnabled(options.options.@"no-audio", options.options.@"audio-overlay")
         else
@@ -2656,6 +2731,8 @@ pub fn main() !u8 {
     }
     var settings = WallpaperSettings{
         .channels = slots,
+        .common_source = common_source,
+        .buffers = if (pipeline_file_config) |*config| if (config.buffer_count > 0) &config.buffers else null else null,
         .opacity = opacity,
         .gain = @as(f32, @floatFromInt(brightness)) / 100.0,
         .source = shader_source,
@@ -2740,6 +2817,10 @@ pub fn main() !u8 {
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
                 const first = !paper.presented;
                 paper.drawFrame(audio_snapshot, &audio_analyzer.image, options.options.@"audio-overlay") catch |err| {
+                    if (err == error.ResizeSuspended) {
+                        i += 1;
+                        continue;
+                    }
                     if (is_managed) {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
                         if (paper.surface.output.removed) {

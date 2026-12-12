@@ -35,7 +35,16 @@ pub const PassConfig = struct {
     visual_modulation: shader.VisualModulation = .{},
 };
 
+pub const Buffers = [4]?struct {
+    path: []const u8,
+    source: ?[]const u8 = null,
+    channels: channel.Channels = channel.empty,
+    channels_line: usize = 0,
+};
+
 pub const PipelineConfig = struct {
+    common_source: ?[]const u8 = null,
+    buffers: ?*const Buffers = null,
     resolution: shader.Resolution,
     frame_rate: u32,
     pass_count: usize,
@@ -207,6 +216,9 @@ test "PipelineConfig rejects invalid pass counts" {
 }
 
 pub const FileConfig = struct {
+    common_path: ?[]const u8 = null,
+    buffers: Buffers = @splat(null),
+    buffer_count: usize = 0,
     channels: channel.Channels = channel.empty,
     base_path: []u8,
     post_count: usize = 0,
@@ -217,9 +229,16 @@ pub const FileConfig = struct {
     time_modulation: shader.TimeModulation = .{},
     visual_modulation: shader.VisualModulation = .{},
 
+    pub fn hasAudioChannel(self: *const FileConfig) bool {
+        for (&self.buffers) |*entry| if (entry.*) |*b| {
+            if (channel.hasAudio(b.channels)) return true;
+        };
+        return channel.hasAudio(self.channels);
+    }
+
     pub fn captureEnabled(self: *const FileConfig, no_audio: bool, overlay: bool) bool {
         if (no_audio) return false;
-        if (channel.hasAudio(self.channels)) return self.audio_enabled;
+        if (self.hasAudioChannel()) return self.audio_enabled;
         return self.audio_enabled or self.time_modulation.enabled or self.visual_modulation.enabled or overlay;
     }
 
@@ -229,6 +248,18 @@ pub const FileConfig = struct {
 
     pub fn deinit(self: *FileConfig, allocator: Allocator) void {
         allocator.free(self.base_path);
+        if (self.common_path) |path| allocator.free(path);
+        for (&self.buffers) |*entry| if (entry.*) |*b| {
+            allocator.free(b.path);
+            if (b.source) |source| {
+                allocator.free(source);
+                var prepared = channel.Prepared{ .slots = b.channels };
+                prepared.deinit(allocator);
+            }
+            for (b.channels) |spec| {
+                if (spec.source == .image) allocator.free(spec.source.image.path);
+            }
+        };
         for (self.channels) |spec| {
             if (spec.source == .image) allocator.free(spec.source.image.path);
         }
@@ -528,7 +559,75 @@ test "channel diagnostics identify duplicate slots, invalid values, malformed ar
     try tmp.dir.writeFile(.{ .sub_path = "open", .data = base ++ "[\n\"1=noise-rgba-64\"" });
     try expectLoadDiagnostic(a, &tmp, "open", error.InvalidPipelineSyntax, 3, "unterminated channels array: expected ']'");
     try tmp.dir.writeFile(.{ .sub_path = "post", .data = base ++ "[]\nkind=postprocess" });
-    try expectLoadDiagnostic(a, &tmp, "post", error.InvalidPipelineSyntax, 3, "channels are only supported on a base pass");
+    try expectLoadDiagnostic(a, &tmp, "post", error.InvalidPipelineSyntax, 3, "channels are only supported on a base pass or buffer");
+}
+
+test "Common, unordered buffers, forward references and images resolve beside the file" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(a, &tmp, "graph.toml");
+    defer a.free(path);
+    const source =
+        \\[pipeline]
+        \\common="common.glsl"
+        \\[[buffers]]
+        \\id="B"
+        \\path="b.glsl"
+        \\channels=["0=buffer:A","1=noise-gray-256"]
+        \\[[passes]]
+        \\kind=base
+        \\path="image.glsl"
+        \\channels=["0=buffer:B"]
+        \\[[buffers]]
+        \\id="A"
+        \\path="a.glsl"
+        \\channels=["0=buffer:A","1=audio","2=pic.png"]
+        \\[[buffers]]
+        \\id="D"
+        \\path="d.glsl"
+        \\[[buffers]]
+        \\id="C"
+        \\path="c.glsl"
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "graph.toml", .data = source });
+    var file = try loadFileConfig(a, path);
+    defer file.deinit(a);
+    try std.testing.expectEqual(4, file.buffer_count);
+    for (file.buffers, [_][]const u8{ "a.glsl", "b.glsl", "c.glsl", "d.glsl" }) |entry, name| {
+        const expected = try testingTmpPath(a, &tmp, name);
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, entry.?.path);
+    }
+    const common = try testingTmpPath(a, &tmp, "common.glsl");
+    defer a.free(common);
+    try std.testing.expectEqualStrings(common, file.common_path.?);
+    const png = try testingTmpPath(a, &tmp, "pic.png");
+    defer a.free(png);
+    try std.testing.expectEqualStrings(png, file.buffers[0].?.channels[2].source.image.path);
+    try std.testing.expect(file.hasAudioChannel() and !file.captureEnabled(false, true));
+    try std.testing.expectEqual(.B, file.channels[0].source.buffer);
+}
+
+test "invalid buffer graphs fail before reading any shaders" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(a, &tmp, "bad");
+    defer a.free(path);
+    const base = "[[passes]]\npath=\"image\"\n";
+    const b = "[[buffers]]\nid=\"B\"\npath=\"b\"\n";
+    for ([_][]const u8{
+        base ++ "channels=[\"0=buffer:C\"]\n" ++ b,
+        base ++ b ++ "channels=[\"0=buffer:C\"]",
+        base ++ b ++ b,
+        base ++ "[[buffers]]\npath=\"a\"",
+        base ++ "[[buffers]]\nid=\"E\"\npath=\"bad\"",
+        base ++ b ++ "[[buffers]]\nid=\"A\"\npath=\"a\"\n[[buffers]]\nid=\"C\"\npath=\"c\"\n[[buffers]]\nid=\"D\"\npath=\"d\"\n" ++ b,
+    }) |data| {
+        try tmp.dir.writeFile(.{ .sub_path = "bad", .data = data });
+        try std.testing.expectError(error.InvalidPipelineValue, loadFileConfig(a, path));
+    }
 }
 
 fn expectLoadDiagnostic(
@@ -782,6 +881,7 @@ const ParseSection = enum {
     audio,
     modulation,
     pass,
+    buffer,
 
     fn label(self: ParseSection) []const u8 {
         return switch (self) {
@@ -790,6 +890,7 @@ const ParseSection = enum {
             .audio => "[audio]",
             .modulation => "[modulation]",
             .pass => "[[passes]]",
+            .buffer => "[[buffers]]",
         };
     }
 };
@@ -825,6 +926,8 @@ const PipelineFileParser = struct {
     base_value: ?[]u8 = null,
     base_value_line: usize = 0,
     current_pass_kind: PassKind = .base,
+    buffer_id: ?channel.BufferId = null,
+    base_channels_line: usize = 0,
     current_pass_channels: channel.Channels = channel.empty,
     channels_line: usize = 0,
     channel_state: enum { closed, item, separator } = .closed,
@@ -956,6 +1059,14 @@ const PipelineFileParser = struct {
                 return error.InvalidPipelineSyntax;
             }
             self.section = .modulation;
+        } else if (is_array_table and std.mem.eql(u8, header, "buffers")) {
+            if (self.result.buffer_count >= 4) {
+                try self.setDiagnostic(self.line_number, "at most four buffers (A..D) are supported", .{});
+                return error.InvalidPipelineValue;
+            }
+            self.beginPass();
+            self.section = .buffer;
+            self.buffer_id = null;
         } else if (std.mem.eql(u8, header, "passes")) {
             if (!is_array_table) {
                 try self.setDiagnostic(self.line_number, "[passes] must be an array table: [[passes]]", .{});
@@ -999,8 +1110,14 @@ const PipelineFileParser = struct {
 
         switch (self.section) {
             .pipeline => {
-                if (std.mem.eql(u8, key, "base")) {
-                    if (self.base_value) |old| self.allocator.free(old);
+                if (std.mem.eql(u8, key, "common")) {
+                    if (self.result.common_path != null) return error.InvalidPipelineValue;
+                    const path = try parseString(self.allocator, value);
+                    defer self.allocator.free(path);
+                    if (path.len == 0) return error.InvalidPipelineValue;
+                    self.result.common_path = try resolvePipelinePath(self.allocator, self.pipeline_path, path);
+                } else if (std.mem.eql(u8, key, "base")) {
+                    if (self.base_value != null) return error.InvalidPipelineSyntax;
                     self.base_value = parseString(self.allocator, value) catch |err| {
                         try self.setDiagnostic(self.line_number, "invalid value for [pipeline].base: expected quoted string", .{});
                         return err;
@@ -1064,8 +1181,14 @@ const PipelineFileParser = struct {
                     return error.InvalidPipelineKey;
                 }
             },
-            .pass => {
-                if (std.mem.eql(u8, key, "channels")) {
+            .pass, .buffer => {
+                if (self.section == .buffer and std.mem.eql(u8, key, "id")) {
+                    if (self.buffer_id != null or value.len != 3 or value[0] != '"' or value[2] != '"' or value[1] < 'A' or value[1] > 'D') {
+                        try self.setDiagnostic(self.line_number, "expected one buffer id: \"A\", \"B\", \"C\" or \"D\"", .{});
+                        return error.InvalidPipelineValue;
+                    }
+                    self.buffer_id = @enumFromInt(value[1] - 'A');
+                } else if (std.mem.eql(u8, key, "channels")) {
                     if (self.channels_line != 0 or value[0] != '[') {
                         try self.setDiagnostic(self.line_number, "expected one channels array, e.g. channels = [\"0=noise-rgba-256\"]", .{});
                         return error.InvalidPipelineSyntax;
@@ -1073,13 +1196,16 @@ const PipelineFileParser = struct {
                     self.channels_line = self.line_number;
                     self.channel_state = .item;
                     try self.parseChannels(value[1..]);
+                } else if (self.section == .buffer and !std.mem.eql(u8, key, "path")) {
+                    try self.unknownKey(key);
+                    return error.InvalidPipelineKey;
                 } else if (std.mem.eql(u8, key, "kind")) {
                     self.current_pass_kind = parsePassKind(value) catch |err| {
                         try self.setDiagnostic(self.line_number, "invalid pass kind \"{s}\"; supported: base, postprocess", .{value});
                         return err;
                     };
                 } else if (std.mem.eql(u8, key, "path")) {
-                    if (self.current_pass_path) |old| self.allocator.free(old);
+                    if (self.current_pass_path != null) return error.InvalidPipelineSyntax;
                     self.current_pass_path = parseString(self.allocator, value) catch |err| {
                         try self.setDiagnostic(self.line_number, "invalid pass path: expected quoted string", .{});
                         return err;
@@ -1129,6 +1255,10 @@ const PipelineFileParser = struct {
             self.in_pass = false;
         }
 
+        try self.validateReferences(self.result.channels, self.base_channels_line);
+        for (&self.result.buffers) |*entry| if (entry.*) |*b| {
+            try self.validateReferences(b.channels, b.channels_line);
+        };
         const base = self.base_value orelse {
             try self.setDiagnostic(@max(self.line_number, 1), "pipeline file must define a base shader using [pipeline].base or a base pass path", .{});
             return error.MissingBaseShader;
@@ -1144,7 +1274,35 @@ const PipelineFileParser = struct {
         return self.result;
     }
 
+    fn validateReferences(self: *PipelineFileParser, slots: channel.Channels, line: usize) !void {
+        for (slots) |spec| {
+            if (spec.source == .buffer and self.result.buffers[@intFromEnum(spec.source.buffer)] == null) {
+                try self.setDiagnostic(line, "undefined buffer:{s}; add a [[buffers]] entry", .{@tagName(spec.source.buffer)});
+                return error.InvalidPipelineValue;
+            }
+        }
+    }
+
     fn finalizePass(self: *PipelineFileParser) !void {
+        if (self.section == .buffer) {
+            const id = self.buffer_id orelse {
+                try self.setDiagnostic(self.current_pass_line, "buffer must define id (A..D)", .{});
+                return error.InvalidPipelineValue;
+            };
+            const dest = &self.result.buffers[@intFromEnum(id)];
+            if (dest.* != null) {
+                try self.setDiagnostic(self.current_pass_line, "duplicate buffer {s}", .{@tagName(id)});
+                return error.InvalidPipelineValue;
+            }
+            const path = self.current_pass_path orelse "";
+            if (path.len == 0) {
+                try self.setDiagnostic(self.current_pass_line, "buffer must define path", .{});
+                return error.MissingPassPath;
+            }
+            dest.* = .{ .path = try resolvePipelinePath(self.allocator, self.pipeline_path, path), .channels_line = self.channels_line };
+            self.result.buffer_count += 1;
+            return self.resolveChannels(&dest.*.?.channels);
+        }
         switch (self.current_pass_kind) {
             .base => try self.finalizeBasePass(),
             .postprocess => try self.finalizePostProcessPass(),
@@ -1168,23 +1326,28 @@ const PipelineFileParser = struct {
             return error.InvalidPipelineSyntax;
         }
 
+        try self.resolveChannels(&self.result.channels);
+        self.base_channels_line = self.channels_line;
+        self.base_value = path;
+        self.base_value_line = self.current_pass_path_line;
+        self.current_pass_path = null;
+    }
+
+    fn resolveChannels(self: *PipelineFileParser, slots: *channel.Channels) !void {
         // Parsed paths still borrow the TOML source. Transfer only resolved,
         // owned paths so partial failures are safe for FileConfig.deinit.
-        for (self.current_pass_channels, &self.result.channels) |spec, *dest| {
+        for (self.current_pass_channels, slots) |spec, *dest| {
             var resolved = spec;
             if (spec.source == .image) {
                 resolved.source.image.path = try resolvePipelinePath(self.allocator, self.pipeline_path, spec.source.image.path);
             }
             dest.* = resolved;
         }
-        self.base_value = path;
-        self.base_value_line = self.current_pass_path_line;
-        self.current_pass_path = null;
     }
 
     fn finalizePostProcessPass(self: *PipelineFileParser) !void {
         if (self.channels_line != 0) {
-            try self.setDiagnostic(self.channels_line, "channels are only supported on a base pass", .{});
+            try self.setDiagnostic(self.channels_line, "channels are only supported on a base pass or buffer", .{});
             return error.InvalidPipelineSyntax;
         }
         if (self.current_pass_effect != null and self.current_pass_path != null) {

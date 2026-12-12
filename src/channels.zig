@@ -8,8 +8,10 @@ const TextureSnapshot = @import("audio_texture.zig").TextureSnapshot;
 pub const NoiseKind = noise.NoiseKind;
 pub const Wrap = enum { repeat, clamp };
 pub const Filter = enum { linear, nearest, mipmap };
+pub const BufferId = enum(u2) { A, B, C, D };
 pub const ChannelSource = union(enum) {
     none,
+    buffer: BufferId,
     audio,
     noise: NoiseKind,
     image: struct {
@@ -51,7 +53,9 @@ pub fn parseChannelArg(text: []const u8) !struct { slot: u2, spec: ChannelSpec }
     } else end = body.len;
     const source = body[0..end];
     if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.UnknownChannelSource;
-    const kind: ChannelSource = if (explicit or std.ascii.endsWithIgnoreCase(source, ".png"))
+    const kind: ChannelSource = if (!explicit and std.mem.startsWith(u8, source, "buffer:"))
+        .{ .buffer = std.meta.stringToEnum(BufferId, source[7..]) orelse return error.InvalidBufferId }
+    else if (explicit or std.ascii.endsWithIgnoreCase(source, ".png"))
         .{ .image = .{ .path = source } }
     else if (std.mem.eql(u8, source, "audio"))
         .audio
@@ -63,7 +67,7 @@ pub fn parseChannelArg(text: []const u8) !struct { slot: u2, spec: ChannelSpec }
         .{ .noise = .rgba_64 }
     else
         return error.UnknownChannelSource;
-    var spec = ChannelSpec{ .source = kind, .wrap = if (kind == .audio) .clamp else .repeat };
+    var spec = ChannelSpec{ .source = kind, .wrap = if (kind == .audio or kind == .buffer) .clamp else .repeat };
     const Option = enum { wrap, filter, vflip };
     var seen = std.EnumSet(Option).initEmpty();
     var parts = std.mem.splitScalar(u8, body[end..], ',');
@@ -80,6 +84,7 @@ pub fn parseChannelArg(text: []const u8) !struct { slot: u2, spec: ChannelSpec }
             .vflip => spec.vflip = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return error.InvalidChannelFlip,
         }
     }
+    if (kind == .buffer and spec.vflip) return error.BufferFlipUnsupported;
     return .{ .slot = @intCast(text[0] - '0'), .spec = spec };
 }
 
@@ -98,11 +103,17 @@ const AudioTexture = struct {
 // Paths are borrowed from the CLI arguments or the pipeline file config.
 pub const Prepared = struct {
     slots: Channels,
+    pub const image_budget = png.budget;
 
     pub fn init(allocator: std.mem.Allocator, slots: Channels, failed_slot: *usize) !Prepared {
+        var remaining: usize = image_budget;
+        return initWithinBudget(allocator, slots, failed_slot, &remaining);
+    }
+
+    pub fn initWithinBudget(allocator: std.mem.Allocator, slots: Channels, failed_slot: *usize, remaining: *usize) !Prepared {
         var self = Prepared{ .slots = empty };
         errdefer self.deinit(allocator);
-        var remaining: usize = png.budget;
+        var available = remaining.*;
         for (slots, &self.slots, 0..) |source, *spec, i| {
             spec.* = source;
             if (spec.source != .image) continue;
@@ -115,10 +126,11 @@ pub const Prepared = struct {
                 break;
             } else {
                 failed_slot.* = i;
-                image.decoded = try png.load(allocator, image.path, spec.vflip, remaining);
-                remaining -= image.decoded.?.pixels.len;
+                image.decoded = try png.load(allocator, image.path, spec.vflip, available);
+                available -= image.decoded.?.pixels.len;
             }
         }
+        remaining.* = available;
         return self;
     }
 
@@ -134,8 +146,9 @@ pub const Prepared = struct {
 // All handles belong to the base shader's unshared context. CPU image
 // storage stays with Prepared, never with the context.
 pub const ChannelResources = struct {
-    static_textures: [4]u32 = @splat(0),
-    static_slots: [4]usize = .{ 0, 1, 2, 3 },
+    // The first four names are owned; the last four borrow graph targets.
+    textures: [8]u32 = @splat(0),
+    texture_slots: [4]u3 = .{ 0, 1, 2, 3 },
     samplers: [4]u32 = @splat(0),
     black: u32 = 0,
     // Index 0 is normal, 1 is flipped. Slots borrow the orientation's texture.
@@ -175,6 +188,7 @@ pub const ChannelResources = struct {
             });
             switch (spec.source) {
                 .none => continue,
+                .buffer => self.texture_slots[i] = @intCast(4 + i),
                 .audio => {
                     const texture = self.assignAudio(i, spec);
                     if (texture.id == 0) {
@@ -188,8 +202,8 @@ pub const ChannelResources = struct {
                 .image => |ref| {
                     const image = ref.decoded orelse return error.ChannelUploadFailed;
                     const index = ref.shared_with orelse i;
-                    self.static_slots[i] = index;
-                    const id = &self.static_textures[index];
+                    self.texture_slots[i] = @intCast(index);
+                    const id = &self.textures[index];
                     if (index == i) gl.genTextures(1, id);
                     gl.bindTexture(gl.TEXTURE_2D, id.*);
                     if (index == i) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(image.width), @intCast(image.height), 0, gl.RGBA, gl.UNSIGNED_BYTE, image.pixels.ptr);
@@ -201,8 +215,8 @@ pub const ChannelResources = struct {
                     const bytes = try allocator.alloc(u8, n * n * 4);
                     defer allocator.free(bytes);
                     noise.generate(kind, spec.vflip, bytes);
-                    gl.genTextures(1, &self.static_textures[i]);
-                    gl.bindTexture(gl.TEXTURE_2D, self.static_textures[i]);
+                    gl.genTextures(1, &self.textures[i]);
+                    gl.bindTexture(gl.TEXTURE_2D, self.textures[i]);
                     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(n), @intCast(n), 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes.ptr);
                     if (spec.filter == .mipmap) gl.generateMipmap(gl.TEXTURE_2D);
                     resolution[i] = .{ @floatFromInt(n), @floatFromInt(n), 1, 0 };
@@ -242,7 +256,7 @@ pub const ChannelResources = struct {
     pub fn bind(self: *const ChannelResources) void {
         for (0..4) |i| {
             gl.activeTexture(gl.TEXTURE0 + @as(u32, @intCast(i)));
-            const id = if (self.audio_slots[i]) |orientation| self.audio[orientation].id else self.static_textures[self.static_slots[i]];
+            const id = if (self.audio_slots[i]) |orientation| self.audio[orientation].id else self.textures[self.texture_slots[i]];
             gl.bindTexture(gl.TEXTURE_2D, if (id == 0) self.black else id);
             gl.bindSampler(@intCast(i), self.samplers[i]);
         }
@@ -259,7 +273,7 @@ pub const ChannelResources = struct {
 
     pub fn deinit(self: *ChannelResources) void {
         gl.deleteSamplers(4, &self.samplers);
-        gl.deleteTextures(4, &self.static_textures);
+        gl.deleteTextures(4, &self.textures);
         for (&self.audio) |*texture| {
             if (texture.id != 0) gl.deleteTextures(1, &texture.id);
         }
@@ -267,6 +281,15 @@ pub const ChannelResources = struct {
         self.* = .{};
     }
 };
+
+test "live buffer slots require uppercase ids and cannot flip" {
+    const a = (try parseChannelArg("0=buffer:A")).spec;
+    try std.testing.expectEqual(ChannelSpec{ .source = .{ .buffer = .A }, .wrap = .clamp }, a);
+    const d = (try parseChannelArg("2=buffer:D,wrap=repeat,filter=mipmap")).spec;
+    try std.testing.expect(d.source.buffer == .D and d.wrap == .repeat and d.filter == .mipmap);
+    try std.testing.expectError(error.InvalidBufferId, parseChannelArg("0=buffer:a"));
+    try std.testing.expectError(error.BufferFlipUnsupported, parseChannelArg("1=buffer:A,vflip=true"));
+}
 
 test "PNG slots distinguish sampler options and explicit filenames with commas" {
     var slots = empty;

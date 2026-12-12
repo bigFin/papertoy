@@ -13,26 +13,54 @@ const glb = gl.binding;
 const PostProcessEffect = effects.PostProcessEffect;
 
 pub const RenderTarget = struct {
+    pub const Format = enum { rgba8, rgba16f };
+    format: Format,
     framebuffer: gl.Framebuffer,
     texture: gl.Texture,
     resolution: shader.Resolution,
 
     pub fn init(resolution: shader.Resolution) !RenderTarget {
+        return initWithFormat(resolution, .rgba8);
+    }
+
+    pub fn initFeedbackPair(resolution: shader.Resolution) ![2]RenderTarget {
+        var first = try initWithFormat(resolution, .rgba16f);
+        errdefer first.deinit();
+        var second = try initWithFormat(resolution, first.format);
+        first.clearTransparent();
+        second.clearTransparent();
+        return .{ first, second };
+    }
+
+    pub fn initWithFormat(resolution: shader.Resolution, format: Format) !RenderTarget {
+        return allocate(resolution, format) catch |err| {
+            if (format != .rgba16f or err != error.FramebufferIncomplete) return err;
+            std.log.warn("RGBA16F framebuffer unsupported; falling back to RGBA8 (feedback clamped to 0..1)", .{});
+            return allocate(resolution, .rgba8);
+        };
+    }
+
+    fn allocate(resolution: shader.Resolution, format: Format) !RenderTarget {
         const texture = gl.Texture.gen();
         errdefer texture.delete();
-        configureTexture2D(texture, resolution);
+        configureTexture2D(texture, resolution, format);
+        const failure = glb.getError();
+        if (failure == glb.OUT_OF_MEMORY) return error.TargetAllocationFailed;
+        if (failure != glb.NO_ERROR) return error.FramebufferIncomplete;
 
         const framebuffer = gl.Framebuffer.gen();
         errdefer framebuffer.delete();
         framebuffer.bind(.buffer);
+        defer gl.bindFramebuffer(.invalid, .buffer);
         framebuffer.texture2D(.buffer, .color0, .@"2d", texture, 0);
 
-        const status = gl.checkFramebufferStatus(.buffer);
-        if (status != @as(@TypeOf(status), .complete)) return error.FramebufferIncomplete;
-
-        gl.bindFramebuffer(.invalid, .buffer);
+        // zgl's status enum has only .complete, so an unsupported format
+        // would trap during the enum conversion instead of reaching fallback.
+        if (glb.checkFramebufferStatus(glb.FRAMEBUFFER) != glb.FRAMEBUFFER_COMPLETE)
+            return error.FramebufferIncomplete;
 
         return .{
+            .format = format,
             .framebuffer = framebuffer,
             .texture = texture,
             .resolution = resolution,
@@ -48,20 +76,28 @@ pub const RenderTarget = struct {
         self.framebuffer.bind(.buffer);
     }
 
-    pub fn resize(self: *RenderTarget, resolution: shader.Resolution) !void {
-        try resizeTarget(self, resolution);
+    pub fn clearTransparent(self: *RenderTarget) void {
+        self.bind();
+        defer gl.bindFramebuffer(.invalid, .buffer);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(.{ .color = true });
+    }
+
+    pub fn resize(self: *RenderTarget, resolution: shader.Resolution) !bool {
+        return resizeTarget(self, resolution);
     }
 
     fn replace(self: *RenderTarget, resolution: shader.Resolution) !void {
-        const new_target = try init(resolution);
+        const new_target = try initWithFormat(resolution, self.format);
         self.deinit();
         self.* = new_target;
     }
 };
 
-fn resizeTarget(target: anytype, resolution: shader.Resolution) !void {
-    if (std.meta.eql(target.resolution, resolution)) return;
+fn resizeTarget(target: anytype, resolution: shader.Resolution) !bool {
+    if (std.meta.eql(target.resolution, resolution)) return false;
     try target.replace(resolution);
+    return true;
 }
 
 test "same-size resize preserves target state without reallocation" {
@@ -76,25 +112,25 @@ test "same-size resize preserves target state without reallocation" {
     };
     const original = Target{ .resolution = .{ .width = 800, .height = 600 } };
     var target = original;
-    try resizeTarget(&target, original.resolution);
+    try std.testing.expect(!try resizeTarget(&target, original.resolution));
     try std.testing.expectEqualDeep(original, target);
-    try resizeTarget(&target, .{ .width = 801, .height = 600 });
+    try std.testing.expect(try resizeTarget(&target, .{ .width = 801, .height = 600 }));
     try std.testing.expectEqual(2, target.allocations);
 }
 
-fn configureTexture2D(texture: gl.Texture, resolution: shader.Resolution) void {
+fn configureTexture2D(texture: gl.Texture, resolution: shader.Resolution, format: RenderTarget.Format) void {
     gl.activeTexture(.texture_0);
     bindTexture2D(texture);
     defer glb.bindTexture(glb.TEXTURE_2D, 0);
     glb.texImage2D(
         glb.TEXTURE_2D,
         0,
-        glb.RGBA8,
+        if (format == .rgba16f) glb.RGBA16F else glb.RGBA8,
         @intCast(resolution.width),
         @intCast(resolution.height),
         0,
         glb.RGBA,
-        glb.UNSIGNED_BYTE,
+        if (format == .rgba16f) glb.HALF_FLOAT else glb.UNSIGNED_BYTE,
         null,
     );
     glb.texParameteri(glb.TEXTURE_2D, glb.TEXTURE_MIN_FILTER, glb.LINEAR);

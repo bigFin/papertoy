@@ -6,16 +6,60 @@ Paper Toy now supports a minimal pipeline file format through:
 papertoy --pipeline <file>
 ```
 
-A pipeline file currently defines a bounded linear render pipeline:
+A pipeline file defines:
 
+- optional shared GLSL and up to four feedback buffers
 - one base shader
 - zero to four ordered post-process passes
 - audio capture settings
 - unified time and visual modulation settings
 
+## Common and feedback buffers
+
+```toml
+[pipeline]
+common = "common.glsl"
+
+[[buffers]]
+id = "A"
+path = "buffer_a.glsl"
+channels = ["0=buffer:A", "1=noise-rgba-256"]
+
+[[buffers]]
+id = "B"
+path = "buffer_b.glsl"
+channels = ["0=buffer:A"]
+
+[[passes]]
+kind = base
+path = "image.glsl"
+channels = ["0=buffer:B"]
+```
+
+All paths resolve relative to the pipeline file. Common is optional; its
+functions appear after the uniforms and before each buffer and Image source,
+not in postprocess shaders. For Common and Image alone you can also run
+`papertoy --common common.glsl image.glsl`. Managed playback requires a plain shader.
+
+Use unique uppercase IDs `A`–`D` and define every referenced buffer. Order
+in the file doesn't matter: Paper Toy draws A, B, C, D (skipping absent
+buffers), then Image, then postprocessing. Each pass sees the same clock,
+frame number and audio snapshot. Earlier buffers supply their current output;
+self and later buffers supply the previous frame. `iChannelTime` follows the
+sampled frame (zero for empty history). Buffer channels use the render size,
+`wrap=clamp`, `filter=linear` and `vflip=false` by default. Wrap and filter
+are configurable, including mipmaps. Live buffers reject `vflip=true`.
+
+History starts transparent black and resets with `iFrame` on render-size
+changes only. Feedback uses signed RGBA16F where available; a warning signals
+an RGBA8 fallback that clamps values to 0–1. The 512 MiB budget per output
+reserves both textures per buffer at full precision, including requested
+mipmaps. Lower `--render-scale` if the graph is too large. Opacity and visual
+effects apply to Image, not feedback; brightness applies to the final draw.
+
 ## Base shader channels
 
-Put `channels` on the base pass only, instead of passing `--channel` with
+Put `channels` on the base pass or a buffer, never postprocess, instead of passing `--channel` with
 `--pipeline`. Use up to four unique slots, one quoted spec per slot:
 
 ```toml
@@ -227,6 +271,7 @@ tuning notes.
 ## Current Limits
 
 Postprocess chaining is linear: each postprocess pass samples the previous pass
-output, and the final postprocess pass renders to the wallpaper surface. Named
-intermediate textures, feedback passes, and arbitrary graph execution are not
-part of this schema yet.
+output, and the final postprocess pass renders to the wallpaper surface.
+Only Shadertoy buffers support feedback. Postprocess outputs cannot be
+referenced as channels, and pass order cannot be customized beyond A–D,
+Image and the ordered postprocess chain.

@@ -75,7 +75,7 @@ $ papertoy /path/to/shader.glsl
 
 > [!IMPORTANT]
 > Use `--channel` for [local PNG, noise and audio textures](#shadertoy-texture-channels).
-> Buffer passes are not yet supported as channel sources.
+> Use a [pipeline](pipelines/README.md#common-and-feedback-buffers) for Common and Buffer A–D feedback.
 
 ### Check a shader without changing the wallpaper
 
@@ -169,7 +169,7 @@ relative to the working directory; pipeline paths are relative to the TOML file.
 Paper Toy reads regular files at startup, never downloads images, and uploads
 RGBA8 without gamma or sRGB conversion. Limits: 32 MiB per file, 4096 pixels
 per axis, 64 MiB decoded per image, 128 MiB decoded across slots. The same
-path and orientation share storage even with different samplers.
+path and orientation share storage within a pass even with different samplers.
 
 PNG defaults are `filter=linear,wrap=repeat,vflip=false`. The top PNG row
 maps to `uv.y = 0`. Use `vflip=true` to put it at `uv.y = 1` for shaders
@@ -187,8 +187,15 @@ and overlay switches alone do not suffice. `--no-audio` always wins. Without
 permission, or when capture disconnects or stalls, both rows are zero. Live
 silence has a [waveform near 0.5](docs/audio-reactive-feature.md#shadertoy-audio-textures).
 
-For `--pipeline`, set [base-pass channels](pipelines/README.md) instead.
-`--demo` and managed playback do not accept `--channel`.
+For a standalone Image shader, `papertoy --common common.glsl image.glsl`
+prepends shared GLSL after the built-in uniforms. For feedback, run
+`papertoy --pipeline pipeline.toml` and define `[pipeline].common` (optional),
+`[[buffers]]` and [per-pass channels](pipelines/README.md#common-and-feedback-buffers).
+For example, `channels = ["0=buffer:A"]` on A reads its previous frame;
+the same channel on Image reads the new frame. Use uppercase A–D. Buffer
+channels default to clamp and linear filtering and reject `vflip=true`.
+They require a pipeline, not `--channel`. Neither `--demo` nor managed playback
+accepts `--common` or `--channel`; managed playback also rejects pipelines.
 
 ### Configuration Examples
 

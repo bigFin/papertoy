@@ -49,10 +49,10 @@ fn check(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     // The unmodified renderer sources decide the verdict. #line can itself
     // affect a shader using __LINE__ or __FILE__; use it only to explain a
     // fragment failure, never to override the production result.
-    const program = Shader.buildProgram(source, .validate) catch |err| {
+    const program = Shader.buildProgram(source, null, .image, .validate) catch |err| {
         if (err == error.ShaderFailedToCompile) {
             std.debug.print("Editor diagnostic (source 1 = editor line):\n", .{});
-            if (Shader.buildProgram(source, .mapped_diagnostic)) |mapped| mapped.delete() else |_| {}
+            if (Shader.buildProgram(source, null, .image, .mapped_diagnostic)) |mapped| mapped.delete() else |_| {}
         }
         return err;
     };
@@ -72,7 +72,7 @@ fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     defer attributes.deinit();
     var target = try RenderTarget.init(size);
     defer target.deinit();
-    const program = try Shader.create(allocator, source, size, rate, 1, .{}, .{}, @import("channels.zig").empty);
+    const program = try Shader.create(allocator, source, size, rate, 1, .{}, .{}, @import("channels.zig").empty, null, .image);
     defer allocator.destroy(program);
     defer program.deinit();
     target.bind();

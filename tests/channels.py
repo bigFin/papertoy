@@ -9,7 +9,180 @@ import struct
 import tempfile
 import zlib
 
-from wayland_fixture import Desktop, TARGET, PEER, Failure, center, checkpoint, frame, interrupt, pixels, start_sway, until
+from wayland_fixture import Desktop, TARGET, PEER, Failure, center, checkpoint, frame, interrupt, pixels, start_sway, sway, until
+
+
+def check_buffers(d):
+    common = d.root / 'common.glsl'
+    common.write_text('float stepSize() { return .25; } // no trailing newline')
+    image = d.root / 'image.glsl'
+    image.write_text('void mainImage(out vec4 c, in vec2 p) { c=vec4(stepSize(),0,1,1); } //')
+    with d.app('common', '--common', common, image):
+        pixels(d, 'common', TARGET, (64, 0, 255))
+
+    pipeline = d.root / 'buffers.toml'
+    a = d.root / 'a.glsl'
+    # Retain the first three samples even if the compositor coalesces
+    # frames during Mesa's initial shader compilation.
+    a.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    vec4 old = texture(iChannel0, p/iResolution.xy);
+    bool ok = iChannelResolution[0] == vec3(iResolution.xy,1)
+        && (iFrame == 0 ? old == vec4(0) && iChannelTime[0] == 0.
+                        : abs(iChannelTime[0] - (iTime-iTimeDelta)) < .001)
+        && old.r == float(min(iFrame,3))*stepSize();
+    float marker = iFrame == 0 ? (iResolution.x == 800. ? -2. : -.5) : old.a;
+    c = iFrame < 3 ? vec4(old.r+stepSize(), old.rg, marker) : old;
+    if (!ok) c = vec4(-1);
+} //""")
+    image.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    vec4 a = textureLod(iChannel0,vec2(.5),1.);
+    bool ok = iChannelTime[0] == iTime && iFrameRate == 2.
+        && a.r == float(min(iFrame+1,3))*stepSize() && iFrame >= 2 && a.g == .5
+        && a.a == (iResolution.x == 800. ? -2. : -.5);
+    c = vec4(a.b, -a.a, a.r, 1.);
+    if (iResolution.x == 800.) c.rb = c.br;
+    if (iResolution.x == 320.) c.r = float(min(iFrame,16))/16.;
+    if (!ok) c = vec4(1,0,1,1);
+} //""")
+    counter = """[pipeline]
+common="common.glsl"
+[[buffers]]
+id="A"
+path="a.glsl"
+channels=["0=buffer:A,filter=mipmap"]
+[[passes]]
+kind=base
+path="image.glsl"
+channels=["0=buffer:A,filter=mipmap"]
+"""
+    pipeline.write_text(counter)
+    args = ['--no-audio', '--frame-rate', '2', '--pipeline', pipeline]
+    with d.app('counter', *args):
+        pixels(d, 'counter', TARGET, (64, 128, 191))
+        sway(d, 'output', TARGET, 'mode', '800x600')
+        pixels(d, 'resized-history', TARGET, (191, 255, 64))
+
+    # Changing logical size while holding the render size fixed must not
+    # restart the counter. Glow uses the same built-in pass as Soft Glow;
+    # the visible swizzle makes the final postprocess path observable.
+    (d.root / 'swap.glsl').write_text("""#version 330 core
+uniform sampler2D uInputTexture;
+in vec2 vUv;
+out vec4 color;
+void main() { color=texture(uInputTexture,vUv).bgra; }
+""")
+    pipeline.write_text(counter + """[[passes]]
+kind=postprocess
+effect=glow_grade
+[[passes]]
+kind=postprocess
+path="swap.glsl"
+""")
+    with d.app('feedback-post', '--resolution', '320x240', *args):
+        def marker():
+            w, h, data, _ = frame(d, TARGET)
+            offset = (w*(h//2)+w//2)*3
+            return (w, h), tuple(data[offset:offset+3])
+
+        def established():
+            _, rgb = marker()
+            if rgb[:2] == (191, 128) and 48 <= rgb[2] < 255:
+                return rgb[2]
+
+        before = until('postprocess history', established)
+        print('post-history', before, flush=True)
+        sway(d, 'output', TARGET, 'mode', '640x480')
+
+        def configured():
+            size, rgb = marker()
+            if size == (640, 480) and rgb[2] != before:
+                if rgb[:2] != (191, 128) or not before < rgb[2] <= before + 128:
+                    raise Failure(f'same-size configure broke feedback: {rgb}')
+                return rgb
+        print('same render size', until('same render size, next frame', configured), flush=True)
+
+    # Declare B first. B doubles current A; A uses last B, so B progresses
+    # through .125, .375, .875 rather than lagging a frame.
+    a.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    vec3 b = texture(iChannel0,vec2(.5)).rgb;
+    c = vec4(b.r+.0625, iTime, iTimeDelta, float(iFrame));
+}""")
+    (d.root / 'b.glsl').write_text("""void mainImage(out vec4 c, in vec2 p) {
+    vec4 a = texture(iChannel0,vec2(.5));
+    bool ok = a.a == float(iFrame) && iChannelTime[0] == iTime
+        && abs(a.g-iTime)<.002 && abs(a.b-iTimeDelta)<.002;
+    vec4 old = texture(iChannel1,vec2(.5));
+    c = iFrame < 3 ? vec4(a.r*2.,old.rg,1) : old;
+    if (!ok) c = vec4(-1);
+}""")
+    image.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    c = texture(iChannel0,vec2(.5)).bgra;
+    if (texture(iChannel1,vec2(.5)).a != float(iFrame)) c = vec4(1,0,1,1);
+}""")
+    pipeline.write_text("""[[buffers]]
+id="B"
+path="b.glsl"
+channels=["0=buffer:A","1=buffer:B"]
+[[buffers]]
+id="A"
+path="a.glsl"
+channels=["0=buffer:B"]
+[[passes]]
+kind=base
+path="image.glsl"
+channels=["0=buffer:B","1=buffer:A"]
+""")
+    with d.app('ordered', *args):
+        pixels(d, 'ordered-history', TARGET, (32, 96, 223))
+
+    # Both new passes run after B, despite D being listed first. Only the
+    # final draw should see the 50% gain; no pass may own another's texture.
+    (d.root / 'c.glsl').write_text("""void mainImage(out vec4 c, in vec2 p) {
+    bool ok = texelFetch(iChannel1,ivec2(0),0) == vec4(1,0,0,1)
+        && iChannelResolution[2] == vec3(64,64,1)
+        && iChannelResolution[3] == vec3(512,2,1);
+    c = ok ? texture(iChannel0,vec2(.5)) : vec4(0);
+}""")
+    (d.root / 'd.glsl').write_text("""void mainImage(out vec4 c, in vec2 p) {
+    c = texture(iChannel0,vec2(.5));
+}""")
+    pipeline.write_text(pipeline.read_text().replace('0=buffer:B","1=buffer:A', '0=buffer:D","1=buffer:A') + """
+[[buffers]]
+id="D"
+path="d.glsl"
+channels=["0=buffer:C"]
+[[buffers]]
+id="C"
+path="c.glsl"
+channels=["0=buffer:B","1=file=textures/four,colors.png","2=noise-rgba-64","3=audio"]
+""")
+    with d.app('four-buffers', '--brightness', '50', *args):
+        pixels(d, 'four-buffers', TARGET, (16, 48, 112))
+
+    # Keep the same surface and process. The counter only restarts from a
+    # transparent previous target at frame zero; stale history latches red.
+    a.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    vec4 old = texture(iChannel0,vec2(.5));
+    bool ok = iFrame == 0 ? old == vec4(0) : old == vec4(float(iFrame));
+    c = ok ? vec4(float(iFrame+1)) : vec4(-1);
+}""")
+    image.write_text("""void mainImage(out vec4 c, in vec2 p) {
+    bool ok = texture(iChannel0,vec2(.5)) == vec4(float(iFrame+1));
+    c = !ok ? vec4(1,0,0,1) : iFrame < 5 ? vec4(0,1,0,1) : vec4(0,0,1,1);
+}""")
+    pipeline.write_text(''.join(f'[[buffers]]\nid="{name}"\npath="a.glsl"\nchannels=["0=buffer:{name}"]\n'
+                                for name in 'ABCD')
+                        + '[[passes]]\nkind=base\npath="image.glsl"\nchannels=["0=buffer:A"]\n')
+    with d.app('budget-resume', *args):
+        pixels(d, 'before-budget', TARGET, (0, 0, 255))
+        sway(d, 'output', TARGET, 'mode', '3072x3072')
+        log = d.logs / 'budget-resume.log'
+        until('feedback budget rejection', lambda: 'FeedbackBudgetExceeded' in log.read_text())
+        sway(d, 'output', TARGET, 'mode', '640x480')
+        pixels(d, 'resumed-cleared', TARGET, (0, 255, 0))
+        pixels(d, 'resumed-running', TARGET, (0, 0, 255))
+        if log.read_text().count(f'Rendering on output: {TARGET} ') != 1:
+            raise Failure('resize replaced the wallpaper instead of resuming it')
 
 
 def check_png(d):
@@ -66,6 +239,7 @@ void mainImage(out vec4 c, in vec2 p) {
 
 def check(d):
     check_png(d)
+    check_buffers(d)
     shader = d.root / 'channels.glsl'
     shader.write_text("""
 void mainImage(out vec4 c, in vec2 p) {
