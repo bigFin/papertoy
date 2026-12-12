@@ -109,6 +109,7 @@ For managed playback, see the [pipe protocol](tests/managed-apply.py).
 - `--frame-rate <fps>`: Set the default frame rate for selected outputs. Per-output `frame-rate` values override this.
 - `--resolution <WxH>`: Set the default render size in pixels for selected outputs.
 - `--render-scale <factor>`: Multiply each native pixel dimension by `0.25` to `1.0` (default `1.0`). Below `1.0`, dimensions round down to even pixels (minimum 2, except a 1-pixel axis stays 1) and `wp_viewporter` stretches the result to fill the output. `iResolution` reports the render size. Choose either resolution or render scale globally and at most one per output. Either per-output setting replaces the global size setting.
+  Before rounding down, Papertoy advances the product to the next larger IEEE 754 `f64` value. This keeps `1440 × 0.7` at 1008 pixels and `1600 × 0.58` at 928, but also rounds `1920 × 0.49999999999999994` to 960 rather than 958.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback (the default); `--audio-capture source` selects an input such as a microphone.
 - `--no-audio`: Disable capture, including for the demo and pipelines.

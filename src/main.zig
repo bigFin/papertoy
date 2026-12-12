@@ -719,16 +719,14 @@ const SurfaceConfiguration = struct {
 
 const SurfaceAxis = struct { logical: u32, native: u32 };
 
-fn surfaceAxis(configured: u32, physical: u32, scale_120: u64) SurfaceAxis {
-    // A zero configure axis leaves sizing to us. Keep the mode pixels
-    // directly: converting through rounded logical units can lose pixels.
-    if (configured == 0) {
-        return .{
-            .logical = @intCast(@max(1, @as(u64, physical) * 120 / scale_120)),
-            .native = physical,
-        };
-    }
-    return .{ .logical = configured, .native = @intCast(configured * scale_120 / 120) };
+fn surfaceAxis(configured: u32, physical: u32, scale_120: u64, uses_viewport: bool) SurfaceAxis {
+    const logical: u32 = if (configured != 0) configured else @intCast(@max(1, @as(u64, physical) * 120 / scale_120));
+    // Only a viewport can preserve leftover mode pixels. Otherwise Wayland
+    // requires an integer multiple of buffer_scale even on unspecified axes.
+    return .{
+        .logical = logical,
+        .native = if (configured == 0 and uses_viewport) physical else @intCast(logical * scale_120 / 120),
+    };
 }
 
 fn computeSurfaceConfiguration(input: SurfaceConfigurationInput) SurfaceConfiguration {
@@ -738,14 +736,15 @@ fn computeSurfaceConfiguration(input: SurfaceConfigurationInput) SurfaceConfigur
     };
     const preferred = if (input.has_fractional_scale) input.fractional_scale else null;
     const scale_120: u64 = preferred orelse @as(u64, input.output_scale) * 120;
-    const width = surfaceAxis(input.configure_width, if (rotated) input.output_height else input.output_width, scale_120);
-    const height = surfaceAxis(input.configure_height, if (rotated) input.output_width else input.output_height, scale_120);
+    const uses_viewport = input.custom_resolution != null or input.has_fractional_scale or input.render_scale < 1.0;
+    const width = surfaceAxis(input.configure_width, if (rotated) input.output_height else input.output_width, scale_120, uses_viewport);
+    const height = surfaceAxis(input.configure_height, if (rotated) input.output_width else input.output_height, scale_120, uses_viewport);
     return .{
         .buffer_width = if (input.custom_resolution) |r| r.width else renderDimension(width.native, input.render_scale),
         .buffer_height = if (input.custom_resolution) |r| r.height else renderDimension(height.native, input.render_scale),
         .destination_width = width.logical,
         .destination_height = height.logical,
-        .buffer_scale = if (input.custom_resolution != null or input.has_fractional_scale or input.render_scale < 1.0) 1 else @intCast(input.output_scale),
+        .buffer_scale = if (uses_viewport) 1 else @intCast(input.output_scale),
     };
 }
 
@@ -926,9 +925,50 @@ test "rotated partial configure uses physical mode only on the unspecified axis"
     try std.testing.expectEqual(1922, integer.destination_height);
 }
 
-test "decimal render factors preserve exact even boundaries but floor smaller values" {
+test "integer buffers align odd fallback axes unless a viewport handles sizing" {
+    var input = SurfaceConfigurationInput{
+        .configure_width = 0,
+        .configure_height = 0,
+        .output_width = 1365,
+        .output_height = 768,
+        .output_scale = 2,
+        .output_transform = .normal,
+        .has_fractional_scale = false,
+        .fractional_scale = null,
+        .custom_resolution = null,
+    };
+    const initial = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(2, initial.buffer_scale);
+    try std.testing.expectEqual(682, initial.destination_width);
+    try std.testing.expectEqual(1364, initial.buffer_width);
+    try std.testing.expectEqual(768, initial.buffer_height);
+
+    input.configure_height = 301;
+    const partial = computeSurfaceConfiguration(input);
+    try std.testing.expectEqual(1364, partial.buffer_width);
+    try std.testing.expectEqual(602, partial.buffer_height);
+
+    input.configure_width = 301;
+    input.configure_height = 0;
+    for ([_]wl.Output.Transform{ .@"90", .@"270" }) |transform| {
+        input.output_transform = transform;
+        input.has_fractional_scale = false;
+        const rotated = computeSurfaceConfiguration(input);
+        try std.testing.expectEqual(602, rotated.buffer_width);
+        try std.testing.expectEqual(1364, rotated.buffer_height);
+        try std.testing.expectEqual(682, rotated.destination_height);
+
+        input.has_fractional_scale = true;
+        const viewport = computeSurfaceConfiguration(input);
+        try std.testing.expectEqual(1, viewport.buffer_scale);
+        try std.testing.expectEqual(1365, viewport.buffer_height);
+    }
+}
+
+test "decimal render factors tolerate one ULP below an even boundary" {
     try std.testing.expectEqual(1008, renderDimension(1440, try parseRenderScale("0.7")));
     try std.testing.expectEqual(928, renderDimension(1600, try parseRenderScale("0.58")));
+    try std.testing.expectEqual(960, renderDimension(1920, try parseRenderScale("0.49999999999999994")));
     try std.testing.expectEqual(1006, renderDimension(1440, 0.699999999));
     try std.testing.expectEqual(0.5, try parseRenderScale("5e-1"));
 }
