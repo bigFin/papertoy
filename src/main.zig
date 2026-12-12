@@ -1179,7 +1179,8 @@ const Options = struct {
     pipeline: ?[]const u8 = null,
     output: OutputConfigCLI = .{}, // Dummy field to trigger parsing
     @"all-displays": bool = false, // Explicit only on the private managed interface.
-    @"audio-recipe": ?[]const u8 = null, // Private, fixed rendering intent; never a file.
+    @"audio-recipe": ?[]const u8 = null,
+    @"audio-recipe-strength": ?f64 = null,
     @"render-override": RenderOverrideCLI = .{},
     @"frame-rate": ?u32 = null,
     resolution: ?[]const u8 = null,
@@ -1194,9 +1195,9 @@ const Options = struct {
     @"audio-target": ?[]const u8 = null,
     @"audio-capture": ?[]const u8 = null,
     @"audio-time-reactive": bool = false,
-    @"audio-time-strength": ?f32 = null,
+    @"audio-time-strength": ?f64 = null,
     @"audio-visual-reactive": bool = false,
-    @"audio-visual-strength": ?f32 = null,
+    @"audio-visual-strength": ?f64 = null,
     @"audio-visual-style": ?[]const u8 = null,
     @"audio-debug": bool = false,
     @"audio-overlay": bool = false,
@@ -1244,6 +1245,134 @@ test "screensaver is a bare opt-in on explicit standalone silent overlays only" 
 }
 
 const RenderInput = union(enum) { demo, pipeline: []const u8, shader: []const u8 };
+
+const CliAudio = struct {
+    capture: bool,
+    time: TimeModulation,
+    visual: VisualModulation,
+    recipe: ?PostProcessConfig = null,
+};
+
+fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudio {
+    const time = opts.@"audio-time-strength" orelse 1.35;
+    const visual = opts.@"audio-visual-strength" orelse 1.0;
+    if (!validStrength(time, 10)) return error.InvalidTimeStrength;
+    if (!validStrength(visual, 10)) return error.InvalidVisualStrength;
+    if (opts.@"audio-recipe-strength") |value| {
+        if (!validStrength(value, 1)) return error.InvalidRecipeStrength;
+        if (opts.@"audio-recipe" == null) return error.MissingRecipe;
+    }
+    const modulation = opts.@"audio-time-reactive" or opts.@"audio-visual-reactive";
+    if (is_managed and (opts.@"audio-overlay" or opts.@"audio-target" != null or opts.@"audio-capture" != null or
+        opts.@"audio-debug" or opts.@"audio-visual-style" != null or
+        (modulation and !opts.@"audio-reactive" and !opts.@"no-audio"))) return error.InvalidManagedAudio;
+
+    var result = CliAudio{
+        .capture = !opts.@"no-audio" and (input == .demo or opts.@"audio-reactive" or modulation or opts.@"audio-overlay"),
+        .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
+        .visual = .{
+            .enabled = opts.@"audio-visual-reactive",
+            .strength = @floatCast(visual),
+            .style = if (opts.@"audio-visual-style") |style| parseVisualStyle(style) catch return error.InvalidStyle else .blend,
+        },
+    };
+    if (opts.@"audio-recipe") |id| {
+        if (input != .shader or !std.mem.eql(u8, id, "soft-glow") or
+            !opts.@"audio-reactive" or opts.@"no-audio") return error.InvalidRecipe;
+        result.recipe = .{
+            .effect = .glow_grade,
+            .strength = if (opts.@"audio-recipe-strength") |value| @floatCast(value) else effects.soft_glow_default,
+        };
+    }
+    return result;
+}
+
+fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
+    const Iterator = struct {
+        remaining: []const [:0]const u8,
+
+        pub fn next(self: *@This()) ?[:0]const u8 {
+            if (self.remaining.len == 0) return null;
+            defer self.remaining = self.remaining[1..];
+            return self.remaining[0];
+        }
+    };
+    var iter = Iterator{ .remaining = args };
+    const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
+    defer parsed.deinit();
+    return resolveCliAudio(parsed.options, .{ .shader = "test.glsl" }, managed_mode);
+}
+
+test "CLI audio strengths tune only explicitly selected responses" {
+    for ([_]bool{ false, true }) |mode| {
+        const plain = try testCliAudio(&.{"--audio-reactive"}, mode);
+        try std.testing.expect(plain.capture and !plain.time.enabled and !plain.visual.enabled and plain.recipe == null);
+        try std.testing.expectEqual(@as(f32, 1.35), plain.time.strength);
+        try std.testing.expectEqual(@as(f32, 1), plain.visual.strength);
+        const idle = try testCliAudio(&.{ "--audio-time-strength", "0", "--audio-visual-strength", "0" }, mode);
+        try std.testing.expect(!idle.capture and !idle.time.enabled and !idle.visual.enabled);
+        try std.testing.expectEqual(@as(f32, 0), idle.time.strength);
+        try std.testing.expectEqual(@as(f32, 0), idle.visual.strength);
+        const active = try testCliAudio(&.{ "--audio-reactive", "--audio-time-reactive", "--audio-time-strength", "2.5", "--audio-visual-reactive", "--audio-visual-strength", "1.75" }, mode);
+        try std.testing.expect(active.capture and active.time.enabled and active.visual.enabled and active.recipe == null);
+        try std.testing.expectEqual(@as(f32, 2.5), active.time.strength);
+        try std.testing.expectEqual(@as(f32, 1.75), active.visual.strength);
+    }
+    try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{"--audio-time-reactive"}, true));
+    try std.testing.expect((try testCliAudio(&.{"--audio-time-reactive"}, false)).capture);
+    try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", "--audio-capture", "source" }, true));
+}
+
+test "CLI Soft Glow scales energy and brightness without changing shader uniforms" {
+    const payload = @import("audio.zig").UniformPayload.fromSnapshot(.{ .energy = 0.5, .brightness = 0.25 });
+    const silence = @import("audio.zig").UniformPayload.fromSnapshot(.{});
+    for ([_]bool{ false, true }) |mode| {
+        const base = &[_][:0]const u8{ "--audio-reactive", "--audio-recipe", "soft-glow" };
+        const configs = [_]CliAudio{
+            try testCliAudio(base ++ .{ "--audio-recipe-strength", "0" }, mode),
+            try testCliAudio(base, mode),
+            try testCliAudio(base ++ .{ "--audio-recipe-strength", "1" }, mode),
+        };
+        for (configs, [_]f32{ 0, 0.70, 1 }) |config, expected| {
+            try std.testing.expect(config.capture and !config.time.enabled and !config.visual.enabled);
+            const pass = config.recipe.?;
+            try std.testing.expect(pass.effect == .glow_grade);
+            try std.testing.expectEqual(expected, pass.strength);
+            const scaled = payload.withEffectStrength(pass.strength);
+            try std.testing.expectEqual(expected * 0.5, scaled.energy());
+            try std.testing.expectEqual(expected * 0.25, scaled.brightness());
+            try std.testing.expectEqualDeep(silence, silence.withEffectStrength(pass.strength));
+        }
+    }
+}
+
+test "CLI rejects invalid strengths and conflicting recipes in either mode" {
+    for ([_]bool{ false, true }) |mode| {
+        const maximum = try testCliAudio(&.{ "--audio-reactive", "--audio-time-strength", "10", "--audio-visual-strength", "10" }, mode);
+        try std.testing.expectEqual(@as(f32, 10), maximum.time.strength);
+        try std.testing.expectEqual(@as(f32, 10), maximum.visual.strength);
+        for ([_][:0]const u8{ "-0.1", "-0", "-1e-50", "-1e-999", "10.00000001", "3.4e38", "nan", "inf", "-inf", "1e999" }) |bad| {
+            try std.testing.expectError(error.InvalidTimeStrength, testCliAudio(&.{ "--audio-time-strength", bad }, mode));
+            try std.testing.expectError(error.InvalidVisualStrength, testCliAudio(&.{ "--audio-visual-strength", bad }, mode));
+            try std.testing.expectError(error.InvalidRecipeStrength, testCliAudio(&.{ "--audio-reactive", "--audio-recipe", "soft-glow", "--audio-recipe-strength", bad }, mode));
+        }
+        try std.testing.expectError(error.InvalidRecipeStrength, testCliAudio(&.{ "--audio-reactive", "--audio-recipe", "soft-glow", "--audio-recipe-strength", "1.00000001" }, mode));
+        try std.testing.expectError(error.MissingRecipe, testCliAudio(&.{ "--audio-recipe-strength", "0.5" }, mode));
+        try std.testing.expectError(error.InvalidRecipe, testCliAudio(&.{ "--audio-recipe", "soft-glow" }, mode));
+        try std.testing.expectError(error.InvalidRecipe, testCliAudio(&.{ "--no-audio", "--audio-reactive", "--audio-recipe", "soft-glow" }, mode));
+    }
+}
+
+test "no-audio suppresses capture and returns silence despite modulation" {
+    for ([_]bool{ false, true }) |mode| {
+        const off = try testCliAudio(&.{ "--no-audio", "--audio-reactive", "--audio-time-reactive", "--audio-visual-reactive", "--audio-time-strength", "2", "--audio-visual-strength", "3" }, mode);
+        try std.testing.expect(!off.capture);
+        var analyzer = AudioAnalyzer.init(std.testing.allocator, .{ .enabled = off.capture });
+        defer analyzer.deinit();
+        try std.testing.expect(analyzer.supervisor == null);
+        try std.testing.expectEqualDeep(@import("audio.zig").Snapshot{}, analyzer.snapshot());
+    }
+}
 
 fn selectInput(demo: bool, pipeline: ?[]const u8, positionals: []const []const u8) !RenderInput {
     if (demo) {
@@ -1583,9 +1712,11 @@ pub fn printUsage() !void {
         \\  --audio-capture <mode> Capture mode: sink (default) or source
         \\  --audio-target <n> Set the PipeWire capture target node name or serial
         \\  --audio-time-reactive  Modulate iTime using audio energy for unmodified shaders
-        \\  --audio-time-strength <f> Set the strength of audio time modulation (default: 1.35)
+        \\  --audio-time-strength <f> Time strength from 0 to 10 (default: 1.35)
         \\  --audio-visual-reactive  Apply generic audio-driven coordinate and color modulation
-        \\  --audio-visual-strength <f> Set the strength of generic visual modulation (default: 1.0)
+        \\  --audio-visual-strength <f> Visual strength from 0 to 10 (default: 1.0)
+        \\  --audio-recipe soft-glow  Add a glow pass to a plain shader with --audio-reactive
+        \\  --audio-recipe-strength <f> Soft Glow strength from 0 to 1 (default: 0.70)
         \\  --audio-visual-style <s> Visual style: blend (default), pulse, drift, strobe, heat
         \\  --audio-debug      Print live audio analyzer values to the terminal
         \\  --audio-overlay    Draw a compact live audio analyzer overlay
@@ -2164,16 +2295,18 @@ pub fn main() !u8 {
         std.log.err("--screensaver requires standalone --no-audio rendering and explicit --output entries all using layer=overlay", .{});
         return 1;
     }
-    // No flag preserves both standalone behavior and every pre-recipe managed argv.
-    const recipe_passes: []const PostProcessConfig = if (options.options.@"audio-recipe") |id| blk: {
-        if (!is_managed or input != .shader or !std.mem.eql(u8, id, "soft-glow") or
-            !options.options.@"audio-reactive" or options.options.@"no-audio")
-        {
-            std.log.err("--audio-recipe requires managed playback, a plain shader and the built-in ID soft-glow", .{});
-            return 1;
-        }
-        break :blk &.{.{ .effect = .glow_grade, .strength = 0.70 }};
-    } else &.{};
+    const audio = resolveCliAudio(options.options, input, is_managed) catch |err| {
+        std.log.err("{s}", .{switch (err) {
+            error.InvalidTimeStrength => "--audio-time-strength must be a finite number from 0 to 10",
+            error.InvalidVisualStrength => "--audio-visual-strength must be a finite number from 0 to 10",
+            error.InvalidRecipeStrength => "--audio-recipe-strength must be a finite number from 0 to 1",
+            error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe soft-glow",
+            error.InvalidRecipe => "--audio-recipe requires soft-glow, a plain shader and --audio-reactive without --no-audio",
+            error.InvalidManagedAudio => "managed mode requires playback only; use --audio-reactive for modulation, without capture, target, style, debug or overlay options",
+            error.InvalidStyle => "audio visual style must be one of: blend, pulse, drift, strobe, heat",
+        }});
+        return 1;
+    };
     defer {
         for (render_overrides.items) |config| allocator.free(config.id.?);
         render_overrides.deinit(allocator);
@@ -2191,10 +2324,9 @@ pub fn main() !u8 {
         return 1;
     }
     if (is_managed) {
-        const opts = options.options;
         const valid_selection = global_output_configs.items.len == @intFromBool(!all_displays);
-        if (input != .shader or !valid_selection or opts.@"audio-time-reactive" or opts.@"audio-visual-reactive" or opts.@"audio-overlay" or opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-time-strength" != null or opts.@"audio-visual-strength" != null or opts.@"audio-visual-style" != null) {
-            std.log.err("managed mode requires a plain shader and either --all-displays or one named --output; only --no-audio and playback-only --audio-reactive are supported audio options", .{});
+        if (input != .shader or !valid_selection) {
+            std.log.err("managed mode requires a plain shader and either --all-displays or one named --output", .{});
             return 1;
         }
         try managed.validatePipes();
@@ -2363,44 +2495,11 @@ pub fn main() !u8 {
     else
         .sink;
 
-    const effective_time_modulation: TimeModulation = if (pipeline_file_config) |config|
-        config.time_modulation
-    else
-        TimeModulation{
-            .enabled = options.options.@"audio-time-reactive",
-            .strength = options.options.@"audio-time-strength" orelse 1.35,
-        };
-
-    const effective_visual_modulation: VisualModulation = if (pipeline_file_config) |config|
-        config.visual_modulation
-    else
-        VisualModulation{
-            .enabled = options.options.@"audio-visual-reactive",
-            .strength = options.options.@"audio-visual-strength" orelse 1.0,
-            .style = if (options.options.@"audio-visual-style") |style|
-                parseVisualStyle(style) catch {
-                    std.log.err("audio visual style must be one of: blend, pulse, drift, strobe, heat; got {s}", .{style});
-                    return 1;
-                }
-            else
-                .blend,
-        };
-
-    if (!isNonNegativeFinite(effective_time_modulation.strength)) {
-        std.log.err("audio time strength must be a non-negative finite number, got {d}", .{effective_time_modulation.strength});
-        return 1;
-    }
-
-    if (!isNonNegativeFinite(effective_visual_modulation.strength)) {
-        std.log.err("audio visual strength must be a non-negative finite number, got {d}", .{effective_visual_modulation.strength});
-        return 1;
-    }
-
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
-        .enabled = !options.options.@"no-audio" and (if (pipeline_file_config) |config|
-            config.audio_enabled or config.time_modulation.enabled or config.visual_modulation.enabled or options.options.@"audio-overlay"
+        .enabled = if (pipeline_file_config) |config|
+            !options.options.@"no-audio" and (config.audio_enabled or config.time_modulation.enabled or config.visual_modulation.enabled or options.options.@"audio-overlay")
         else
-            input == .demo or options.options.@"audio-reactive" or options.options.@"audio-time-reactive" or options.options.@"audio-visual-reactive" or options.options.@"audio-overlay"),
+            audio.capture,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
         .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else cli_capture_mode,
     });
@@ -2408,8 +2507,7 @@ pub fn main() !u8 {
 
     const effective_postprocess_passes: []const PostProcessConfig = if (pipeline_file_config) |*config|
         config.activePostprocessPasses()
-    else
-        recipe_passes;
+    else if (audio.recipe) |*pass| @as(*const [1]PostProcessConfig, pass) else &.{};
 
     const policy = OutputPolicy{
         .explicit = global_output_configs.items,
@@ -2473,8 +2571,8 @@ pub fn main() !u8 {
         .opacity = opacity,
         .gain = @as(f32, @floatFromInt(brightness)) / 100.0,
         .source = shader_source,
-        .time_modulation = effective_time_modulation,
-        .visual_modulation = effective_visual_modulation,
+        .time_modulation = if (pipeline_file_config) |config| config.time_modulation else audio.time,
+        .visual_modulation = if (pipeline_file_config) |config| config.visual_modulation else audio.visual,
         .passes = effective_postprocess_passes,
         .handoff = handoff,
         .claim_overlay = claim_overlay,
@@ -2757,8 +2855,9 @@ fn setRenderFrame(callback: *wl.Callback, event: wl.Callback.Event, render_frame
     }
 }
 
-fn isNonNegativeFinite(value: f32) bool {
-    return std.math.isFinite(value) and value >= 0.0;
+fn validStrength(value: f64, maximum: f64) bool {
+    // Reject negative input even when parsing underflows to signed zero.
+    return std.math.isFinite(value) and !std.math.signbit(value) and value <= maximum;
 }
 fn parseBrightness(text: []const u8) !u8 {
     if (text.len == 0) return error.InvalidBrightness;
@@ -2789,12 +2888,13 @@ test "isValidOpacity accepts unit interval and rejects outside values" {
     try std.testing.expect(!isValidOpacity(std.math.inf(f32)));
 }
 
-test "isNonNegativeFinite rejects negative and non-finite values" {
-    try std.testing.expect(isNonNegativeFinite(0.0));
-    try std.testing.expect(isNonNegativeFinite(1.5));
-    try std.testing.expect(!isNonNegativeFinite(-0.1));
-    try std.testing.expect(!isNonNegativeFinite(std.math.nan(f32)));
-    try std.testing.expect(!isNonNegativeFinite(std.math.inf(f32)));
+test "strength validation checks bounds before narrowing to f32" {
+    try std.testing.expect(validStrength(0, 10));
+    try std.testing.expect(validStrength(10, 10));
+    try std.testing.expect(!validStrength(10.00000001, 10));
+    try std.testing.expect(!validStrength(-0.0, 1));
+    try std.testing.expect(!validStrength(std.math.nan(f64), 1));
+    try std.testing.expect(!validStrength(std.math.inf(f64), 1));
 }
 
 fn logAudioDebug(audio_analyzer: *const AudioAnalyzer, snapshot: @import("audio.zig").Snapshot) void {

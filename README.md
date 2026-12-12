@@ -112,8 +112,14 @@ For managed playback, see the [pipe protocol](tests/managed-apply.py).
   Before rounding down, Papertoy advances the product to the next larger IEEE 754 `f64` value. This keeps `1440 × 0.7` at 1008 pixels and `1600 × 0.58` at 928, but also rounds `1920 × 0.49999999999999994` to 960 rather than 958.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback (the default); `--audio-capture source` selects an input such as a microphone.
+- `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
+- `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
+- `--audio-reactive --audio-recipe soft-glow` adds a glow pass to a plain shader. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive (default `0.70`).
 - `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Draw a compact live audio analyzer overlay on the wallpaper.
+
+Strengths reject a minus sign, even on zero, and never turn on capture or effects by themselves. Managed rendering
+supports these same strengths with playback-only `--audio-reactive`.
 
 Without `--output`, Papertoy follows all outputs: a newly connected monitor
 gets the global resolution and frame-rate defaults. With `--output`, only the

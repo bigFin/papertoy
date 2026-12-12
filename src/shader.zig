@@ -13,7 +13,34 @@ const AudioUniformPayload = audio.UniformPayload;
 pub const TimeModulation = struct {
     enabled: bool = false,
     strength: f32 = 1.0,
+
+    fn advance(self: TimeModulation, shader_time: *f32, delta: f32, payload: AudioUniformPayload) f32 {
+        const modulated = delta * payload.timeMultiplier(self.strength);
+        const next = shader_time.* + modulated;
+        // Pipeline files can supply larger strengths than the CLI. Never
+        // persist an overflow into subsequent frames, even after silence.
+        if (!std.math.isFinite(next)) return 0;
+        shader_time.* = next;
+        return modulated;
+    }
 };
+
+test "sustained maximum modulation keeps shader time finite and silence restores normal speed" {
+    const loud = AudioUniformPayload.fromSnapshot(.{ .impact = 1, .drive = 1, .energy = 1 });
+    const silent = AudioUniformPayload.fromSnapshot(.{});
+    const modulation = TimeModulation{ .enabled = true, .strength = 10 };
+    var shader_time: f32 = 0;
+    for (0..36000) |_| {
+        const delta = modulation.advance(&shader_time, 1.0 / 60.0, loud);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0 / 60.0), delta, 0.00001);
+        try std.testing.expect(std.math.isFinite(shader_time));
+    }
+    const before = shader_time;
+    const extreme = TimeModulation{ .enabled = true, .strength = std.math.floatMax(f32) };
+    try std.testing.expectEqual(@as(f32, 0), extreme.advance(&shader_time, 1, loud));
+    try std.testing.expectEqual(@as(f32, 0.25), modulation.advance(&shader_time, 0.25, silent));
+    try std.testing.expectEqual(before + 0.25, shader_time);
+}
 
 pub const VisualModulation = struct {
     enabled: bool = false,
@@ -365,10 +392,7 @@ pub const Shader = struct {
         const base_delta_time = delta_ns / std.time.ns_per_s;
         const audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot);
         if (self.time_modulation.enabled) {
-            const excitement = (audio_uniforms.impact() * 1.1) + (audio_uniforms.drive() * 0.55) + (audio_uniforms.energy() * 0.25);
-            const multiplier = 1.0 + (std.math.clamp(excitement, 0, 2.5) * self.time_modulation.strength);
-            const modulated_delta = base_delta_time * multiplier;
-            self.shader_time += modulated_delta;
+            const modulated_delta = self.time_modulation.advance(&self.shader_time, base_delta_time, audio_uniforms);
             self.uniforms.data.time = self.shader_time;
             self.uniforms.data.time_delta = modulated_delta;
         } else {

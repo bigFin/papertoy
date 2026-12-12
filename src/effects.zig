@@ -49,6 +49,8 @@ pub const PostProcessEffect = enum(i32) {
     }
 };
 
+pub const soft_glow_default: f32 = 0.70;
+
 const post_process_effect_infos = [_]PostProcessEffectInfo{
     .{
         .effect = .pulse_zoom,
@@ -62,7 +64,7 @@ const post_process_effect_infos = [_]PostProcessEffectInfo{
         .summary = "glow, saturation, and contrast lift",
         .drivers = "energy, brightness",
         .good_use = "grading and bloom-like polish",
-        .strength = .{ .default = 0.70, .useful_min = 0.40, .useful_max = 1.00 },
+        .strength = .{ .default = soft_glow_default, .useful_min = 0.40, .useful_max = 1.00 },
     },
     .{
         .effect = .heat_shift,

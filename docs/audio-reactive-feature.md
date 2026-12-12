@@ -72,6 +72,32 @@ This mode is intended as a compatibility layer for shaders that only use
 `iTime`. It is fun and useful, but it should not be treated as the final
 general-purpose visualizer mapping.
 
+### Response strengths
+
+For plain shaders, standalone and managed rendering use the same controls:
+
+| Enable | Strength | Default | Range |
+| --- | --- | --- | --- |
+| `--audio-time-reactive` | `--audio-time-strength` | `1.35` | finite, 0 to 10 inclusive |
+| `--audio-visual-reactive` | `--audio-visual-strength` | `1.0` | finite, 0 to 10 inclusive |
+| `--audio-recipe soft-glow` | `--audio-recipe-strength` | `0.70` | finite, 0 to 1 inclusive |
+
+All three strengths reject a leading minus sign, including `-0`.
+`--audio-reactive` alone supplies shader uniforms without changing time,
+coordinates, colors or adding a pass. Strengths tune only the selected
+responses. Soft Glow scales the energy and brightness used by a separate
+postprocess pass, not the original shader's audio uniforms.
+
+```console
+papertoy --audio-reactive --audio-recipe soft-glow --audio-recipe-strength 0.45 SHADER_FILE
+```
+
+Managed mode requires `--audio-reactive` for playback and never selects a
+microphone. Standalone time and visual switches can also start capture on
+their own. `--no-audio` prevents capture even with modulation enabled.
+Soft Glow requires `--audio-reactive` without `--no-audio`; its strength
+requires the recipe. For pipelines, set strengths in the pipeline file.
+
 ### Pipeline Postprocess Effects
 
 Pipeline files can enable audio capture and then chain built-in or custom

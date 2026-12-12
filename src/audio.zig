@@ -30,6 +30,11 @@ pub const UniformPayload = struct {
         };
     }
 
+    pub fn timeMultiplier(self: UniformPayload, strength: f32) f32 {
+        const excitement = (self.impact() * 1.1) + (self.drive() * 0.55) + (self.energy() * 0.25);
+        return 1.0 + (std.math.clamp(excitement, 0, 2.5) * strength);
+    }
+
     pub fn visualFx(self: UniformPayload, strength: f32) [4]f32 {
         return .{
             clamp01Range(self.impact() * strength, 1.5),
@@ -74,6 +79,17 @@ fn clamp01Range(value: f32, max_value: f32) f32 {
 fn expectVec4Approx(expected: [4]f32, actual: [4]f32) !void {
     for (expected, actual) |expected_value, actual_value| {
         try std.testing.expectApproxEqAbs(expected_value, actual_value, 0.0001);
+    }
+}
+
+test "time and visual response scale independently and stay calm in silence" {
+    const music = UniformPayload.fromSnapshot(.{ .impact = 0.5, .drive = 0.5, .energy = 0.5, .brightness = 0.5 });
+    const silence = UniformPayload.fromSnapshot(.{});
+    for ([_]f32{ 0, 0.5, 1, 1.35, 2 }) |s| {
+        try std.testing.expectApproxEqAbs(1 + 0.95 * s, music.timeMultiplier(s), 0.0001);
+        try expectVec4Approx(.{ 0.5 * s, 0.425 * s, 0.375 * s, 0.325 * s }, music.visualFx(s));
+        try std.testing.expectEqual(@as(f32, 1), silence.timeMultiplier(s));
+        try expectVec4Approx(.{ 0, 0, 0, 0 }, silence.visualFx(s));
     }
 }
 
