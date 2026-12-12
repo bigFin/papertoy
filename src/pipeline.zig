@@ -98,10 +98,8 @@ pub const PipelineRunner = struct {
     }
 
     pub fn resize(self: *PipelineRunner, resolution: shader.Resolution) !void {
-        if (std.meta.eql(self.base_pass.resolution, resolution)) return;
-        if (self.render_targets) |targets| {
-            for (targets[0..self.render_target_count]) |*target| try target.resize(resolution);
-        }
+        const targets: []postprocess.RenderTarget = if (self.render_targets) |all| all[0..self.render_target_count] else &.{};
+        if (!try resizeTargets(targets, self.base_pass.resolution, resolution)) return;
         if (self.post_passes) |passes| {
             for (passes[0..self.post_pass_count]) |*pass| pass.resolution = resolution;
         }
@@ -171,3 +169,36 @@ pub const PipelineRunner = struct {
         gl.viewport(0, 0, resolution.width, resolution.height);
     }
 };
+
+// A failed resize can leave earlier targets ahead of the base pass. Each
+// target already skips matching sizes, so check the base only after repair.
+fn resizeTargets(targets: anytype, base: shader.Resolution, resolution: shader.Resolution) !bool {
+    for (targets) |*target| try target.resize(resolution);
+    return !std.meta.eql(base, resolution);
+}
+
+test "retrying the base size repairs a partially resized target pair" {
+    const Target = struct {
+        resolution: shader.Resolution,
+        fail: bool = false,
+
+        fn resize(self: *@This(), size: shader.Resolution) !void {
+            if (std.meta.eql(self.resolution, size)) return;
+            if (self.fail) return error.FramebufferIncomplete;
+            self.resolution = size;
+        }
+    };
+    const original = shader.Resolution{ .width = 800, .height = 600 };
+    const next = shader.Resolution{ .width = 1024, .height = 768 };
+    var targets = [_]Target{
+        .{ .resolution = original },
+        .{ .resolution = original, .fail = true },
+    };
+    try std.testing.expectError(error.FramebufferIncomplete, resizeTargets(&targets, original, next));
+    try std.testing.expectEqual(next, targets[0].resolution);
+    try std.testing.expect(!try resizeTargets(&targets, original, original));
+    for (targets) |target| try std.testing.expectEqual(original, target.resolution);
+    targets[1].fail = false;
+    try std.testing.expect(try resizeTargets(&targets, original, next));
+    for (targets) |target| try std.testing.expectEqual(next, target.resolution);
+}

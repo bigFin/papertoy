@@ -140,7 +140,7 @@ const Tool = struct {
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = if (recorder) .Inherit else .Ignore;
         try child.spawn();
-        // We own the pipe and use waitpid(WNOHANG) instead of Child.wait().
+        // Tool owns both the pipe and the responsibility to reap the child.
         var tool = Tool{ .pid = child.id, .stdout = child.stdout.? };
         errdefer tool.close();
         if (child.err_pipe) |fd| {
@@ -171,13 +171,66 @@ const Tool = struct {
         self.stdout.close();
         if (self.reaped) return;
         std.posix.kill(self.pid, std.posix.SIG.KILL) catch {};
-        for (0..100) |_| {
-            if (self.reap() != null) return;
-            std.Thread.sleep(std.time.ns_per_ms);
-        }
-        std.log.warn("audio child {d} did not exit after SIGKILL", .{self.pid});
+        _ = std.posix.waitpid(self.pid, 0);
+        self.reaped = true;
     }
 };
+
+test "closing successive long-running tools reaps each killed child" {
+    var owner = Supervisor{ .allocator = std.testing.allocator };
+    for (0..4) |_| {
+        var tool = try Tool.start(&owner, &.{ "sleep", "5" }, false);
+        tool.close();
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(tool.pid, 0));
+    }
+}
+
+fn audioLog(comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
+    writeDiagnostic(std.posix.STDERR_FILENO, line);
+}
+
+fn writeDiagnostic(fd: std.posix.fd_t, line: []const u8) void {
+    const linux = std.os.linux;
+    var stat: linux.Stat = undefined;
+    if (linux.fstat(fd, &stat) != 0) return;
+    const mode = stat.mode;
+    if (std.posix.S.ISREG(mode)) {
+        // Preserve the inherited file offset for redirected logs.
+        _ = linux.write(fd, line.ptr, line.len);
+        return;
+    }
+    if (std.posix.S.ISSOCK(mode)) {
+        _ = linux.sendto(fd, line.ptr, line.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        return;
+    }
+    // Reopen rather than dup: O_NONBLOCK must not affect other stderr writers.
+    // A readiness check alone races with another writer filling the pipe.
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "/proc/self/fd/{d}", .{fd}) catch return;
+    const out = std.posix.openZ(path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch return;
+    defer std.posix.close(out);
+    _ = linux.write(out, line.ptr, line.len);
+}
+
+test "audio diagnostics drop lines on a saturated blocking pipe and resume after draining" {
+    const pipe = try std.posix.pipe();
+    defer std.posix.close(pipe[0]);
+    defer std.posix.close(pipe[1]);
+    var buf: [4096]u8 = @splat(0);
+    var fds = [_]std.posix.pollfd{.{ .fd = pipe[1], .events = std.posix.POLL.OUT, .revents = 0 }};
+    var filled: usize = 0;
+    while (try std.posix.poll(&fds, 0) != 0) filled += try std.posix.write(pipe[1], &buf);
+    var timer = try std.time.Timer.start();
+    writeDiagnostic(pipe[1], "dropped\n");
+    try std.testing.expect(timer.read() < 100 * std.time.ns_per_ms);
+    while (filled != 0) filled -= try std.posix.read(pipe[0], &buf);
+    writeDiagnostic(pipe[1], "ready\n");
+    fds[0] = .{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(1, try std.posix.poll(&fds, 0));
+    try std.testing.expectEqualStrings("ready\n", buf[0..try std.posix.read(pipe[0], &buf)]);
+}
 
 const AnalyzerState = struct {
     low_lp: f32 = 0,
@@ -418,7 +471,7 @@ pub const AudioAnalyzer = struct {
         };
         owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
             allocator.destroy(owner);
-            std.log.warn("cannot start audio supervisor: {}", .{err});
+            audioLog("warning: cannot start audio supervisor: {}", .{err});
             return self;
         };
         self.supervisor = owner;
@@ -493,7 +546,7 @@ const Supervisor = struct {
             self.resolveDefaultTarget()) catch |err| {
             self.clearBackend();
             if (self.stop.isSet()) return 0;
-            std.log.warn("failed to resolve {s} audio target: {s}; continuing with inactive audio inputs", .{ self.requested_target orelse "default", resolveTargetErrorMessage(err) });
+            audioLog("warning: failed to resolve {s} audio target: {s}; continuing with inactive audio inputs", .{ self.requested_target orelse "default", resolveTargetErrorMessage(err) });
             return failure_retry_interval_ns;
         };
         const target_changed = self.active_target == null or !std.mem.eql(u8, self.active_target.?, target);
@@ -504,12 +557,12 @@ const Supervisor = struct {
 
         self.clearBackend();
 
-        std.log.info("audio-reactive target: {s} ({s}, {s})", .{ target, modeLabel(self.capture_mode), if (self.requested_target != null) "manual" else "auto" });
+        audioLog("info: audio-reactive target: {s} ({s}, {s})", .{ target, modeLabel(self.capture_mode), if (self.requested_target != null) "manual" else "auto" });
         self.startPipeWire(target) catch |err| {
             defer self.allocator.free(target);
             self.clearBackend();
             if (self.stop.isSet()) return 0;
-            std.log.warn("failed to start audio-reactive capture via pw-record for target '{s}': {s}; continuing with inactive audio inputs", .{
+            audioLog("warning: failed to start audio-reactive capture via pw-record for target '{s}': {s}; continuing with inactive audio inputs", .{
                 target,
                 pipeWireStartErrorMessage(err),
             });
@@ -696,7 +749,7 @@ const Supervisor = struct {
         while (!shared.stop_reader.isSet()) {
             if (!(Tool.readable(stdout.handle) catch return)) continue;
             const bytes_read = stdout.read(&buffer) catch |err| {
-                std.log.warn("audio capture stream closed: {}", .{err});
+                audioLog("warning: audio capture stream closed: {}", .{err});
                 return;
             };
             if (bytes_read == 0) return;

@@ -51,6 +51,7 @@ test {
     _ = @import("audio.zig");
     _ = @import("effects.zig");
     _ = @import("overlay.zig");
+    _ = @import("pipeline.zig");
     _ = @import("pipeline_config.zig");
     _ = @import("postprocess.zig");
     _ = @import("shader.zig");
