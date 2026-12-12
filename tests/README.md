@@ -61,61 +61,27 @@ replacement. `--baseline` omits the pause handshake as a negative control.
 This does not test physical presentation, AC detection, the idle timer, or
 authentication.
 
-## Library previews
+## Managed shader changes
+
+Use the same Sway, `grim`, Mesa and `cc` setup as the handoff test. Each run
+needs a fresh evidence directory. On NixOS, add `--egl-vendor` as above.
 
 ```sh
-desktop=$(nix build --no-link --print-out-paths .#desktop)
-python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
-python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
-python3 tests/validator-isolation.py "$desktop/libexec/validate-glsl" ./preview-trace
+python3 tests/managed-apply.py --renderer ./result/bin/papertoy --evidence ./apply-evidence
+python3 tests/managed-all.py --renderer ./result/bin/papertoy --evidence ./all-evidence
 ```
 
-The preview check verifies the packaged helper's exact still frame, fixed
-time, silent audio uniforms, and GLSL formatter. The lock still check renders
-explicit landscape, portrait, and 4K frames without a playback rate. The
-isolation check uses `strace` to verify that preview, validation, and lock
-still rendering do not connect to desktop services or open audio or GPU devices.
-To exercise the Rust PNG export against the actual packaged helper, run the
-following from a companion build environment:
+The tests check replies on the managed pipes against actual compositor pixels,
+including rejected shaders, rollback, and finalization on one or more outputs.
+
+## GLSL validator
 
 ```sh
-PAPERTOY_TEST_STILL_HELPER="$desktop/libexec/validate-glsl" \
-  cargo test --locked --manifest-path desktop/companion/Cargo.toml \
-  lock_still::tests::packaged_helper_to_png -- --ignored
+package=$(nix build --no-link --print-out-paths .#audio)
+mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
+python3 tests/validator-cli.py "$package/bin/papertoy" "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
 ```
 
-The private desktop fixture `desktop-library.py --case preview` additionally
-checks that preview leaves the existing wallpaper process and saved profile
-unchanged. `--case live` verifies animation, selection changes, and preview
-shutdown without stopping the wallpaper. `--case gallery` captures the three
-desktop views with Pipes running. On a GPU-equipped host, `--case pace` uses
-the same private compositor to count Wayland frame submissions with the Pipes
-editor focused, then in still mode. Pass the GPU's Vulkan ICD to measure the
-hardware-backed app. These counts measure submissions, not physical display
-presentation.
-
-Use `desktop-text-scale.py --package "$desktop" --evidence ./text-scale` for
-the 200% text and output scaling checks. Use `desktop-keyboard.py --package
-"$desktop" --require-playback-focus --evidence ./keyboard` to check keyboard
-navigation and focus retention when the shared Pause button becomes Resume.
-
-Use `desktop-library.py --case screensaver` with the package, AT-SPI, and driver
-arguments to verify the **Use as screensaver** action with a private
-`--profile-dir`. It checks that selection, editing, and Apply do not write
-the snapshot, that a dirty editor blocks the action, and that replacement
-preserves both existing readers and the running wallpaper.
-
-Use `desktop-lifecycle.py --case quiet` with the actual `--package` plus its
-matching companion, renderer, and driver arguments. It starts managed
-wallpaper, playback capture, and a packaged overlay in a private session,
-then turns on Quiet mode through the tray. It checks that those processes
-stop, another idle launch skips rendering, and a new background session
-honors Quiet mode without changing the saved wallpaper. It turns Quiet mode
-off from Settings and checks that audio is still idle until Apply. A separate
-renderer keeps running throughout. A second compositor and audio graph use
-the same profile to verify that leaving Quiet does not resume either session.
-This is not a monitor-power test.
-Run `desktop-library.py --case quiet-draft` to turn Quiet on and off while a
-real unsaved draft is being previewed. It checks that the preview helper
-exits, the exact draft remains in the editor, and leaving Quiet does not
-restart the preview.
+This runs the renderer directly with software Mesa, without a compositor. It
+checks valid GLSL without a final newline, compiler and linker diagnostics,
+input and diagnostic limits, and the exit status when EGL is unavailable.

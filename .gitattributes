@@ -1,6 +1,1 @@
 * text=auto eol=lf
-
-# Preserve vendored notices verbatim.
-desktop/companion/notices/IBM-Plex-Mono-OFL.txt -text !eol whitespace=-blank-at-eol,cr-at-eol
-# Unified-diff context includes a single space on otherwise empty lines.
-nix/rune-atspi-exports.patch whitespace=-blank-at-eol

@@ -52,7 +52,7 @@ jobs:
       - name: Build the requested package closures
         id: build
         run: |
-          paths=$(nix build --print-out-paths --out-link "$RUNNER_TEMP/papertoy" .#default .#audio .#desktop)
+          paths=$(nix build --print-out-paths --out-link "$RUNNER_TEMP/papertoy" .#default .#audio)
           {
             echo 'paths<<STORE_PATHS'
             printf '%s\n' "$paths"

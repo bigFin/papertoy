@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Real surfaceless Mesa compiler and exit-status contract; never launch playback."""
 import argparse
-import os
 from pathlib import Path
 import subprocess
 
@@ -12,11 +11,10 @@ a = p.parse_args()
 env = dict(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
            MESA_SHADER_CACHE_DISABLE='true', LP_NUM_THREADS='1',
            __EGL_VENDOR_LIBRARY_FILENAMES=str(a.mesa_vendor))
-root = Path(__file__).resolve().parents[1]
-good = (root/'desktop/companion/src/new-shader.glsl').read_bytes()
+good = (Path(__file__).with_name('fixtures') / 'Cyan field.glsl').read_bytes()
 limit = 1024 * 1024
 cases = [
-    ('working template', good, 0, [b'papertoy-validate/1: llvmpipe']),
+    ('no final newline', good.rstrip(b'\r\n'), 0, [b'papertoy-validate/1: llvmpipe']),
     ('user line 4', b'//1\n//2\nvoid mainImage(out vec4 c,in vec2 p){\nc=vec4(unknownSymbol);\n}\n', 2, [b'fragment compile:', b'1:4', b'unknownSymbol']),
     ('link', b'float missingFunction();\nvoid mainImage(out vec4 c,in vec2 p){c=vec4(missingFunction());}\n', 2, [b'program link:', b'missingFunction']),
     ('renderer line semantics', b'#if __LINE__ == 1\n#error unexpected logical line\n#endif\n'+good, 0, []),

@@ -25,8 +25,8 @@ jobs:
       - name: Disable AppArmor unprivileged userns restriction
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Build the project
-        run: nix build .
+      - name: Build renderer packages
+        run: nix build --no-link .#default .#audio .#foreign
 
       - name: Run Zig unit tests
         run: nix run .#build -- test --summary all
@@ -34,12 +34,11 @@ jobs:
       - name: Run checks
         run: nix flake check
 
-      - name: Build and smoke-test the desktop package
+      - name: Test the renderer GLSL validator
         run: |
-          desktop=$(nix build --no-link --print-out-paths .#desktop)
-          "$desktop/bin/papertoy-desktop" --help | grep -F -- --profile-dir
-          python3 tests/preview-cli.py "$desktop/libexec/validate-glsl"
-          python3 tests/lock-still-cli.py "$desktop/libexec/validate-glsl"
+          package=$(nix build --no-link --print-out-paths .#audio)
+          mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
+          python3 tests/validator-cli.py "$package/bin/papertoy" "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
 
   wayland-reconnect:
     runs-on: ubuntu-latest

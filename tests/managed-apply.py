@@ -34,20 +34,14 @@ import contextlib
 import hashlib
 import os
 from pathlib import Path
-import runpy
 import select
 import signal
-import struct
 import subprocess as sp
 import sys
 import tempfile
-import time
 
-SPIKE = Path(__file__).resolve().parents[1] / 'spikes/001-desktop-handoff'
-F = runpy.run_path(str(SPIKE / 'smoke.py'))
-HEADER = struct.Struct('>2sBBQI')
-TARGET = F['TARGET']
-MAGENTA, CYAN = F['COLORS']['Magenta'], F['COLORS']['Cyan']
+import wayland_fixture as fixture
+from wayland_fixture import CYAN, HEADER, MAGENTA, TARGET, checked_shader, read_exact, wire
 
 # Hold the FIRST cyan swap before its call to Mesa. This makes an ack-on-compile
 # bug deterministic. The real EGL driver and subsequent compositor capture are
@@ -77,31 +71,6 @@ unsigned int eglSwapBuffers(void *display, void *surface) {
 '''
 
 
-def wire(op, ident, payload=b''):
-    return HEADER.pack(b'PT', 1, op, ident, len(payload)) + payload
-
-
-def read_exact(fd, n, label):
-    answer = b''
-    deadline = time.monotonic() + 4
-    while len(answer) < n:
-        F['SHARED']['checkpoint']()
-        if not select.select([fd], [], [], max(0, deadline-time.monotonic()))[0]:
-            raise F['Failure'](f'timed out awaiting {label}')
-        part = os.read(fd, n-len(answer))
-        if not part:
-            raise F['Failure'](f'unexpected EOF awaiting {label}')
-        answer += part
-    return answer
-
-
-def checked_shader(color):
-    # Exercise configured buffer size, not logical output size. Also make a
-    # missing indexed UBO on rollback observable instead of drawing a constant.
-    source = (SPIKE / 'shaders' / (color + ' field.glsl')).read_bytes()
-    return source.replace(b'fragColor =', b'if (any(notEqual(iResolution.xy, vec2(321,181))) || iFrameRate != 8.) { fragColor = vec4(1,0,0,1); return; }\n    fragColor =')
-
-
 def run(d):
     initial = d.root / 'Magenta startup.glsl'
     initial.write_bytes(checked_shader('Magenta'))
@@ -113,7 +82,7 @@ def run(d):
         release_r, release = os.pipe()
         for fd in (notify, notify_w, release_r, release):
             stack.callback(os.close, fd)
-        env = {**d.env, **F['renderer_env'](d), 'PAPERTOY_MANAGED': '1', 'LD_PRELOAD': str(gate),
+        env = {**d.env, **fixture.renderer_env(d), 'PAPERTOY_MANAGED': '1', 'LD_PRELOAD': str(gate),
                'PT_GATE_NOTIFY': str(notify_w), 'PT_GATE_RELEASE': str(release_r)}
         err = stack.enter_context((d.logs / 'renderer.log').open('wb'))
         p = sp.Popen([d.args.renderer, '--output', f'id={TARGET},resolution=321x181,frame-rate=8', initial],
@@ -129,15 +98,15 @@ def run(d):
         stack.callback(stop)
         d.children['renderer'] = p
         stack.callback(d.children.pop, 'renderer')
-        F['receipt'](d, 'managed child', pid=p.pid, renderer=str(d.args.renderer),
+        fixture.receipt(d, 'managed child', pid=p.pid, renderer=str(d.args.renderer),
                      sha256=hashlib.sha256(d.args.renderer.read_bytes()).hexdigest())
         def reply(op, ident, label):
             record = read_exact(rx.fileno(), HEADER.size, label)
-            F['require'](record == wire(op, ident), f'{label}: unexpected {record.hex()}')
-            F['receipt'](d, label, pid=p.pid, reply=record.hex())
+            fixture.require(record == wire(op, ident), f'{label}: unexpected {record.hex()}')
+            fixture.receipt(d, label, pid=p.pid, reply=record.hex())
         def pixels(label, color):
-            F['require'](p.poll() is None, f'renderer exited at {label}: {p.returncode}')
-            F['pixels'](d, label, TARGET, color)
+            fixture.require(p.poll() is None, f'renderer exited at {label}: {p.returncode}')
+            fixture.pixels(d, label, TARGET, color)
         pixels('startup-magenta', MAGENTA)
         reply(0x80, 0, 'READY')
         invalid = wire(1, 1, b'not valid GLSL!\n')
@@ -145,14 +114,14 @@ def run(d):
         pixels('partial-magenta', MAGENTA)
         tx.write(invalid[5:])
         reply(0x90, 1, 'COMPILE_ERROR')
-        F['require'](b'Shader log:' in (d.logs / 'renderer.log').read_bytes(), 'missing driver diagnostic on stderr')
+        fixture.require(b'Shader log:' in (d.logs / 'renderer.log').read_bytes(), 'missing driver diagnostic on stderr')
         pixels('invalid-retained', MAGENTA)
         transaction = wire(1, 2, candidate)
         tx.write(transaction[:-1])
-        F['require'](not select.select([rx], [], [], .1)[0], 'reply to incomplete candidate')
+        fixture.require(not select.select([rx], [], [], .1)[0], 'reply to incomplete candidate')
         tx.write(transaction[-1:])
         read_exact(notify, 1, 'first cyan EGL swap gate')
-        F['require'](not select.select([rx], [], [], .2)[0], 'trial ack preceded EGL swap')
+        fixture.require(not select.select([rx], [], [], .2)[0], 'trial ack preceded EGL swap')
         pixels('before-cyan-swap', MAGENTA)
         os.write(release, b'G')
         reply(0x81, 2, 'SWAPPED')
@@ -175,14 +144,14 @@ def run(d):
         reply(0x94, 5, 'INVALID_SOURCE')
         pixels('finalized-cyan', CYAN)
         tx.close()
-        F['require'](p.wait(timeout=3) == 0 and rx.read() == b'', 'unclean controller EOF')
+        fixture.require(p.wait(timeout=3) == 0 and rx.read() == b'', 'unclean controller EOF')
 
     missing = sp.run([d.args.renderer, '--output', 'ABSENT-OUTPUT', initial], cwd=d.cwd,
-                     env={**d.env, **F['renderer_env'](d), 'PAPERTOY_MANAGED': '1'},
+                     env={**d.env, **fixture.renderer_env(d), 'PAPERTOY_MANAGED': '1'},
                      input=b'', capture_output=True, timeout=4)
-    F['require'](missing.returncode == 3 and missing.stdout == wire(0x95, 0),
+    fixture.require(missing.returncode == 3 and missing.stdout == wire(0x95, 0),
                  f'expected WAITING and exit 3, got {missing.returncode}, {missing.stdout!r}')
-    F['receipt'](d, 'WAITING_FOR_OUTPUT', exit=missing.returncode, reply=missing.stdout.hex())
+    fixture.receipt(d, 'WAITING_FOR_OUTPUT', exit=missing.returncode, reply=missing.stdout.hex())
 
     for name, data, diagnostic in (
         ('oversize', HEADER.pack(b'PT', 1, 1, 1, 1048577), b'InvalidControlLength'),
@@ -190,11 +159,11 @@ def run(d):
         ('unknown-version', HEADER.pack(b'PT', 2, 1, 1, 1), b'InvalidControlHeader'),
     ):
         failed = sp.run([d.args.renderer, '--output', TARGET, initial], cwd=d.cwd,
-                        env={**d.env, **F['renderer_env'](d), 'PAPERTOY_MANAGED': '1'},
+                        env={**d.env, **fixture.renderer_env(d), 'PAPERTOY_MANAGED': '1'},
                         input=data, capture_output=True, timeout=4)
-        F['require'](failed.returncode != 0 and diagnostic in failed.stderr and
+        fixture.require(failed.returncode != 0 and diagnostic in failed.stderr and
                      failed.stdout in (b'', wire(0x80, 0)), f'{name}: {failed}')
-        F['receipt'](d, name, exit=failed.returncode, diagnostic=diagnostic.decode())
+        fixture.receipt(d, name, exit=failed.returncode, diagnostic=diagnostic.decode())
 
 
 def main():
@@ -204,23 +173,22 @@ def main():
     parser.add_argument('--evidence', type=Path)
     args = parser.parse_args()
     args.renderer = args.renderer.resolve(strict=True)
-    args.with_tray, args.renderer_only = False, True
     logs = args.evidence or Path(tempfile.mkdtemp(prefix='managed-apply-'))
     if args.evidence:
         logs.mkdir(parents=True, exist_ok=False)
     print('Evidence:', logs, flush=True)
     with tempfile.TemporaryDirectory(prefix='pt-') as tmp, contextlib.ExitStack() as stack:
-        d = F['Desktop'](Path(tmp), logs, args)
-        F['start'](d, stack)
+        d = fixture.Desktop(Path(tmp), logs, args)
+        fixture.start_sway(d, stack)
         run(d)
-    F['SHARED']['checkpoint']()
+    fixture.checkpoint()
     print('PASS managed renderer; private runtime removed', flush=True)
 
 
 if __name__ == '__main__':
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, F['SHARED']['interrupt'])
+        signal.signal(sig, fixture.interrupt)
     try:
         main()
-    except (F['Failure'], OSError, sp.SubprocessError) as exc:
+    except (fixture.Failure, OSError, sp.SubprocessError) as exc:
         sys.exit(f'FAIL: {exc}')

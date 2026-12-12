@@ -1,22 +1,26 @@
-# Papertoy
+# PaperToy
 
-[![justforfunnoreally.dev badge](https://img.shields.io/badge/justforfunnoreally-dev-9ff)](https://justforfunnoreally.dev)
+Run Shadertoy-compatible GLSL shaders as animated wallpapers on Wayland.
+Choose a render size and frame rate per display, or let the renderer follow
+all connected outputs. Your compositor needs the layer-shell protocol.
 
-Run a Shadertoy-compatible shader as an animated wallpaper on Wayland. Requires
-running a wlroots-compatible Wayland compositor.
+On Linux, try the bundled **Tidelines** shader with the `.#audio` package.
+It includes the PipeWire tools for reacting to music on your default output:
+
+```sh
+nix run github:bigFin/papertoy#audio -- --demo
+```
+
+For a GUI, use [RunePaper](https://github.com/bigFin/runepaper). The
+[legacy/desktop branch](https://github.com/bigFin/papertoy/tree/legacy/desktop)
+is preserved for recovery of the old GUI.
+
+This fork builds on [sin-ack/papertoy](https://github.com/sin-ack/papertoy),
+the original Wayland shader wallpaper renderer. The fork adds PipeWire audio
+inputs, post-processing pipelines, shader validation and previews, managed
+shader changes, and [screensaver handoff](docs/screensaver-integration.md).
 
 ## Showcase
-
-![Papertoy Settings in Osaka Jade Transparent, with the Pipes wallpaper visible through the window](docs/images/papertoy-desktop.png)
-
-**Papertoy Desktop:** the optional Wayland settings app and tray. Browse your
-shader library, preview shaders live or as a silent still without changing
-your wallpaper, edit a copy, and choose what runs on each display. The
-screenshot shows **Pipes** running behind Settings in Osaka Jade Transparent.
-
-[Library and preview pane](docs/images/papertoy-library.png) ·
-[Inline shader copy editor](docs/images/papertoy-editor.png) ·
-[Screensaver and lock screen integration](docs/screensaver-integration.md)
 
 https://github.com/user-attachments/assets/8d6ae569-8fed-4ae5-aa11-4a3db6d13167
 
@@ -39,20 +43,13 @@ You'll most likely have these installed if you have a Wayland compositor anyway.
 
 ## Install
 
-1. **Desktop (Linux Wayland):** Import `inputs.papertoy.homeManagerModules.default`
-   and set `programs.papertoy.enable = true` to install Settings and start
-   the tray at graphical sign-in without restoring wallpaper. To install it
-   without Home Manager, use `nix profile add .#desktop` from this checkout.
-   See [desktop setup and the tray opt-out](desktop/companion/README.md).
-2. **Renderer only:** Use `nix profile add .#default` from this checkout, or
-   `nix profile add .#audio` on Linux to include the PipeWire command-line
-   tools. Both provide the `papertoy` CLI without Settings or a tray service.
+From this checkout, choose one Nix package. Both install the `papertoy` CLI:
 
-Without Nix, [download the latest renderer release](https://github.com/sin-ack/papertoy/releases/latest)
-or [build it from source](#build), then place `papertoy` somewhere in your
-`PATH` (for example, `~/.local/bin`).
+- `nix profile add .#default` installs the renderer. It uses audio tools from your `PATH`.
+- `nix profile add .#audio` also supplies `wpctl` and `pw-record` on Linux.
 
-Once I'm happy with the stability I'll probably go for system packages.
+Without Nix, [build this fork from source](#build) and copy `zig-out/bin/papertoy`
+to a directory on your `PATH`, such as `~/.local/bin`.
 
 ## Usage
 
@@ -73,12 +70,24 @@ Press Ctrl+C to stop.
 
 To use your own Shadertoy shader instead:
 ```console
-$ zig-out/bin/papertoy /path/to/shader.glsl
+$ papertoy /path/to/shader.glsl
 ```
 
 > [!IMPORTANT]
 > Currently, only shaders that don't use any channels are supported. This is
 > being worked on.
+
+### Check a shader without changing the wallpaper
+
+```sh
+papertoy --validate-glsl < shader.glsl
+```
+
+Validation uses surfaceless EGL. Set `LIBGL_ALWAYS_SOFTWARE=1` to use Mesa's
+software renderer. The renderer also accepts
+`--preview-glsl`, `--preview-live-glsl`, `--preview-live-gpu-glsl` and
+`--export-still-glsl WIDTH HEIGHT` for clients that consume binary frames.
+For managed playback, see the [pipe protocol](tests/managed-apply.py).
 
 ### Options
 
@@ -99,6 +108,8 @@ $ zig-out/bin/papertoy /path/to/shader.glsl
 - `--frame-rate <fps>`: Set the default frame rate for selected outputs. Per-output `frame-rate` values override this.
 - `--resolution <WxH>`: Set the default render size in pixels for selected outputs. Per-output `resolution` values override this.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
+- `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback (the default); `--audio-capture source` selects an input such as a microphone.
+- `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Draw a compact live audio analyzer overlay on the wallpaper.
 
 Without `--output`, Papertoy follows all outputs: a newly connected monitor
@@ -156,6 +167,17 @@ $ papertoy shader.glsl --output DP-1 --frame-rate 30 --resolution 1920x1080
 ## Build
 
 ### Nix
+
+```sh
+nix build .#default                 # ./result/bin/papertoy
+nix build .#audio                   # Linux wrapper with audio tools
+nix build .#foreign                 # unwrapped binary for distribution
+nix run .#build -- test --summary all
+nix flake check
+```
+
+Use `nix develop` for a Zig shell. See [integration tests](tests/README.md)
+and [binary cache setup](docs/nix-cache.md).
 
 Run `nix run .#audio -- --demo` to launch the bundled wallpaper with its audio
 tools on Linux. If you already have `wpctl` and `pw-record` on your `PATH`, use

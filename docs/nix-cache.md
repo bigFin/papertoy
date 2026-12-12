@@ -1,6 +1,6 @@
 # Publishing PaperToy builds to a Cachix binary cache
 
-Papertoy can publish its default, `.#audio`, and `.#desktop` closures to a
+Papertoy can publish its `.#default` and `.#audio` closures to a
 [Cachix](https://cachix.org) cache. Existing build and test workflows are unchanged.
 
 ## What runs where
@@ -34,7 +34,7 @@ These steps create or use remote resources, so only the cache owner runs them:
 Once the first master run finishes:
 
 ```sh
-nix build .#audio .#desktop \
+nix build .#default .#audio \
   --extra-substituters https://<cache>.cachix.org \
   --extra-trusted-public-keys <cache>.cachix.org-1:<key>
 ```

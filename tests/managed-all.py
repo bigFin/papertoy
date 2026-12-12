@@ -17,18 +17,16 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import select
 import signal
 import subprocess as sp
 import sys
 import tempfile
 
-M = runpy.run_path(str(Path(__file__).with_name("managed-apply.py")))
-F, wire, read_exact = (M[k] for k in ("F", "wire", "read_exact"))
-sway, require, receipt = (F[k] for k in ("sway", "require", "receipt"))
-A, B = F["TARGET"], F["PEER"]
-MAGENTA, CYAN = M["MAGENTA"], M["CYAN"]
+import wayland_fixture as fixture
+from wayland_fixture import CYAN, MAGENTA, read_exact, receipt, require, sway, wire
+
+A, B = fixture.TARGET, fixture.PEER
 
 # Gate the first distinct *second surface* for both colors. Reject one marked
 # fragment during real compilation only on the second context, and log every
@@ -100,7 +98,7 @@ def topology(d, want):
 
 
 def pixels(d, label, target, color=None):
-    value = F["pixels"](d, label + "-" + target, target, color)
+    value = fixture.pixels(d, label + "-" + target, target, color)
     for p in d.logs.glob("*.ppm"):
         p.with_suffix(".ppm.gz").write_bytes(gzip.compress(p.read_bytes(), mtime=0))
         p.unlink()
@@ -113,11 +111,11 @@ def split_pixels(d, label):
     def probe():
         colors = {}
         for o in (A, B):
-            _, _, data, _ = F["frame"](d, o)
+            _, _, data, _ = fixture.frame(d, o)
             colors[o] = tuple(data[:3])
         return colors if set(colors.values()) == {MAGENTA, CYAN} else None
 
-    colors = F["until"](label, probe)
+    colors = fixture.until(label, probe)
     for o, color in colors.items():
         pixels(d, label, o, color)
     return colors
@@ -145,7 +143,7 @@ class Child:
             ],
             env={
                 **d.env,
-                **F["renderer_env"](d),
+                **fixture.renderer_env(d),
                 "PAPERTOY_MANAGED": "1",
                 "WAYLAND_DEBUG": "client",
                 "PT_NOTIFY": str(nw),
@@ -221,8 +219,8 @@ def run(d):
         all(v not in (MAGENTA, CYAN) for v in bare.values()), "ambiguous bare color"
     )
     initial = d.root / "initial.glsl"
-    initial.write_bytes(M["checked_shader"]("Magenta"))
-    cyan = M["checked_shader"]("Cyan")
+    initial.write_bytes(fixture.checked_shader("Magenta"))
+    cyan = fixture.checked_shader("Cyan")
     so = d.root / "second.so"
     sp.run(
         ["cc", "-shared", "-nostdlib", "-fPIC", "-x", "c", "-", "-o", so],
@@ -330,22 +328,21 @@ def main():
     args = p.parse_args()
     args.renderer = args.renderer.resolve(strict=True)
     args.evidence.mkdir(parents=True, exist_ok=False)
-    args.with_tray, args.renderer_only = False, True
     with (
         tempfile.TemporaryDirectory(prefix="pt-") as tmp,
         contextlib.ExitStack() as stack,
     ):
-        d = F["Desktop"](Path(tmp), args.evidence, args)
-        F["start"](d, stack)
+        d = fixture.Desktop(Path(tmp), args.evidence, args)
+        fixture.start_sway(d, stack)
         run(d)
-    F["SHARED"]["checkpoint"]()
+    fixture.checkpoint()
     print("PASS renderer-wide managed transaction; private runtime removed", flush=True)
 
 
 if __name__ == "__main__":
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, F["SHARED"]["interrupt"])
+        signal.signal(sig, fixture.interrupt)
     try:
         main()
-    except (F["Failure"], OSError, sp.SubprocessError) as exc:
+    except (fixture.Failure, OSError, sp.SubprocessError) as exc:
         sys.exit(f"FAIL: {exc}")

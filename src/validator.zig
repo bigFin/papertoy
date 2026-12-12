@@ -17,7 +17,7 @@ const Mode = enum { validate, preview, live, live_gpu, export_still };
 const preview_size: shader.Resolution = .{ .width = 384, .height = 216 };
 const preview_header = "papertoy-preview/1 384 216 rgba8\n";
 const live_header = "papertoy-live/1 384 216 rgba8\n";
-// Keep these caps in sync with desktop/companion/src/lock_still.rs.
+// Still export limits apply to the raw RGBA frame before encoding.
 const max_axis = 4096;
 const max_pixels = 4096 * 2160;
 

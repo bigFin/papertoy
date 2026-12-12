@@ -6,17 +6,16 @@ import contextlib
 import os
 from pathlib import Path
 import re
-import runpy
 import signal
 import subprocess as sp
 import tempfile
 import time
 
-RECONNECT = runpy.run_path(str(Path(__file__).with_name("output-reconnect.py")))
-MANAGED = runpy.run_path(str(Path(__file__).with_name("managed-apply.py")))
-Desktop, until, Failure = (RECONNECT[x] for x in ("Desktop", "until", "Failure"))
-center, start_sway, command = (RECONNECT[x] for x in ("center", "start_sway", "command"))
-checkpoint = RECONNECT["smoke"]["checkpoint"]
+from wayland_fixture import (
+    Desktop, Failure, HEADER, center, checkpoint, interrupt, read_exact, require,
+    start_sway, sway as command, until, wire,
+)
+
 A, B = "HEADLESS-1", "HEADLESS-2"
 GATE = r"""
 #include <dlfcn.h>
@@ -34,11 +33,6 @@ unsigned int eglSwapBuffers(void *display, void *surface) {
     return swap(display, surface);
 }
 """
-
-
-def require(value, message):
-    if not value:
-        raise Failure(message)
 
 
 class Trace:
@@ -93,8 +87,8 @@ def wallpaper(d, stack, shader):
     stack.callback(close)
 
     def reply(op, ident):
-        got = MANAGED["read_exact"](proc.stdout.fileno(), MANAGED["HEADER"].size, "managed status")
-        require(got == MANAGED["wire"](op, ident), f"unexpected managed reply {got.hex()}")
+        got = read_exact(proc.stdout.fileno(), HEADER.size, "managed status")
+        require(got == wire(op, ident), f"unexpected managed reply {got.hex()}")
 
     reply(0x80, 0)
     return proc, Trace(path), reply
@@ -180,7 +174,7 @@ def check(d, stack):
                  "PT_RELEASE_FD": str(release)}
         with overlay("killed-before-first-swap", (A,), service=False, extra=extra,
                      pass_fds=(notify, release)) as pending:
-            require(MANAGED["read_exact"](read_notify, 1, "first overlay EGL swap") == b"F",
+            require(read_exact(read_notify, 1, "first overlay EGL swap") == b"F",
                     "wrong gate phase")
             require(center(d, A) == baseline, "overlay painted before its first swap")
             advancing("wallpaper continues while first overlay swap is pending")
@@ -213,10 +207,10 @@ def check(d, stack):
         # A deliberate shader transaction still receives explicit swap replies
         # even when ordinary animation is suppressed on every output.
         cyan = b"void mainImage(out vec4 c, in vec2 p) {c=vec4(0.,1.,1.,1.);}\n"
-        managed.stdin.write(MANAGED["wire"](1, 1, cyan))
+        managed.stdin.write(wire(1, 1, cyan))
         managed.stdin.flush()
         reply(0x81, 1)
-        managed.stdin.write(MANAGED["wire"](3, 1))
+        managed.stdin.write(wire(3, 1))
         managed.stdin.flush()
         reply(0x83, 1)
         quiet("rollback preserves the pause", covered=(A, B), peer=())
@@ -300,7 +294,7 @@ def main():
     args.binary = args.binary.resolve(strict=True)
     args.evidence.mkdir(parents=True, exist_ok=False)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, RECONNECT["smoke"]["interrupt"])
+        signal.signal(sig, interrupt)
     with tempfile.TemporaryDirectory(prefix="pt-") as tmp, contextlib.ExitStack() as stack:
         d = Desktop(Path(tmp), args.evidence.resolve(), args)
         if args.niri:

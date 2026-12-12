@@ -16,15 +16,13 @@
   };
 
   outputs = {
-    self,
     zig2nix,
-    nixpkgs,
     alejandra,
     ...
   }: let
     flake-utils = zig2nix.inputs.flake-utils;
   in
-    (flake-utils.lib.eachDefaultSystem (system: let
+    flake-utils.lib.eachDefaultSystem (system: let
       env = zig2nix.outputs.zig-env.${system} {
         zig = zig2nix.outputs.packages.${system}.zig-0_15_2;
       };
@@ -82,15 +80,6 @@
           ];
         });
 
-        # Desktop is opt-in: no Rune dependency in the renderer or portable bundle.
-        packages.${
-          if pkgs.stdenv.isLinux
-          then "desktop"
-          else null
-        } = pkgs.callPackage ./nix/desktop.nix {
-          renderer = packages.audio;
-        };
-
         # For bundling with nix bundle for running outside of nix
         # example: https://github.com/ralismark/nix-appimage
         apps.bundle = {
@@ -110,7 +99,7 @@
           env.app [
             alejandra.defaultPackage.${system}
           ] ''
-            alejandra ./flake.nix ./nix/home-manager.nix ./tests/home-manager.nix
+            alejandra ./flake.nix
             zig fmt .
           '';
 
@@ -132,7 +121,7 @@
             ];
           } ''
             mkdir -p $out
-            ${pkgs.lib.getExe alejandra.defaultPackage.${system}} --check ${./flake.nix} ${./nix/home-manager.nix} ${./tests/home-manager.nix}
+            ${pkgs.lib.getExe alejandra.defaultPackage.${system}} --check ${./flake.nix}
           '';
         checks.zig-format =
           pkgs.runCommand "zig-format" {
@@ -143,9 +132,5 @@
             mkdir -p $out
             ${pkgs.lib.getExe env.zig} fmt --check ${./.}
           '';
-      }))
-    // {
-      homeManagerModules.default = import ./nix/home-manager.nix self;
-      homeManagerModules.papertoy = self.homeManagerModules.default;
-    };
+      });
 }
