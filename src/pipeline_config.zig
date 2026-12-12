@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const audio = @import("audio.zig");
 const effects = @import("effects.zig");
 const shader = @import("shader.zig");
+const channel = @import("channels.zig");
 
 pub const PassKind = enum {
     base,
@@ -24,6 +25,7 @@ pub const PostProcessConfig = struct {
 };
 
 pub const PassConfig = struct {
+    channels: channel.Channels = channel.empty,
     kind: PassKind = .base,
     source: ?[]const u8 = null,
     path: ?[]const u8 = null,
@@ -205,6 +207,7 @@ test "PipelineConfig rejects invalid pass counts" {
 }
 
 pub const FileConfig = struct {
+    channels: channel.Channels = channel.empty,
     base_path: []u8,
     post_count: usize = 0,
     postprocess_passes: [max_postprocess_passes]PostProcessConfig = [_]PostProcessConfig{.{}} ** max_postprocess_passes,
@@ -440,6 +443,42 @@ test "loadFileConfig rejects invalid pass combinations" {
     const postprocess_with_effect_and_path = try testingTmpPath(allocator, &tmp, "postprocess-with-effect-and-path.toml");
     defer allocator.free(postprocess_with_effect_and_path);
     try std.testing.expectError(error.InvalidPipelineSyntax, loadFileConfig(allocator, postprocess_with_effect_and_path));
+}
+
+test "base channels accept inline and multiline arrays with quoted options" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(a, &tmp, "p.toml");
+    defer a.free(path);
+    for ([_][]const u8{
+        "[\"0=noise-rgba-256,filter=mipmap,wrap=repeat\", \"3=noise-gray-256\"]",
+        "[\n \"0=noise-rgba-256,filter=mipmap,wrap=repeat\", # color\n \"3=noise-gray-256\",\n]",
+    }) |array| {
+        const text = try std.mem.concat(a, u8, &.{ "[[passes]]\nkind=base\npath=\"a\"\nchannels=", array, "\n[[passes]]\nkind=postprocess\neffect=pulse_zoom" });
+        defer a.free(text);
+        try tmp.dir.writeFile(.{ .sub_path = "p.toml", .data = text });
+        var cfg = try loadFileConfig(a, path);
+        defer cfg.deinit(a);
+        try std.testing.expectEqual(channel.Filter.mipmap, cfg.channels[0].filter);
+        try std.testing.expectEqual(channel.NoiseKind.gray_256, cfg.channels[3].source.noise);
+        try std.testing.expectEqual(1, cfg.post_count);
+    }
+}
+
+test "channel diagnostics identify duplicate slots, invalid values, malformed arrays and post passes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = "[[passes]]\npath=\"a\"\nchannels=";
+    try tmp.dir.writeFile(.{ .sub_path = "dup", .data = base ++ "[\"0=noise-rgba-64\",\n\"0=noise-gray-256\"]" });
+    try expectLoadDiagnostic(a, &tmp, "dup", error.InvalidPipelineValue, 4, "invalid channel \"0=noise-gray-256\": DuplicateChannelSlot; use each slot 0..3 once");
+    try tmp.dir.writeFile(.{ .sub_path = "bad", .data = base ++ "[\"0=oops\"]" });
+    try expectLoadDiagnostic(a, &tmp, "bad", error.InvalidPipelineValue, 3, "invalid channel \"0=oops\": UnknownChannelSource; use each slot 0..3 once");
+    try tmp.dir.writeFile(.{ .sub_path = "open", .data = base ++ "[\n\"1=noise-rgba-64\"" });
+    try expectLoadDiagnostic(a, &tmp, "open", error.InvalidPipelineSyntax, 3, "unterminated channels array: expected ']'");
+    try tmp.dir.writeFile(.{ .sub_path = "post", .data = base ++ "[]\nkind=postprocess" });
+    try expectLoadDiagnostic(a, &tmp, "post", error.InvalidPipelineSyntax, 3, "channels are only supported on a base pass");
 }
 
 fn expectLoadDiagnostic(
@@ -736,6 +775,9 @@ const PipelineFileParser = struct {
     base_value: ?[]u8 = null,
     base_value_line: usize = 0,
     current_pass_kind: PassKind = .base,
+    current_pass_channels: channel.Channels = channel.empty,
+    channels_line: usize = 0,
+    channel_state: enum { closed, item, separator } = .closed,
     current_pass_line: usize = 0,
     current_pass_path: ?[]u8 = null,
     current_pass_path_line: usize = 0,
@@ -780,14 +822,53 @@ const PipelineFileParser = struct {
             const line = std.mem.trim(u8, line_raw, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
 
-            if (line[0] == '[') {
+            if (self.channel_state != .closed) {
+                try self.parseChannels(line);
+            } else if (line[0] == '[') {
                 try self.parseSection(line);
             } else {
                 try self.parseKeyValue(line);
             }
         }
 
+        if (self.channel_state != .closed) {
+            try self.setDiagnostic(self.channels_line, "unterminated channels array: expected ']'", .{});
+            return error.InvalidPipelineSyntax;
+        }
         return self.finish();
+    }
+
+    // Consume one line at a time within the file size limit. Only four
+    // distinct slots can be stored, and commas inside strings belong to specs.
+    fn parseChannels(self: *PipelineFileParser, line: []const u8) !void {
+        var rest = line;
+        while (true) {
+            rest = std.mem.trimStart(u8, rest, " \t");
+            if (rest.len == 0 or rest[0] == '#') return;
+            if (rest[0] == ']') {
+                const tail = std.mem.trimStart(u8, rest[1..], " \t");
+                if (tail.len != 0 and tail[0] != '#') break;
+                self.channel_state = .closed;
+                return;
+            }
+            if (self.channel_state == .separator) {
+                if (rest[0] != ',') break;
+                rest = rest[1..];
+                self.channel_state = .item;
+                continue;
+            }
+            if (rest[0] != '"') break;
+            const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse break;
+            const text = rest[1..end];
+            channel.add(&self.current_pass_channels, text) catch |err| {
+                try self.setDiagnostic(self.line_number, "invalid channel \"{s}\": {s}; use each slot 0..3 once", .{ text, @errorName(err) });
+                return error.InvalidPipelineValue;
+            };
+            rest = rest[end + 1 ..];
+            self.channel_state = .separator;
+        }
+        try self.setDiagnostic(self.line_number, "expected comma-separated quoted channel specs and closing ']'", .{});
+        return error.InvalidPipelineSyntax;
     }
 
     fn parseSection(self: *PipelineFileParser, line: []const u8) !void {
@@ -842,6 +923,8 @@ const PipelineFileParser = struct {
         self.in_pass = true;
         self.current_pass_line = self.line_number;
         self.current_pass_kind = .base;
+        self.current_pass_channels = channel.empty;
+        self.channels_line = 0;
         self.current_pass_effect = null;
         self.current_pass_effect_line = 0;
         self.current_pass_strength = 1.0;
@@ -932,7 +1015,15 @@ const PipelineFileParser = struct {
                 }
             },
             .pass => {
-                if (std.mem.eql(u8, key, "kind")) {
+                if (std.mem.eql(u8, key, "channels")) {
+                    if (self.channels_line != 0 or value[0] != '[') {
+                        try self.setDiagnostic(self.line_number, "expected one channels array, e.g. channels = [\"0=noise-rgba-256\"]", .{});
+                        return error.InvalidPipelineSyntax;
+                    }
+                    self.channels_line = self.line_number;
+                    self.channel_state = .item;
+                    try self.parseChannels(value[1..]);
+                } else if (std.mem.eql(u8, key, "kind")) {
                     self.current_pass_kind = parsePassKind(value) catch |err| {
                         try self.setDiagnostic(self.line_number, "invalid pass kind \"{s}\"; supported: base, postprocess", .{value});
                         return err;
@@ -1028,11 +1119,16 @@ const PipelineFileParser = struct {
         }
 
         self.base_value = path;
+        self.result.channels = self.current_pass_channels;
         self.base_value_line = self.current_pass_path_line;
         self.current_pass_path = null;
     }
 
     fn finalizePostProcessPass(self: *PipelineFileParser) !void {
+        if (self.channels_line != 0) {
+            try self.setDiagnostic(self.channels_line, "channels are only supported on a base pass", .{});
+            return error.InvalidPipelineSyntax;
+        }
         if (self.current_pass_effect != null and self.current_pass_path != null) {
             try self.setDiagnostic(self.current_pass_path_line, "postprocess pass must define either effect or path, not both", .{});
             return error.InvalidPipelineSyntax;

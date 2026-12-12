@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const audio = @import("audio.zig");
+const channels = @import("channels.zig");
 const AudioSnapshot = audio.Snapshot;
 const gl = @import("zgl");
 const pipeline_config = @import("pipeline_config.zig");
@@ -34,6 +35,7 @@ pub const PipelineRunner = struct {
                 opacity,
                 base_config.time_modulation,
                 base_config.visual_modulation,
+                base_config.channels,
             ),
         };
         errdefer self.destroy(allocator);
@@ -58,6 +60,7 @@ pub const PipelineRunner = struct {
         self.post_passes = try allocator.alloc(postprocess.PostProcessPass, post_count);
         for (passes[1..], 0..) |post_config, i| {
             if (post_config.kind != .postprocess) return error.InvalidPipelineValue;
+            if (channels.hasAny(post_config.channels)) return error.InvalidPipelineValue;
             const has_effect = post_config.effect != null;
             const has_source = post_config.source != null;
             if (has_effect == has_source) return error.InvalidPipelineValue;

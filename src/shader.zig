@@ -6,6 +6,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const gl = @import("zgl");
+const channel = @import("channels.zig");
+const ChannelResources = channel.ChannelResources;
 const audio = @import("audio.zig");
 const AudioSnapshot = audio.Snapshot;
 const AudioUniformPayload = audio.UniformPayload;
@@ -262,6 +264,7 @@ test "AudioVisualUniforms derives modulation uniforms from audio payload" {
 pub const Shader = struct {
     /// The actual shader program.
     program: gl.Program,
+    channels: ?ChannelResources = null,
     /// Uniforms specific to this shader.
     uniforms: Uniforms,
     /// The resolution of the shader.
@@ -290,6 +293,7 @@ pub const Shader = struct {
         ShaderFailedToCompile,
         /// Failed to link the program.
         ProgramFailedToLink,
+        ChannelUploadFailed,
     };
 
     /// Link the same stages without creating render buffers or drawing. Only the
@@ -342,7 +346,7 @@ pub const Shader = struct {
     }
 
     /// Create the shader program with the given source code and parameters.
-    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation) Error!*Shader {
+    pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation, slots: channel.Channels) Error!*Shader {
         const program = buildProgram(source, .render) catch |err| switch (err) {
             error.VertexFailedToCompile => return error.ShaderFailedToCompile,
             else => |e| return e,
@@ -364,12 +368,24 @@ pub const Shader = struct {
             .time_modulation = time_modulation,
             .visual_modulation = visual_modulation,
         };
+        errdefer self.uniforms.deinit();
+        self.channels = try ChannelResources.init(allocator, slots, &self.uniforms.data.channel_resolution);
+
+        // Reserve unit 4 as permanently unbound. A shader without channels
+        // must never sample a postprocess target, even on its first draw.
+        const unbound_unit = 4;
+        program.use();
+        inline for (0..4) |i| {
+            const location = program.uniformLocation(std.fmt.comptimePrint("iChannel{d}", .{i}));
+            gl.uniform1i(location, if (self.channels != null) i else unbound_unit);
+        }
 
         return self;
     }
 
     /// Release the GL objects in their owning context.
     pub fn deinit(self: *Shader) void {
+        if (self.channels) |*resources| resources.deinit();
         self.uniforms.deinit();
         self.program.delete();
     }
@@ -424,6 +440,8 @@ pub const Shader = struct {
         self.uniforms.data.audio_visual_style = visual_uniforms.style;
         self.uniforms.bind();
 
+        if (self.channels) |*resources| resources.bind();
+        defer if (self.channels != null) ChannelResources.unbind();
         gl.drawElements(.triangles, SCREEN_INDICES.len, .unsigned_byte, 0);
     }
 };

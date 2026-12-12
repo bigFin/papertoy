@@ -83,7 +83,9 @@ test "same-size resize preserves target state without reallocation" {
 }
 
 fn configureTexture2D(texture: gl.Texture, resolution: shader.Resolution) void {
+    gl.activeTexture(.texture_0);
     bindTexture2D(texture);
+    defer glb.bindTexture(glb.TEXTURE_2D, 0);
     glb.texImage2D(
         glb.TEXTURE_2D,
         0,
@@ -369,6 +371,7 @@ pub const PostProcessPass = struct {
 
         gl.activeTexture(.texture_0);
         bindTexture2D(input_texture);
+        defer glb.bindTexture(glb.TEXTURE_2D, 0);
         gl.drawElements(.triangles, 6, .unsigned_byte, 0);
     }
 };

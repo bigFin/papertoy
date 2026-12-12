@@ -20,11 +20,11 @@ layout(std140) uniform Globals {
     uniform vec4    iAudioVisualStyle;
 };
 
-// Currently unused since we don't have a texture to sample from
-// layout(binding = 0) uniform sampler2D    iChannel0;
-// layout(binding = 1) uniform sampler2D    iChannel1;
-// layout(binding = 2) uniform sampler2D    iChannel2;
-// layout(binding = 3) uniform sampler2D    iChannel3;
+// Texture units are assigned after linking (GLSL 330).
+uniform sampler2D iChannel0;
+uniform sampler2D iChannel1;
+uniform sampler2D iChannel2;
+uniform sampler2D iChannel3;
 
 /* layout(location = 0) */ in vec4 gl_FragCoord;
 layout(location = 0) out vec4 _fragColor;

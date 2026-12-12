@@ -72,7 +72,7 @@ fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     defer attributes.deinit();
     var target = try RenderTarget.init(size);
     defer target.deinit();
-    const program = try Shader.create(allocator, source, size, rate, 1, .{}, .{});
+    const program = try Shader.create(allocator, source, size, rate, 1, .{}, .{}, @import("channels.zig").empty);
     defer allocator.destroy(program);
     defer program.deinit();
     target.bind();

@@ -29,3 +29,9 @@ for case, data, code, parts in cases:
     r = subprocess.run([a.renderer.resolve(), '--validate-glsl'], input=data, capture_output=True, env=runenv, timeout=8)
     assert r.returncode == code and not r.stdout and len(r.stderr) <= 17000 and all(x in r.stderr for x in parts), (case,r.returncode,r.stderr[:2000])
     print(case, 'exit', code, 'bytes', len(r.stderr), r.stderr[:500].decode(errors='replace').strip())
+
+probe = (Path(__file__).with_name('fixtures') / 'unconfigured-channels.glsl').read_bytes()
+r = subprocess.run([a.renderer.resolve(), '--preview-glsl'], input=probe, capture_output=True, env=env, timeout=8)
+expected = b'papertoy-preview/1 384 216 rgba8\n' + bytes((0, 0, 0, 255)) * (384 * 216)
+assert r.returncode == 0 and r.stdout == expected, (r.returncode, r.stdout[:48], r.stderr[:1000])
+print('unconfigured channels preview exit 0: all 384x216 pixels black')

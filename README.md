@@ -74,8 +74,8 @@ $ papertoy /path/to/shader.glsl
 ```
 
 > [!IMPORTANT]
-> Currently, only shaders that don't use any channels are supported. This is
-> being worked on.
+> Use `--channel` for [built-in noise textures](#shadertoy-texture-channels).
+> Audio, local images, and buffers are not yet supported as channel sources.
 
 ### Check a shader without changing the wallpaper
 
@@ -144,6 +144,24 @@ $ PAPERTOY_DEFAULT_SHADER=/path/to/shader.glsl \
 Additional pipeline examples include calmer, more intense, liquid, prism,
 feedback-tunnel, and custom GLSL postprocess presets under
 [pipelines](pipelines/).
+
+### Shadertoy texture channels
+
+```sh
+papertoy shader.glsl --channel 0=noise-rgba-256,filter=mipmap --channel 1=noise-gray-256
+```
+
+Use `--channel` once per slot (0–3) with a standalone shader. Sample
+`iChannel0` through `iChannel3` with `texture` or `texture2D`. Paper Toy
+generates deterministic RGBA8 noise locally: `noise-rgba-256` and
+`noise-rgba-64` have four random components; `noise-gray-256` is opaque gray.
+The number is the width and height in pixels. Options are `filter=linear|nearest|mipmap`,
+`wrap=repeat|clamp` and `vflip=false|true` (first value is the default).
+`iChannelResolution[i]` is `(width, height, 1)` for a texture and zero otherwise.
+`iChannelTime[i]` stays zero. With channels enabled, missing slots sample opaque black.
+
+For `--pipeline`, set [base-pass channels](pipelines/README.md) instead.
+`--demo` and managed playback do not accept `--channel`.
 
 ### Configuration Examples
 

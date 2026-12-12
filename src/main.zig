@@ -23,6 +23,7 @@ const VisualModulation = @import("shader.zig").VisualModulation;
 const VisualStyle = @import("shader.zig").VisualStyle;
 const PipelineRunner = @import("pipeline.zig").PipelineRunner;
 const pipeline_config = @import("pipeline_config.zig");
+const channels = @import("channels.zig");
 const PipelineConfig = pipeline_config.PipelineConfig;
 const PipelineFileConfig = pipeline_config.FileConfig;
 const PipelineParseDiagnostic = pipeline_config.ParseDiagnostic;
@@ -55,6 +56,7 @@ test {
     _ = @import("pipeline_config.zig");
     _ = @import("postprocess.zig");
     _ = @import("shader.zig");
+    _ = @import("noise.zig");
 }
 
 /// An output that represents a physical display.
@@ -1149,6 +1151,21 @@ const OutputConfigCLI = struct {
     }
 };
 
+var cli_channels = channels.empty;
+const ChannelCLI = struct {
+    pub fn parse(str: []const u8) !ChannelCLI {
+        try channels.add(&cli_channels, str);
+        return .{};
+    }
+};
+
+fn validateChannels(opts: Options, is_managed: bool) !void {
+    if (!channels.hasAny(cli_channels)) return;
+    if (is_managed) return error.ManagedChannels;
+    if (opts.pipeline != null) return error.PipelineChannels;
+    if (opts.demo) return error.DemoChannels;
+}
+
 // A render override is not an output selector. Split only the size and fps
 // fields: the remaining bytes are the exact connector name, never an alias.
 var render_overrides = std.ArrayListUnmanaged(OutputConfig){};
@@ -1177,6 +1194,7 @@ const RenderOverrideCLI = struct {
 const Options = struct {
     demo: bool = false,
     pipeline: ?[]const u8 = null,
+    channel: ChannelCLI = .{},
     output: OutputConfigCLI = .{}, // Dummy field to trigger parsing
     @"all-displays": bool = false, // Explicit only on the private managed interface.
     @"audio-recipe": ?[]const u8 = null,
@@ -1300,7 +1318,24 @@ fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
     var iter = Iterator{ .remaining = args };
     const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
     defer parsed.deinit();
+    try validateChannels(parsed.options, managed_mode);
     return resolveCliAudio(parsed.options, .{ .shader = "test.glsl" }, managed_mode);
+}
+
+test "CLI channels collect distinct slots and require standalone shaders" {
+    defer cli_channels = channels.empty;
+    const args = [_][:0]const u8{ "--channel", "0=noise-rgba-256", "--channel", "2=noise-gray-256" };
+    _ = try testCliAudio(&(args ++ .{ "--audio-reactive", "--audio-recipe", "soft-glow" }), false);
+    try std.testing.expectEqual(channels.NoiseKind.rgba_256, cli_channels[0].source.noise);
+    try std.testing.expectEqual(channels.NoiseKind.gray_256, cli_channels[2].source.noise);
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.DuplicateChannelSlot, testCliAudio(&(args ++ .{ "--channel", "0=noise-rgba-64" }), false));
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.ManagedChannels, testCliAudio(&args, true));
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.PipelineChannels, testCliAudio(&(args ++ .{ "--pipeline", "p.toml" }), false));
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.DemoChannels, testCliAudio(&(args ++ .{"--demo"}), false));
 }
 
 test "CLI audio strengths tune only explicitly selected responses" {
@@ -1693,6 +1728,8 @@ pub fn printUsage() !void {
         \\Options:
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
         \\  --pipeline <file> Use a TOML pipeline file instead of a direct shader path
+        \\  --channel <spec>  Repeat for slots 0..3: 0=noise-rgba-256[,filter=linear,wrap=repeat,vflip=false]
+        \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64 (standalone shaders only)
         \\  --output <config>  Configure individual outputs. Can be specified multiple times.
         \\                     Format: "id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]"
         \\                     Compatibility shorthand: --output <name>
@@ -1756,6 +1793,18 @@ pub fn printEffects() !void {
 }
 
 fn handleArgsError(err: zig_args.Error) !void {
+    if (std.mem.eql(u8, err.option, "--channel")) {
+        switch (err.kind) {
+            .invalid_value => |value| {
+                var slots = cli_channels;
+                channels.add(&slots, value) catch |reason| {
+                    std.log.err("invalid --channel '{s}': {s}; use each slot 0..3 once, e.g. 0=noise-rgba-256", .{ value, @errorName(reason) });
+                    return;
+                };
+            },
+            else => {},
+        }
+    }
     if (logOutputConfigArgsError(err)) {
         try printUsage();
         return;
@@ -1926,14 +1975,16 @@ const Paper = struct {
         errdefer self.global_attributes.deinit();
         self.global_attributes.bind();
 
-        self.pipeline = try PipelineRunner.create(allocator, try PipelineConfig.withPostprocessPasses(
+        var pipeline_configured = try PipelineConfig.withPostprocessPasses(
             settings.source,
             .{ .width = self.surface.width, .height = self.surface.height },
             config.frame_rate orelse output.refresh_rate,
             settings.time_modulation,
             settings.visual_modulation,
             settings.passes,
-        ), settings.opacity, settings.gain);
+        );
+        pipeline_configured.passes[0].channels = settings.channels;
+        self.pipeline = try PipelineRunner.create(allocator, pipeline_configured, settings.opacity, settings.gain);
 
         errdefer self.pipeline.destroy(allocator);
 
@@ -2033,7 +2084,7 @@ const Paper = struct {
     fn prepare(self: *Paper, source: []const u8) !void {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
-        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation);
+        self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, channels.empty);
     }
 
     fn exchange(self: *Paper) void {
@@ -2205,6 +2256,7 @@ fn pruneStoppedPapers(papers: *std.ArrayListUnmanaged(*Paper)) void {
 
 /// Shared startup resources outlive every paper, including replacements.
 const WallpaperSettings = struct {
+    channels: channels.Channels,
     opacity: f32,
     gain: f32,
     source: []const u8,
@@ -2289,6 +2341,14 @@ pub fn main() !u8 {
     };
 
     const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    validateChannels(options.options, is_managed) catch |err| {
+        std.log.err("{s}", .{switch (err) {
+            error.ManagedChannels => "--channel is unavailable in managed mode; use a standalone shader",
+            error.PipelineChannels => "cannot combine --channel with --pipeline; set channels on the base pass instead",
+            error.DemoChannels => "cannot combine --channel with --demo; pass a shader file instead",
+        }});
+        return 1;
+    };
     const all_displays = options.options.@"all-displays";
     const claim_overlay = options.options.screensaver;
     if (claim_overlay and !validScreensaver(is_managed, options.options.@"no-audio", global_output_configs.items)) {
@@ -2568,6 +2628,7 @@ pub fn main() !u8 {
         }
     }
     var settings = WallpaperSettings{
+        .channels = if (pipeline_file_config) |config| config.channels else cli_channels,
         .opacity = opacity,
         .gain = @as(f32, @floatFromInt(brightness)) / 100.0,
         .source = shader_source,

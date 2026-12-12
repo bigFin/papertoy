@@ -13,6 +13,26 @@ A pipeline file currently defines a bounded linear render pipeline:
 - audio capture settings
 - unified time and visual modulation settings
 
+## Base shader channels
+
+Put `channels` on the base pass only, instead of passing `--channel` with
+`--pipeline`. Use up to four unique slots, one quoted spec per slot:
+
+```toml
+[[passes]]
+kind = base
+path = "shader.glsl"
+channels = [
+  "0=noise-rgba-256,filter=mipmap,wrap=repeat",
+  "1=noise-gray-256",
+  "3=noise-rgba-64,filter=nearest,wrap=clamp,vflip=true",
+]
+```
+
+These are deterministic built-in noise textures, not file paths. The
+[same sampler options and defaults](../README.md#shadertoy-texture-channels)
+apply as on the command line. The array can also fit on one line.
+
 ## Environment
 
 Tracked example pipelines use `PAPERTOY_DEFAULT_SHADER` so machine-local shader
