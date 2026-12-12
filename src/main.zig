@@ -10,6 +10,7 @@ const gl = @import("zgl");
 const wayland = @import("wayland");
 const zig_args = @import("zig-args");
 const managed = @import("managed.zig");
+const bundle = @import("bundle.zig");
 const screensaver = @import("screensaver.zig");
 const Shader = @import("shader.zig").Shader;
 
@@ -53,6 +54,8 @@ test {
     _ = @import("effects.zig");
     _ = @import("overlay.zig");
     _ = @import("pipeline.zig");
+    _ = bundle;
+    _ = managed;
     _ = @import("pipeline_config.zig");
     _ = @import("postprocess.zig");
     _ = @import("shader.zig");
@@ -1206,6 +1209,8 @@ const RenderOverrideCLI = struct {
 const Options = struct {
     demo: bool = false,
     pipeline: ?[]const u8 = null,
+    bundle: ?[]const u8 = null,
+    @"managed-bundle": ?[]const u8 = null,
     channel: ChannelCLI = .{},
     common: ?[]const u8 = null,
     output: OutputConfigCLI = .{}, // Dummy field to trigger parsing
@@ -1275,7 +1280,7 @@ test "screensaver is a bare opt-in on explicit standalone silent overlays only" 
     try std.testing.expect(!hasScreensaverValue(&.{ "--", "--screensaver=true" }));
 }
 
-const RenderInput = union(enum) { demo, pipeline: []const u8, shader: []const u8 };
+const RenderInput = union(enum) { demo, pipeline: []const u8, shader: []const u8, bundle: []const u8 };
 
 const CliAudio = struct {
     capture: bool,
@@ -1307,7 +1312,7 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
     var result = CliAudio{
         .mode = mode,
         .capture = !opts.@"no-audio" and (opts.@"audio-reactive" or
-            (!channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
+            (input != .bundle and !channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
         .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
         .visual = .{
             .enabled = opts.@"audio-visual-reactive",
@@ -1780,6 +1785,7 @@ pub fn printUsage() !void {
         \\Usage: papertoy [options] SHADER_FILE
         \\   or: papertoy --validate-glsl < SHADER_FILE (surfaceless; no playback)
         \\   or: papertoy [options] --pipeline PIPELINE_FILE
+        \\   or: papertoy [options] --bundle FILE.ptbundle
         \\   or: papertoy [options] --demo
         \\
         \\Run a Shadertoy-compatible shader in a wlroots layer shell, rendering it as
@@ -1997,6 +2003,7 @@ const Paper = struct {
     pipeline: PipelineRunner,
     /// Context-local candidate during preparation; previous shader after activation.
     spare: ?*Shader = null,
+    spare_runner: ?PipelineRunner = null,
     /// Global shader attributes (e.g. time, resolution).
     global_attributes: GlobalAttributes,
     /// Whether a new frame should be rendered. True when a frame callback is received (vsync).
@@ -2026,6 +2033,7 @@ const Paper = struct {
         self.allocator = allocator;
 
         self.spare = null;
+        self.spare_runner = null;
         self.presented = false;
         self.overlay_observer = null;
         self.overlay_claim = null;
@@ -2095,6 +2103,7 @@ const Paper = struct {
         // objects; a retired window may not bind, and a peer may be current.
         self.pipeline.freeStorage(self.allocator);
         if (self.spare) |spare| self.allocator.destroy(spare);
+        if (self.spare_runner) |*runner| runner.freeStorage(self.allocator);
         self.surface.deinit();
         self.releaseOverlay();
         self.allocator.destroy(self);
@@ -2134,7 +2143,10 @@ const Paper = struct {
 
     fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
         try self.surface.makeCurrent();
-        if (try self.surface.handleConfiguration() or self.frame_pacing.resize_suspended) {
+        const size = self.pipeline.base_pass.resolution;
+        if (try self.surface.handleConfiguration() or self.frame_pacing.resize_suspended or
+            size.width != self.surface.width or size.height != self.surface.height)
+        {
             self.pipeline.resize(.{ .width = self.surface.width, .height = self.surface.height }) catch |err| switch (err) {
                 error.FeedbackBudgetExceeded, error.FeedbackTextureTooLarge, error.TargetAllocationFailed, error.FramebufferIncomplete, error.FeedbackMipmapFailed => {
                     self.frame_pacing.resize_suspended = true;
@@ -2144,6 +2156,14 @@ const Paper = struct {
             };
             self.frame_pacing.resize_suspended = false;
         }
+        try self.drawConfigured(snapshot, image, show_overlay);
+    }
+
+    // The owning context is current and the runner fits this destination.
+    // In particular a PT2 swap must not attempt another fallible resize.
+    fn drawConfigured(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
+        std.debug.assert(self.pipeline.base_pass.resolution.width == self.surface.width and
+            self.pipeline.base_pass.resolution.height == self.surface.height);
         gl.viewport(0, 0, self.surface.width, self.surface.height);
         // An explicit FPS cap takes precedence over live output metadata.
         if (self.frame_pacing.target_frame_interval_ns == null and self.surface.output.ready)
@@ -2163,13 +2183,28 @@ const Paper = struct {
         self.presented = true;
     }
 
-    fn prepare(self: *Paper, source: []const u8) !void {
+    fn prepare(self: *Paper, source: []const u8, graph: ?*const bundle.Bundle) !void {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
+        if (graph) |b| {
+            var cfg = b.pipeline(.{ .width = self.surface.width, .height = self.surface.height }, old.frame_rate);
+            cfg.passes[0].time_modulation = old.time_modulation;
+            cfg.passes[0].visual_modulation = old.visual_modulation;
+            self.spare_runner = try PipelineRunner.create(self.allocator, cfg, old.opacity, self.pipeline.gain);
+            return;
+        }
         self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, cli_channels, null, .image);
     }
 
     fn exchange(self: *Paper) void {
+        if (self.spare_runner) |*runner| {
+            std.mem.swap(PipelineRunner, &self.pipeline, runner);
+            // Suspension belongs to the runner, not the trial. A previously
+            // suspended graph must rebuild even if the output returned to
+            // its original dimensions while that graph was parked.
+            self.frame_pacing.resize_suspended = if (self.pipeline.graph) |g| g.invalid else false;
+            return;
+        }
         const old = self.pipeline.base_pass;
         self.pipeline.base_pass = self.spare.?;
         self.pipeline.base_pass.resolution = old.resolution;
@@ -2177,6 +2212,12 @@ const Paper = struct {
     }
 
     fn discardSpare(self: *Paper) !void {
+        if (self.spare_runner) |*runner| {
+            try self.surface.makeCurrent();
+            runner.destroy(self.allocator);
+            self.spare_runner = null;
+            return;
+        }
         const discard = self.spare orelse return;
         try self.surface.makeCurrent();
         discard.deinit();
@@ -2252,12 +2293,17 @@ const ManagedSet = struct {
     targets: std.ArrayListUnmanaged(*Output) = .empty,
     ready: bool = false,
     last_id: u64 = 0,
-    trial: ?struct { id: u64, source: []u8 } = null,
+    trial: ?struct { id: u64, source: []u8, graph: ?bundle.Bundle } = null,
     confirmed: ?[]u8 = null,
+    graph: ?bundle.Bundle = null,
 
     fn deinit(self: *ManagedSet) void {
         self.targets.deinit(self.allocator);
-        if (self.trial) |t| self.allocator.free(t.source);
+        if (self.trial) |*t| {
+            if (t.graph) |*b| b.deinit();
+            self.allocator.free(t.source);
+        }
+        if (self.graph) |*b| b.deinit();
         if (self.confirmed) |s| self.allocator.free(s);
     }
 
@@ -2281,24 +2327,46 @@ const ManagedSet = struct {
             if (!out.removed and self.includes(out)) count += 1;
         }
         if (count == 0 or count != papers.len) return false;
-        for (papers) |paper| if (paper.shouldStop() or paper.frame_pacing.resize_suspended or paper.pipeline.frame() == 0) return false;
+        for (papers) |paper| {
+            if (paper.shouldStop()) return false;
+            // A previously presented PT2 output may be suspended after a
+            // resize. A smaller graph can recover it without a new configure.
+            if (self.ready and self.graph != null and paper.presented and paper.frame_pacing.resize_suspended) continue;
+            if (paper.frame_pacing.resize_suspended or paper.pipeline.frame() == 0) return false;
+        }
         return true;
     }
 
-    fn control(self: *ManagedSet, req: managed.Request, papers: []const *Paper, analyzer: *const AudioAnalyzer) !managed.Status {
+    fn control(self: *ManagedSet, reader: *managed.Reader, req: managed.Request, papers: []const *Paper, analyzer: *AudioAnalyzer) !managed.Status {
         if (req.op == .apply) {
             if (req.id <= self.last_id) return .stale_or_no_trial;
             self.last_id = req.id;
             if (self.trial != null) return .busy;
-            if (std.mem.indexOfScalar(u8, req.source, 0) != null) return .invalid_source;
+            var graph: ?bundle.Bundle = if (self.graph != null)
+                bundle.parse(self.allocator, req.source) catch |err| return if (err == error.OutOfMemory) .resource_limit else .invalid_source
+            else
+                null;
+            defer if (graph) |*b| b.deinit();
+            if (graph == null and std.mem.indexOfScalar(u8, req.source, 0) != null) return .invalid_source;
             std.debug.assert(papers.len > 0 and self.targets.items.len == 0);
-            try self.targets.ensureTotalCapacity(self.allocator, papers.len);
+            self.targets.ensureTotalCapacity(self.allocator, papers.len) catch |err| {
+                if (graph != null) return .resource_limit;
+                return err;
+            };
+            // A frame cap or occlusion can defer a configure past APPLY.
+            // Resolve every destination before allocating any runner. Do not
+            // resize the confirmed graph: if preparation fails its next draw
+            // detects the size mismatch and handles the resize normally.
+            if (graph != null) {
+                for (papers) |p| _ = try p.surface.handleConfiguration();
+            }
             for (papers) |p| self.targets.appendAssumeCapacity(p.surface.output);
             for (papers) |p| {
-                p.prepare(req.source) catch |err| {
+                p.prepare(req.source, if (graph) |*b| b else null) catch |err| {
                     const status: managed.Status = switch (err) {
                         error.ShaderFailedToCompile => .compile_error,
-                        error.ProgramFailedToLink => .link_error,
+                        error.ProgramFailedToLink => if (graph != null) .compile_error else .link_error,
+                        error.FeedbackBudgetExceeded, error.FeedbackTextureTooLarge, error.TargetAllocationFailed, error.FramebufferIncomplete, error.FeedbackMipmapFailed, error.ChannelUploadFailed, error.OutOfMemory => if (graph != null) .resource_limit else return err,
                         else => return err,
                     };
                     // No candidate has been drawn. Only delete in its own context.
@@ -2307,32 +2375,50 @@ const ManagedSet = struct {
                     return status;
                 };
             }
-            self.trial = .{ .id = req.id, .source = try self.allocator.dupe(u8, req.source) };
+            // Move the backing allocation together with its borrowed slices.
+            self.trial = .{ .id = req.id, .source = reader.payload, .graph = graph };
+            reader.payload = &.{};
+            if (graph) |*b| analyzer.requestTexture(b.audio or self.graph.?.audio);
+            graph = null;
+            for (papers) |p| p.exchange();
             for (papers) |p| {
-                p.exchange();
-                try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
+                if (self.graph != null) {
+                    try p.surface.makeCurrent();
+                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image, false);
+                } else try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
             }
             return .swapped;
         }
         const trial = self.trial orelse return .stale_or_no_trial;
         if (req.id != trial.id) return .stale_or_no_trial;
         if (req.op == .finalize) return .finalized;
+        for (papers) |p| p.exchange();
         for (papers) |p| {
-            p.exchange();
-            try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
+            p.drawFrame(analyzer.snapshot(), &analyzer.image, false) catch |err| {
+                // The confirmed graph owns the output again even if it no
+                // longer fits. Resume on a fresh configure or a new APPLY.
+                if (self.graph != null and err == error.ResizeSuspended) continue;
+                return err;
+            };
         }
         return .rolled_back;
     }
 
     // Only after the decision fence. No more fallible rendering is allowed
     // between adopting source bytes and replying to the controller.
-    fn finish(self: *ManagedSet, papers: []const *Paper, finalized: bool) !void {
+    fn finish(self: *ManagedSet, papers: []const *Paper, finalized: bool, analyzer: *AudioAnalyzer) !void {
         for (papers) |p| try p.discardSpare();
         const source = self.trial.?.source;
         if (finalized) {
+            if (self.graph) |*b| b.deinit();
+            self.graph = self.trial.?.graph;
             if (self.confirmed) |s| self.allocator.free(s);
             self.confirmed = source;
-        } else self.allocator.free(source);
+        } else {
+            if (self.trial.?.graph) |*b| b.deinit();
+            self.allocator.free(source);
+        }
+        if (self.graph) |*b| analyzer.requestTexture(b.audio);
         self.trial = null;
         self.targets.clearRetainingCapacity();
     }
@@ -2405,16 +2491,23 @@ fn requestTermination(_: c_int) callconv(.c) void {
 pub fn main() !u8 {
     const allocator = std.heap.c_allocator;
     // A separate, exact invocation, before managed pipes, audio or Wayland.
-    if (std.os.argv.len > 1 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), "--export-still-glsl")) {
-        if (std.os.argv.len != 4) return 3;
-        return @import("validator.zig").runStill(std.mem.span(std.os.argv[2]), std.mem.span(std.os.argv[3]));
-    }
-    if (std.os.argv.len == 2) {
-        const arg = std.mem.span(std.os.argv[1]);
-        if (std.mem.eql(u8, arg, "--validate-glsl")) return @import("validator.zig").run(.validate);
-        if (std.mem.eql(u8, arg, "--preview-glsl")) return @import("validator.zig").run(.preview);
-        if (std.mem.eql(u8, arg, "--preview-live-glsl")) return @import("validator.zig").run(.live);
-        if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return @import("validator.zig").run(.live_gpu);
+    if (std.os.argv.len > 1) {
+        const validator = @import("validator.zig");
+        const argv = std.os.argv[1..];
+        const arg = std.mem.span(argv[0]);
+        const bundled = argv.len >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "--bundle");
+        const params = argv[if (bundled) @as(usize, 2) else 1..];
+        if (std.mem.eql(u8, arg, "--export-still-glsl") or std.mem.eql(u8, arg, "--export-still")) {
+            const last = params.len == 3 and !bundled and std.mem.eql(u8, std.mem.span(params[2]), "--bundle");
+            if (params.len != 2 and !last) return 3;
+            return validator.runStill(std.mem.span(params[0]), std.mem.span(params[1]), bundled or last);
+        }
+        if (params.len == 0) {
+            if (std.mem.eql(u8, arg, "--validate-glsl")) return validator.run(.validate, bundled);
+            if (std.mem.eql(u8, arg, "--preview-glsl") or std.mem.eql(u8, arg, "--preview-still")) return validator.run(.preview, bundled);
+            if (std.mem.eql(u8, arg, "--preview-live-glsl") or std.mem.eql(u8, arg, "--preview-live")) return validator.run(.live, bundled);
+            if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return validator.run(.live_gpu, bundled);
+        }
     }
 
     if (hasScreensaverValue(std.os.argv[1..])) {
@@ -2443,7 +2536,19 @@ pub fn main() !u8 {
         return 0;
     }
 
-    const input = selectInput(options.options.demo, options.options.pipeline, options.positionals) catch |err| {
+    const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    const private_path = options.options.@"managed-bundle";
+    const bundle_path = options.options.bundle orelse private_path;
+    const input: RenderInput = if (bundle_path) |path| blk: {
+        if ((private_path != null and (!is_managed or options.options.bundle != null)) or
+            options.options.pipeline != null or options.options.demo or options.options.common != null or
+            options.positionals.len != 0 or channels.hasAny(cli_channels))
+        {
+            std.log.err("use --bundle FILE alone as input; --managed-bundle requires managed mode", .{});
+            return 1;
+        }
+        break :blk .{ .bundle = path };
+    } else selectInput(options.options.demo, options.options.pipeline, options.positionals) catch |err| {
         switch (err) {
             error.ConflictingDemo => std.log.err("cannot combine --demo with SHADER_FILE or --pipeline", .{}),
             error.ConflictingPipeline => std.log.err("cannot pass SHADER_FILE when --pipeline is used", .{}),
@@ -2453,7 +2558,7 @@ pub fn main() !u8 {
         return 1;
     };
 
-    const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    const version: managed.Version = if (input == .bundle) .bundle else .glsl;
     validateChannels(options.options, is_managed) catch |err| {
         std.log.err("{s}", .{switch (err) {
             error.ManagedChannels => "managed --channel requires audio slots and --audio-reactive",
@@ -2503,8 +2608,8 @@ pub fn main() !u8 {
     }
     if (is_managed) {
         const valid_selection = global_output_configs.items.len == @intFromBool(!all_displays);
-        if (input != .shader or !valid_selection) {
-            std.log.err("managed mode requires a plain shader and either --all-displays or one named --output", .{});
+        if ((input != .shader and input != .bundle) or !valid_selection) {
+            std.log.err("managed mode requires a plain shader or bundle and either --all-displays or one named --output", .{});
             return 1;
         }
         try managed.validatePipes();
@@ -2561,6 +2666,18 @@ pub fn main() !u8 {
     } else null;
     var next_quiet_check_ns: u64 = 0;
 
+    var group = ManagedSet{ .allocator = allocator };
+    defer group.deinit();
+    if (bundle_path) |path| {
+        group.confirmed = bundle.readFile(allocator, path) catch |err| {
+            std.log.err("cannot read bundle {s}: {s}", .{ path, @errorName(err) });
+            return 1;
+        };
+        group.graph = bundle.parse(allocator, group.confirmed.?) catch |err| {
+            std.log.err("invalid bundle {s}: {s}", .{ path, @errorName(err) });
+            return 1;
+        };
+    }
     var handoff = if (is_managed or claim_overlay) screensaver.Session.beforeConnect() else null;
     defer if (handoff) |session| session.close();
     const display = try wl.Display.connect(null);
@@ -2596,7 +2713,7 @@ pub fn main() !u8 {
     defer pipeline_parse_diagnostic.deinit(allocator);
 
     const effective_shader_path: ?[]const u8 = switch (input) {
-        .demo => null,
+        .demo, .bundle => null,
         .shader => |path| path,
         .pipeline => |pipeline_path| blk: {
             pipeline_file_config = loadPipelineFileConfigWithDiagnostic(allocator, pipeline_path, &pipeline_parse_diagnostic) catch |err| switch (err) {
@@ -2704,7 +2821,7 @@ pub fn main() !u8 {
         .flags = 0,
     }, null);
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
-        .texture_requested = if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
+        .texture_requested = if (group.graph) |*b| b.audio else if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
         .enabled = capture_enabled,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
         .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode,
@@ -2734,8 +2851,6 @@ pub fn main() !u8 {
         papers.deinit(allocator);
     }
 
-    var group = ManagedSet{ .allocator = allocator };
-    defer group.deinit();
     for (policy.explicit) |output_config| {
         const output_id = output_config.id.?;
         for (registry_listener.outputs.items) |output| {
@@ -2746,7 +2861,7 @@ pub fn main() !u8 {
         } else {
             std.log.err("output with name '{s}' not found", .{output_id});
             if (is_managed) {
-                try managed.reply(0, .waiting_for_output);
+                try managed.reply(version, 0, .waiting_for_output);
                 return 3;
             }
             std.log.info("available outputs:", .{});
@@ -2769,7 +2884,7 @@ pub fn main() !u8 {
             if (!out.removed and (group.named == null or group.named == out)) try group.targets.append(allocator, out);
         }
         if (group.targets.items.len == 0) {
-            try managed.reply(0, .waiting_for_output);
+            try managed.reply(version, 0, .waiting_for_output);
             return 3;
         }
     }
@@ -2790,7 +2905,7 @@ pub fn main() !u8 {
     var shader_validated = false;
 
     var next_audio_debug_ns: u64 = 0;
-    var reader = managed.Reader{};
+    var reader = managed.Reader{ .version = version };
     defer reader.reset(allocator);
 
     while (!terminating.load(.monotonic)) {
@@ -2809,15 +2924,20 @@ pub fn main() !u8 {
 
         if (is_managed) {
             if (all_displays and registry_listener.missed_output) return error.ManagedOutputBindFailed;
-            if (group.lost(&registry_listener)) return managed.lostOutput();
+            if (group.lost(&registry_listener)) return managed.lostOutput(version);
             for (papers.items) |p| {
                 if (p.surface.closed and !p.surface.output.removed) {
-                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
                     break;
                 }
             }
-            settings.source = group.confirmed orelse shader_source;
         }
+        if (group.graph) |*b| {
+            settings.source = b.image;
+            settings.channels = b.slots;
+            settings.common_source = b.common;
+            settings.buffers = b.definitions();
+        } else settings.source = group.confirmed orelse shader_source;
         pruneStoppedPapers(&papers);
         registry_listener.pruneRemovedOutputs();
         for (registry_listener.outputs.items) |output| {
@@ -2825,7 +2945,7 @@ pub fn main() !u8 {
             if (all_displays and output.invalid_done) return error.ManagedInvalidOutputMetadata;
             Paper.startIfSelected(&papers, allocator, &gl_display, &registry_listener, output, policy, settings) catch |err| {
                 if (is_managed) {
-                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                    if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
                     return err;
                 }
                 if (startup or isDisplayFailure(err)) return err;
@@ -2866,7 +2986,7 @@ pub fn main() !u8 {
                         continue;
                     }
                     if (is_managed) {
-                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
                         if (paper.surface.output.removed) {
                             _ = papers.orderedRemove(i);
                             paper.destroy();
@@ -2895,8 +3015,8 @@ pub fn main() !u8 {
         const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled);
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
-                if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
-                try managed.reply(0, .ready);
+                if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
+                try managed.reply(version, 0, .ready);
                 group.ready = true;
                 group.targets.clearRetainingCapacity();
             }
@@ -2909,15 +3029,15 @@ pub fn main() !u8 {
                     // HUP can wake poll even with readable-data interest off.
                     // Never admit queued bytes on an incompletely joined set.
                     if (!group.ready or !accept) return error.ManagedOutputNotReady;
-                    const status = group.control(req, papers.items, &audio_analyzer) catch |err| {
-                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
+                    const status = group.control(&reader, req, papers.items, &audio_analyzer) catch |err| {
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
                         return err;
                     };
                     if (status == .swapped or status == .rolled_back or status == .finalized) {
-                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
-                        if (status != .swapped) try group.finish(papers.items, status == .finalized);
+                        if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
+                        if (status != .swapped) try group.finish(papers.items, status == .finalized, &audio_analyzer);
                     }
-                    try managed.reply(req.id, status);
+                    try managed.reply(version, req.id, status);
                 },
             };
         } else {

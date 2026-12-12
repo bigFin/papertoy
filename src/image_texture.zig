@@ -11,6 +11,15 @@ pub const Image = struct {
     height: u32,
     pixels: []const u8,
 
+    pub fn flipRows(self: Image, allocator: Allocator) ![]u8 {
+        const pixels = try allocator.alloc(u8, self.pixels.len);
+        const stride = self.width * 4;
+        for (0..self.height) |y| {
+            @memcpy(pixels[y * stride ..][0..stride], self.pixels[(self.height - 1 - y) * stride ..][0..stride]);
+        }
+        return pixels;
+    }
+
     pub fn deinit(self: Image, allocator: Allocator) void {
         allocator.free(self.pixels);
     }

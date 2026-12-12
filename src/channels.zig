@@ -17,6 +17,7 @@ pub const ChannelSource = union(enum) {
     image: struct {
         path: []const u8,
         decoded: ?png.Image = null,
+        flip_on_upload: bool = false,
         shared_with: ?usize = null,
     },
 };
@@ -99,6 +100,16 @@ const AudioTexture = struct {
     mipmap: bool = false,
 };
 
+pub fn shareImage(spec: *ChannelSpec, previous: []const ChannelSpec) void {
+    const image = &spec.source.image;
+    for (previous, 0..) |prev, j| {
+        if (prev.source != .image or prev.vflip != spec.vflip or !std.mem.eql(u8, prev.source.image.path, image.path)) continue;
+        image.shared_with = j;
+        image.decoded = prev.source.image.decoded;
+        return;
+    }
+}
+
 // One owner across all outputs, including outputs connected after startup.
 // Paths are borrowed from the CLI arguments or the pipeline file config.
 pub const Prepared = struct {
@@ -119,12 +130,8 @@ pub const Prepared = struct {
             if (spec.source != .image) continue;
             const image = &spec.source.image;
             image.* = .{ .path = source.source.image.path };
-            for (self.slots[0..i], 0..) |prev, j| {
-                if (prev.source != .image or prev.vflip != spec.vflip or !std.mem.eql(u8, prev.source.image.path, image.path)) continue;
-                image.shared_with = j;
-                image.decoded = prev.source.image.decoded;
-                break;
-            } else {
+            shareImage(spec, self.slots[0..i]);
+            if (image.shared_with == null) {
                 failed_slot.* = i;
                 image.decoded = try png.load(allocator, image.path, spec.vflip, available);
                 available -= image.decoded.?.pixels.len;
@@ -206,7 +213,11 @@ pub const ChannelResources = struct {
                     const id = &self.textures[index];
                     if (index == i) gl.genTextures(1, id);
                     gl.bindTexture(gl.TEXTURE_2D, id.*);
-                    if (index == i) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(image.width), @intCast(image.height), 0, gl.RGBA, gl.UNSIGNED_BYTE, image.pixels.ptr);
+                    if (index == i) {
+                        const flipped = if (ref.flip_on_upload) try image.flipRows(allocator) else null;
+                        defer if (flipped) |pixels| allocator.free(pixels);
+                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, @intCast(image.width), @intCast(image.height), 0, gl.RGBA, gl.UNSIGNED_BYTE, (flipped orelse image.pixels).ptr);
+                    }
                     if (spec.filter == .mipmap) gl.generateMipmap(gl.TEXTURE_2D);
                     resolution[i] = .{ @floatFromInt(image.width), @floatFromInt(image.height), 1, 0 };
                 },

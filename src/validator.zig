@@ -3,6 +3,8 @@ const std = @import("std");
 const gl = @import("zgl");
 const shader = @import("shader.zig");
 const Shader = shader.Shader;
+const bundle = @import("bundle.zig");
+const pipeline = @import("pipeline.zig");
 const RenderTarget = @import("postprocess.zig").RenderTarget;
 const egl = @cImport({
     @cInclude("EGL/egl.h");
@@ -21,7 +23,28 @@ const live_header = "papertoy-live/1 384 216 rgba8\n";
 const max_axis = 4096;
 const max_pixels = 4096 * 2160;
 
-fn check(source: []const u8, mode: Mode, size: shader.Resolution) !void {
+fn validatePass(source: []const u8, common: ?[]const u8, comptime role: shader.PassRole, label: []const u8) !void {
+    const program = Shader.buildProgram(source, common, role, .validate, label) catch |err| {
+        // Common is a fragment, not an independent pass. Probe it only to
+        // explain a failed production build, never to reject a working graph.
+        if (common != null) {
+            if (Shader.buildProgram("void mainImage(out vec4 c,in vec2 p){c=vec4(0);}", common, role, .validate, "Common")) |probe|
+                probe.delete()
+            else |_| {}
+        }
+        return err;
+    };
+    program.delete();
+}
+
+fn validateGraph(b: *const bundle.Bundle) !void {
+    const labels = [_][]const u8{ "Buffer A", "Buffer B", "Buffer C", "Buffer D" };
+    for (b.buffers, labels) |entry, label| if (entry) |pass|
+        try validatePass(pass.source.?, b.common, .buffer, label);
+    try validatePass(b.image, b.common, .image, "Image");
+}
+
+fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution) !void {
     const display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, null, null) orelse return error.NoSurfacelessDisplay;
     if (egl.eglInitialize(display, null, null) == egl.EGL_FALSE) return error.EglInitialize;
     defer _ = egl.eglTerminate(display);
@@ -40,26 +63,27 @@ fn check(source: []const u8, mode: Mode, size: shader.Resolution) !void {
         std.debug.print("{s}: {s}\n", .{ label, renderer[0..@min(renderer.len, 160)] });
         if (mode == .live_gpu) {
             for ([_][]const u8{ "llvmpipe", "softpipe", "swrast", "Software Rasterizer", "lavapipe" }) |software| {
-                if (std.mem.indexOf(u8, renderer, software) != null) return preview(source, .live, size);
+                if (std.mem.indexOf(u8, renderer, software) != null) return preview(source, graph, .live, size);
             }
         }
-        return preview(source, mode, size);
+        return preview(source, graph, mode, size);
     }
     std.debug.print("papertoy-validate/1: {s}\n", .{renderer[0..@min(renderer.len, 160)]});
+    if (graph) |b| return validateGraph(b);
     // The unmodified renderer sources decide the verdict. #line can itself
     // affect a shader using __LINE__ or __FILE__; use it only to explain a
     // fragment failure, never to override the production result.
-    const program = Shader.buildProgram(source, null, .image, .validate) catch |err| {
+    const program = Shader.buildProgram(source, null, .image, .validate, null) catch |err| {
         if (err == error.ShaderFailedToCompile) {
             std.debug.print("Editor diagnostic (source 1 = editor line):\n", .{});
-            if (Shader.buildProgram(source, null, .image, .mapped_diagnostic)) |mapped| mapped.delete() else |_| {}
+            if (Shader.buildProgram(source, null, .image, .mapped_diagnostic, null)) |mapped| mapped.delete() else |_| {}
         }
         return err;
     };
     program.delete();
 }
 
-fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
+fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution) !void {
     const allocator = std.heap.c_allocator;
     const rate: u32 = switch (mode) {
         .live => 5,
@@ -72,9 +96,13 @@ fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     defer attributes.deinit();
     var target = try RenderTarget.init(size);
     defer target.deinit();
-    const program = try Shader.create(allocator, source, size, rate, 1, .{}, .{}, @import("channels.zig").empty, null, .image);
-    defer allocator.destroy(program);
-    defer program.deinit();
+    const config = if (graph) |b| b.pipeline(size, rate) else pipeline.PipelineConfig.legacy(source, size, rate, .{}, .{});
+    var runner = pipeline.PipelineRunner.create(allocator, config, 1, 1) catch |err| {
+        if (graph) |b| if (err == error.ShaderFailedToCompile or err == error.ProgramFailedToLink)
+            try validateGraph(b);
+        return err;
+    };
+    defer runner.destroy(allocator);
     target.bind();
     attributes.bind();
     gl.viewport(0, 0, size.width, size.height);
@@ -88,7 +116,22 @@ fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     while (true) {
         const start = if (live) try std.time.Instant.now() else null;
         gl.clear(.{ .color = true });
-        if (live) try program.render(.{}) else program.renderStill(0.75);
+        if (live) {
+            try runner.renderTo(try runner.base_pass.beginFrame(.{}, null), target.framebuffer);
+        } else if (graph != null) {
+            const feedback = runner.graph != null;
+            for (0..@as(usize, if (feedback) 8 else 1)) |i| {
+                try runner.renderTo(.{
+                    .time = 0.75 + @as(f32, @floatFromInt(i)) / 60,
+                    .time_delta = if (feedback) 1.0 / 60.0 else 0,
+                    .frame_rate = 60,
+                    .frame = @intCast(i),
+                    .audio_snapshot = .{},
+                    .audio_uniforms = @import("audio.zig").UniformPayload.fromSnapshot(.{}),
+                    .audio_texture = null,
+                }, target.framebuffer);
+            }
+        } else runner.base_pass.renderStill(0.75);
         glb.readPixels(0, 0, @intCast(size.width), @intCast(size.height), glb.RGBA, glb.UNSIGNED_BYTE, pixels.ptr);
         if (glb.getError() != glb.NO_ERROR) return error.PreviewReadback;
         if (first) {
@@ -117,8 +160,8 @@ fn preview(source: []const u8, mode: Mode, size: shader.Resolution) !void {
     }
 }
 
-pub fn run(mode: Mode) u8 {
-    return runSized(mode, preview_size);
+pub fn run(mode: Mode, bundled: bool) u8 {
+    return runSized(mode, preview_size, bundled);
 }
 
 fn parseAxis(text: []const u8) ?u32 {
@@ -128,14 +171,14 @@ fn parseAxis(text: []const u8) ?u32 {
     return if (axis <= max_axis) axis else null;
 }
 
-pub fn runStill(width: []const u8, height: []const u8) u8 {
+pub fn runStill(width: []const u8, height: []const u8, bundled: bool) u8 {
     const w = parseAxis(width) orelse return 3;
     const h = parseAxis(height) orelse return 3;
     if (w * h > max_pixels) return 3;
-    return runSized(.export_still, .{ .width = w, .height = h });
+    return runSized(.export_still, .{ .width = w, .height = h }, bundled);
 }
 
-fn runSized(mode: Mode, size: shader.Resolution) u8 {
+fn runSized(mode: Mode, size: shader.Resolution, bundled: bool) u8 {
     const label = switch (mode) {
         .validate => "Validation",
         .export_still => "Still export",
@@ -148,21 +191,26 @@ fn runSized(mode: Mode, size: shader.Resolution) u8 {
             return 3;
         };
     }
-    // The extra byte distinguishes an exact-limit document from an oversized one.
-    var buf: [1024 * 1024 + 1]u8 = undefined;
-    const n = std.fs.File.stdin().readAll(&buf) catch {
-        std.debug.print("Cannot read shader from stdin.\n", .{});
-        return 3;
-    };
-    if (n == buf.len) {
-        std.debug.print("Source exceeds the 1 MiB {s} limit.\n", .{switch (mode) {
-            .validate => "validation",
-            .export_still => "still export",
-            else => "preview",
-        }});
+    const a = std.heap.c_allocator;
+    // A single bounded allocation also limits reads from a pipe whose writer
+    // keeps sending after the cap. Only pages actually read are touched.
+    const capacity: usize = if (bundled) bundle.max_size else 1024 * 1024;
+    const buf = a.alloc(u8, capacity) catch return 3;
+    defer a.free(buf);
+    const stdin = std.fs.File.stdin();
+    const n = stdin.readAll(buf) catch return 3;
+    var extra: [1]u8 = undefined;
+    if (n == capacity and (stdin.read(&extra) catch return 3) != 0) {
+        std.debug.print("Source exceeds the {s} MiB limit.\n", .{if (bundled) "80" else "1"});
         return 4;
     }
-    check(buf[0..n], mode, size) catch |err| switch (err) {
+    const bytes = buf[0..n];
+    var graph: ?bundle.Bundle = if (bundled) bundle.parse(a, bytes) catch {
+        std.debug.print("Invalid bundle.\n", .{});
+        return 4;
+    } else null;
+    defer if (graph) |*b| b.deinit();
+    check(bytes, if (graph) |*b| b else null, mode, size) catch |err| switch (err) {
         error.ShaderFailedToCompile, error.ProgramFailedToLink => return 2,
         else => {
             std.debug.print("{s} unavailable: {s}\n", .{ label, @errorName(err) });

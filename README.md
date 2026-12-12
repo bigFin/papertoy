@@ -87,7 +87,24 @@ Validation uses surfaceless EGL. Set `LIBGL_ALWAYS_SOFTWARE=1` to use Mesa's
 software renderer. The renderer also accepts
 `--preview-glsl`, `--preview-live-glsl`, `--preview-live-gpu-glsl` and
 `--export-still-glsl WIDTH HEIGHT` for clients that consume binary frames.
-For managed playback, see the [pipe protocol](tests/managed-apply.py).
+For managed plain GLSL playback, see the [PT v1 pipe protocol](tests/managed-apply.py).
+
+### Self-contained wallpapers
+
+`papertoy --bundle scene.ptbundle` loads Image, Common, feedback buffers
+and embedded RGBA8 textures without external asset paths. An audio channel
+does not start capture: opt in with `--audio-reactive`; `--no-audio` wins.
+
+```sh
+papertoy --validate-glsl --bundle < scene.ptbundle
+papertoy --preview-still --bundle < scene.ptbundle > preview.rgba
+papertoy --preview-live --bundle < scene.ptbundle
+papertoy --export-still 1920 1080 --bundle < scene.ptbundle > still.rgba
+```
+
+With `PAPERTOY_MANAGED=1`, `--bundle FILE` or `--managed-bundle FILE`
+selects PT v2 for transactional whole-graph swaps across outputs. See the
+[bundle format, preview framing and PT v2 protocol](docs/bundle-format.md).
 
 ### Options
 
@@ -197,8 +214,8 @@ prepends shared GLSL after the built-in uniforms. For feedback, run
 For example, `channels = ["0=buffer:A"]` on A reads its previous frame;
 the same channel on Image reads the new frame. Use uppercase A–D. Buffer
 channels default to clamp and linear filtering and reject `vflip=true`.
-They require a pipeline, not `--channel`. Neither `--demo` nor managed playback
-accepts `--common`. The demo rejects `--channel`; managed playback accepts only
+They require a pipeline or bundle, not `--channel`. Neither `--demo` nor managed playback
+accepts `--common`. The demo and bundles reject `--channel`; managed plain GLSL accepts only
 audio slots with `--audio-reactive` and rejects pipelines.
 
 ### Configuration Examples

@@ -3,6 +3,8 @@
 import argparse
 from pathlib import Path
 import subprocess
+from bundle_fixture import manifest, encode
+from wayland_fixture import read_exact
 
 p = argparse.ArgumentParser()
 p.add_argument('renderer', type=Path)
@@ -35,3 +37,58 @@ r = subprocess.run([a.renderer.resolve(), '--preview-glsl'], input=probe, captur
 expected = b'papertoy-preview/1 384 216 rgba8\n' + bytes((0, 0, 0, 255)) * (384 * 216)
 assert r.returncode == 0 and r.stdout == expected, (r.returncode, r.stdout[:48], r.stderr[:1000])
 print('unconfigured channels preview exit 0: all 384x216 pixels black')
+
+
+def validate(data, code, token=b''):
+    result = subprocess.run([a.renderer.resolve(), '--validate-glsl', '--bundle'],
+                            input=data, capture_output=True, env=env, timeout=15)
+    assert result.returncode == code and token in result.stderr and not result.stdout, result
+    print('bundle validation', code, token)
+
+
+doc = manifest()
+for name, noise in zip("BCD", ("noise-rgba-64", "noise-gray-256", "noise-rgba-256")):
+    doc['buffers'].append(dict(id=name, source=doc['image']['source'],
+                               channels=[dict(slot=0, source=noise)]))
+validate(encode(doc), 0)
+for part, label in ((doc['buffers'][0], b'[Buffer A]'), (doc['image'], b'[Image]')):
+    original = part['source']
+    part['source'] = 'not GLSL'
+    validate(encode(doc), 2, label)
+    part['source'] = original
+validate(encode(dict(doc, common='this is broken')), 2, b'[Common]')
+validate(encode(doc)[:-1], 4)
+validate(encode(dict(doc, common=' ' * limit)), 4)
+validate(bytes(80 * limit + 1), 4, b'80 MiB')
+
+
+def check_frame(frame, w, h, blue):
+    assert len(frame) == w*h*4
+    for x, y, r, g in [(0, 0, 255, 0), (w-1, 0, 0, 255), (0, h-1, 0, 0), (w-1, h-1, 255, 255)]:
+        pos = 4*(w*y+x)
+        assert frame[pos:pos+4] == bytes([r, g, blue, 255]), (x, y, frame[pos:pos+4])
+
+
+for args, kind, w, h in [(['--preview-still', '--bundle'], 'preview', 384, 216),
+                         (['--export-still', '64', '48', '--bundle'], 'still', 64, 48)]:
+    r = subprocess.run([a.renderer.resolve(), *args], input=encode(doc), env=env,
+                       capture_output=True, timeout=12)
+    assert r.returncode == 0, r.stderr
+    header, pixels = r.stdout.split(b'\n', 1)
+    assert header == f'papertoy-{kind}/1 {w} {h} rgba8'.encode()
+    check_frame(pixels, w, h, 8)
+    print('bundle', kind, 'silent frame 8')
+
+with subprocess.Popen([a.renderer.resolve(), '--preview-live', '--bundle'], env=env,
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    try:
+        proc.stdin.write(encode(doc))
+        proc.stdin.close()
+        header = b'papertoy-live/1 384 216 rgba8\n'
+        fd = proc.stdout.fileno()
+        assert read_exact(fd, len(header), 'live header') == header
+        for i in (1, 2):
+            check_frame(read_exact(fd, 384*216*4, 'live frame'), 384, 216, i)
+        print('bundle live frames 1, 2')
+    finally:
+        proc.kill()

@@ -16,11 +16,13 @@ pub const Status = enum(u8) {
     stale_or_no_trial,
     invalid_source,
     waiting_for_output,
-    output_lost,
+    resource_limit, // 0x96 is OUTPUT_LOST in PT1 (id 0 only).
 };
 
-pub fn lostOutput() !u8 {
-    try reply(0, .output_lost);
+pub const Version = enum(u8) { glsl = 1, bundle = 2 };
+
+pub fn lostOutput(version: Version) !u8 {
+    try reply(version, 0, if (version == .bundle) .waiting_for_output else .resource_limit);
     return 3;
 }
 
@@ -34,9 +36,9 @@ pub fn validatePipes() !void {
     _ = try posix.fcntl(posix.STDOUT_FILENO, posix.F.SETFL, flags | (@as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK")));
 }
 
-pub fn reply(id: u64, status: Status) !void {
+pub fn reply(version: Version, id: u64, status: Status) !void {
     var h = [_]u8{0} ** 16;
-    h[0..3].* = "PT\x01".*;
+    h[0..3].* = .{ 'P', 'T', @intFromEnum(version) };
     h[3] = @intFromEnum(status);
     std.mem.writeInt(u64, h[4..12], id, .big);
     if (try posix.write(posix.STDOUT_FILENO, &h) != h.len) return error.ShortControlWrite;
@@ -46,6 +48,7 @@ pub const Request = struct { op: Operation, id: u64, source: []const u8 };
 pub const Input = union(enum) { partial, eof, request: Request };
 
 pub const Reader = struct {
+    version: Version = .glsl,
     header: [16]u8 = undefined,
     used: usize = 0,
     payload: []u8 = &.{},
@@ -53,7 +56,17 @@ pub const Reader = struct {
 
     pub fn reset(self: *Reader, allocator: Allocator) void {
         allocator.free(self.payload);
-        self.* = .{};
+        self.* = .{ .version = self.version };
+    }
+
+    fn length(self: *const Reader) !usize {
+        if (!std.mem.eql(u8, self.header[0..2], "PT") or self.header[2] != @intFromEnum(self.version)) return error.InvalidControlHeader;
+        const op = std.enums.fromInt(Operation, self.header[3]) orelse return error.InvalidControlOperation;
+        if (std.mem.readInt(u64, self.header[4..12], .big) == 0) return error.InvalidTransactionId;
+        const len = std.mem.readInt(u32, self.header[12..16], .big);
+        const cap: usize = if (self.version == .bundle) @import("bundle.zig").max_size else max_source;
+        if (len > cap or (op == .apply) != (len != 0)) return error.InvalidControlLength;
+        return len;
     }
 
     /// Exactly one read per poll notification: neither a partial header nor a
@@ -65,14 +78,25 @@ pub const Reader = struct {
         if (self.used < self.header.len) {
             self.used += n;
             if (self.used != self.header.len) return .partial;
-            if (!std.mem.eql(u8, self.header[0..3], "PT\x01")) return error.InvalidControlHeader;
-            const op = std.enums.fromInt(Operation, self.header[3]) orelse return error.InvalidControlOperation;
-            if (std.mem.readInt(u64, self.header[4..12], .big) == 0) return error.InvalidTransactionId;
-            const len = std.mem.readInt(u32, self.header[12..16], .big);
-            if (len > max_source or (op != .apply and len != 0) or (op == .apply and len == 0)) return error.InvalidControlLength;
-            self.payload = try allocator.alloc(u8, len);
+            self.payload = try allocator.alloc(u8, try self.length());
         } else self.payload_used += n;
         if (self.payload_used < self.payload.len) return .partial;
         return .{ .request = .{ .op = @enumFromInt(self.header[3]), .id = std.mem.readInt(u64, self.header[4..12], .big), .source = self.payload } };
     }
 };
+
+test "session version fixes header and APPLY cap" {
+    for ([_]Version{ .glsl, .bundle }, [_]u32{ max_source, 80 * 1024 * 1024 }) |version, cap| {
+        var r = Reader{ .version = version, .header = "PT\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00".* };
+        r.header[2] = @intFromEnum(version);
+        std.mem.writeInt(u32, r.header[12..16], cap, .big);
+        try std.testing.expectEqual(cap, try r.length());
+        std.mem.writeInt(u32, r.header[12..16], cap + 1, .big);
+        try std.testing.expectError(error.InvalidControlLength, r.length());
+        std.mem.writeInt(u32, r.header[12..16], 1, .big);
+        r.header[3] = 2;
+        try std.testing.expectError(error.InvalidControlLength, r.length());
+        r.header[2] ^= 3;
+        try std.testing.expectError(error.InvalidControlHeader, r.length());
+    }
+}

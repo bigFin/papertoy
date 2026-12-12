@@ -396,8 +396,9 @@ fn downmix(bytes: []const u8, samples: []f32) []f32 {
     return frames;
 }
 
-// Only readers take this lock. Pair frames in order despite different pipe
-// read sizes. Bound skew to one block (~21 ms); never wait on a missing peer.
+// Pair frames in order despite different pipe read sizes. Bound skew to one
+// block (~21 ms); never wait on a missing peer. When both locks are needed,
+// take the mixer before SharedState, including for texture demand changes.
 const Mixer = struct {
     mutex: std.Thread.Mutex = .{},
     live: [2]bool = .{ false, false },
@@ -645,6 +646,26 @@ pub const AudioAnalyzer = struct {
         if (owner.shared.target) |name| owner.allocator.free(name);
         owner.allocator.destroy(owner);
         self.* = .{};
+    }
+
+    // Both capture readers publish through the primary mixer. Changing demand
+    // must never start a supervisor or otherwise grant capture permission.
+    pub fn requestTexture(self: *AudioAnalyzer, requested: bool) void {
+        const owner = self.supervisor orelse return;
+        const shared = &owner.shared;
+        // Only the render thread changes demand. Publish to both readers
+        // atomically with the reset, after any in-flight FFT has completed.
+        if (shared.texture_requested == requested) return;
+        shared.mixer.mutex.lock();
+        defer shared.mixer.mutex.unlock();
+        shared.mutex.lock();
+        defer shared.mutex.unlock();
+        shared.texture_requested = requested;
+        if (!requested) {
+            shared.mixer.fft = .{};
+            shared.image.clear();
+            self.image = shared.image;
+        }
     }
 
     pub fn update(self: *AudioAnalyzer) void {
@@ -992,10 +1013,45 @@ test "audio backend error messages name missing commands" {
 test "disabled audio never launches a supervisor" {
     var audio = AudioAnalyzer.init(std.testing.allocator, .{ .texture_requested = true });
     defer audio.deinit();
+    audio.requestTexture(false);
+    audio.requestTexture(true);
     audio.update();
     try std.testing.expect(audio.supervisor == null);
     try std.testing.expectEqual(Snapshot{}, audio.snapshot());
     try std.testing.expectEqualDeep(TextureSnapshot{}, audio.image);
+}
+
+test "texture demand clears FFT and both snapshots without restarting capture" {
+    var owner = Supervisor{ .allocator = std.testing.allocator, .shared = .{ .texture_requested = true } };
+    var audio = AudioAnalyzer{ .supervisor = &owner };
+    const shared = &owner.shared;
+    const mixer = &shared.mixer;
+    var block = [_]f32{0.25} ** 768;
+    try std.testing.expect(mixer.push(shared, 0, &block));
+    audio.update();
+    try std.testing.expect(audio.image.available);
+    const generation = audio.image.generation;
+    audio.requestTexture(true); // A trial still needs the confirmed texture.
+    try std.testing.expectEqual(768, mixer.fft.frames);
+    audio.requestTexture(false);
+    const cleared = TextureSnapshot{ .generation = generation +% 1 };
+    try std.testing.expectEqualDeep(texture.Analyzer{}, mixer.fft);
+    try std.testing.expectEqualDeep(cleared, shared.image);
+    try std.testing.expectEqualDeep(cleared, audio.image);
+    try std.testing.expect(mixer.push(shared, 0, &block));
+    try std.testing.expect(shared.snapshot.energy > 0 and mixer.fft.frames == 0);
+    mixer.disconnect(shared, 0);
+    audio.requestTexture(true);
+    audio.update();
+    try std.testing.expectEqualDeep(cleared, audio.image);
+    try std.testing.expect(mixer.push(shared, 0, block[0..511]));
+    audio.update();
+    try std.testing.expectEqualDeep(cleared, audio.image);
+    try std.testing.expect(mixer.push(shared, 0, block[511..512]));
+    audio.update();
+    try std.testing.expect(audio.image.available);
+    try std.testing.expectEqual(512, audio.image.capture_frames);
+    try std.testing.expectEqual(cleared.generation +% 1, audio.image.generation);
 }
 
 test "mixer preserves single inputs, pairs uneven reads, clips and clears on last loss" {

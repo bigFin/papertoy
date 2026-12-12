@@ -138,20 +138,25 @@ pub const PipelineRunner = struct {
     }
 
     pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot, image: *const audio.TextureSnapshot) !void {
-        const state = try self.base_pass.beginFrame(snapshot, image);
+        try self.renderTo(try self.base_pass.beginFrame(snapshot, image), .invalid);
+    }
+
+    pub fn renderTo(self: *PipelineRunner, state: shader.FrameState, destination: gl.Framebuffer) !void {
+        errdefer bindDestination(destination, self.base_pass.resolution);
         if (self.graph) |g| {
-            errdefer bindDefaultFramebuffer(self.base_pass.resolution);
             try g.renderBuffers(self.base_pass, &state);
-            if (self.post_pass_count == 0) bindDefaultFramebuffer(self.base_pass.resolution);
-            try self.renderImage(&state);
+        }
+        try self.renderImage(&state, destination);
+        if (self.graph) |g| {
             if (gl.binding.getError() != gl.binding.NO_ERROR) return error.FeedbackDrawFailed;
             g.commit(state.time);
-        } else try self.renderImage(&state);
+        }
         self.base_pass.frame += 1;
     }
 
-    fn renderImage(self: *PipelineRunner, state: *const shader.FrameState) !void {
+    fn renderImage(self: *PipelineRunner, state: *const shader.FrameState, destination: gl.Framebuffer) !void {
         if (self.post_pass_count == 0) {
+            bindDestination(destination, self.base_pass.resolution);
             self.beginFinalDraw();
             defer self.endFinalDraw();
             self.base_pass.renderFrame(state);
@@ -170,7 +175,7 @@ pub const PipelineRunner = struct {
         for (post_passes, 0..) |*pass, i| {
             const is_final_pass = i + 1 == post_passes.len;
             if (is_final_pass) {
-                bindDefaultFramebuffer(targets[input_index].resolution);
+                bindDestination(destination, targets[input_index].resolution);
             } else {
                 const output_index: usize = if (input_index == 0) 1 else 0;
                 bindRenderTarget(&targets[output_index]);
@@ -196,8 +201,8 @@ pub const PipelineRunner = struct {
         gl.clear(.{ .color = true });
     }
 
-    fn bindDefaultFramebuffer(resolution: shader.Resolution) void {
-        gl.bindFramebuffer(.invalid, .buffer);
+    fn bindDestination(destination: gl.Framebuffer, resolution: shader.Resolution) void {
+        gl.bindFramebuffer(destination, .buffer);
         gl.viewport(0, 0, resolution.width, resolution.height);
     }
 };

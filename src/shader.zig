@@ -324,7 +324,7 @@ pub const Shader = struct {
     /// Link the same stages without creating render buffers or drawing. Only the
     /// validator requests logical source numbers; existing wallpapers keep their
     /// historical __LINE__/__FILE__ values.
-    pub fn buildProgram(source: []const u8, common_source: ?[]const u8, comptime role: PassRole, comptime mode: enum { render, validate, mapped_diagnostic }) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
+    pub fn buildProgram(source: []const u8, common_source: ?[]const u8, comptime role: PassRole, comptime mode: enum { render, validate, mapped_diagnostic }, label: ?[]const u8) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
         var log: [8192]u8 = undefined;
         var used: i32 = 0;
         const vert = gl.Shader.create(.vertex);
@@ -332,6 +332,7 @@ pub const Shader = struct {
         vert.source(1, &.{VERTEX_SHADER_SOURCE[0..]});
         vert.compile();
         if (vert.get(.compile_status) != gl.binding.TRUE) {
+            if (label) |name| std.debug.print("[{s}] ", .{name});
             gl.binding.getShaderInfoLog(@intFromEnum(vert), log.len, &used, &log);
             std.log.err("vertex compile: {s}", .{log[0..@intCast(used)]});
             return error.VertexFailedToCompile;
@@ -353,6 +354,7 @@ pub const Shader = struct {
 
             const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
             if (!frag_compiled) {
+                if (label) |name| std.debug.print("[{s}] ", .{name});
                 gl.binding.getShaderInfoLog(@intFromEnum(frag), log.len, &used, &log);
                 std.log.err(if (mode == .render) "failed to compile shader!\nThis might mean the shader is broken, or that it uses features of GLSL\nthat are beyond 3.30 core.\n\nShader log:\n{s}" else "fragment compile: {s}", .{log[0..@intCast(used)]});
                 return error.ShaderFailedToCompile;
@@ -367,6 +369,7 @@ pub const Shader = struct {
         program.link();
         const program_linked = program.get(.link_status) == gl.binding.TRUE;
         if (!program_linked) {
+            if (label) |name| std.debug.print("[{s}] ", .{name});
             gl.binding.getProgramInfoLog(@intFromEnum(program), log.len, &used, &log);
             std.log.err(if (mode == .render) "failed to link shader program!\n\nProgram log:\n{s}" else "program link: {s}", .{log[0..@intCast(used)]});
             return error.ProgramFailedToLink;
@@ -376,7 +379,7 @@ pub const Shader = struct {
 
     /// Create the shader program with the given source code and parameters.
     pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation, slots: channel.Channels, common_source: ?[]const u8, comptime role: PassRole) Error!*Shader {
-        const program = buildProgram(source, common_source, role, .render) catch |err| switch (err) {
+        const program = buildProgram(source, common_source, role, .render, null) catch |err| switch (err) {
             error.VertexFailedToCompile => return error.ShaderFailedToCompile,
             else => |e| return e,
         };
