@@ -122,7 +122,8 @@ pub const PipelineRunner = struct {
         if (self.gain != 1) gl.binding.disable(gl.binding.BLEND);
     }
 
-    pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot) !void {
+    pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot, image: *const audio.TextureSnapshot) !void {
+        self.base_pass.updateAudioTexture(image);
         if (self.post_pass_count == 0) {
             self.beginFinalDraw();
             defer self.endFinalDraw();

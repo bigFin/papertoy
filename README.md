@@ -74,8 +74,8 @@ $ papertoy /path/to/shader.glsl
 ```
 
 > [!IMPORTANT]
-> Use `--channel` for [built-in noise textures](#shadertoy-texture-channels).
-> Audio, local images, and buffers are not yet supported as channel sources.
+> Use `--channel` for [noise and audio textures](#shadertoy-texture-channels).
+> Local images and buffers are not yet supported as channel sources.
 
 ### Check a shader without changing the wallpaper
 
@@ -149,6 +149,7 @@ feedback-tunnel, and custom GLSL postprocess presets under
 
 ```sh
 papertoy shader.glsl --channel 0=noise-rgba-256,filter=mipmap --channel 1=noise-gray-256
+papertoy shader.glsl --audio-reactive --channel 0=audio
 ```
 
 Use `--channel` once per slot (0–3) with a standalone shader. Sample
@@ -156,9 +157,21 @@ Use `--channel` once per slot (0–3) with a standalone shader. Sample
 generates deterministic RGBA8 noise locally: `noise-rgba-256` and
 `noise-rgba-64` have four random components; `noise-gray-256` is opaque gray.
 The number is the width and height in pixels. Options are `filter=linear|nearest|mipmap`,
-`wrap=repeat|clamp` and `vflip=false|true` (first value is the default).
+`wrap=repeat|clamp` and `vflip=false|true` (first value is the noise default).
 `iChannelResolution[i]` is `(width, height, 1)` for a texture and zero otherwise.
-`iChannelTime[i]` stays zero. With channels enabled, missing slots sample opaque black.
+With channels enabled, missing slots sample opaque black.
+
+`audio` defaults to linear filtering, clamp and no flip. Read `.r` at `y=0.25`
+for the spectrum and `y=0.75` for the waveform. `vflip=true` swaps these rows
+for that slot. All slots use the same capture, with one 512×2 texture per
+requested orientation on each output. `iSampleRate`
+is 48000 and `iChannelTime[i]` is captured seconds for live audio, zero otherwise.
+
+**An audio channel never authorizes recording.** With an audio channel configured,
+use `--audio-reactive` or set `[audio] enabled = true` in the pipeline. Modulation
+and overlay switches alone do not suffice. `--no-audio` always wins. Without
+permission, or when capture disconnects or stalls, both rows are zero. Live
+silence has a [waveform near 0.5](docs/audio-reactive-feature.md#shadertoy-audio-textures).
 
 For `--pipeline`, set [base-pass channels](pipelines/README.md) instead.
 `--demo` and managed playback do not accept `--channel`.

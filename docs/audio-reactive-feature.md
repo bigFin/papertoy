@@ -18,6 +18,38 @@ Current implementation goals:
 This is intentionally still a feature branch feature. The current behavior is
 useful and fun, but not yet the final shape of a polished visualizer system.
 
+## Shadertoy audio textures
+
+`papertoy --audio-reactive --channel 0=audio shader.glsl` feeds `iChannel0`
+from the existing recorder. Slots 0–3 share the same capture and FFT.
+For pipelines use `channels = ["0=audio"]` on the base pass and
+`enabled = true` under `[audio]`. With an audio channel configured, only
+that table or `--audio-reactive` authorizes capture. `--no-audio` always
+prevents it. Managed playback does not accept `--channel`.
+
+Read the red component of this 512×2 texture:
+
+```glsl
+float spectrum = texture(iChannel0, vec2(x, 0.25)).r;
+float waveform = texture(iChannel0, vec2(x, 0.75)).r * 2.0 - 1.0;
+```
+
+The reader mixes stereo to 48 kHz mono. Every 512 frames it applies a
+1024-point Hann window and FFT. Row 0 contains bins 0–511 at 46.875 Hz
+spacing. The analyzer measures DC separately and excludes Nyquist before
+windowing so neither spreads into adjacent bins. One-sided amplitudes
+account for window gain and map linearly in
+decibels from −100 to −30 dB (the WebAudio `AnalyserNode` default range),
+clamped to bytes 0–255. Row 1 contains the most recent 512 samples, oldest
+first, mapped from −1…1 to 0…255. Linear filtering and clamp are the defaults.
+`vflip=true` swaps the rows for that slot. Normal and flipped slots can coexist;
+each output allocates one texture per requested orientation.
+
+`iSampleRate` is 48000. Live silence has zero spectrum and a waveform near
+byte 128. Disabled or disconnected capture, or about 500 ms without frames,
+clears **both** rows and resets `iChannelTime` to zero. While live, the slot's
+time counts captured frames divided by 48000. No audio slot means no FFT.
+
 ## Current CLI
 
 ### Enable Audio Inputs
@@ -93,8 +125,8 @@ papertoy --audio-reactive --audio-recipe soft-glow --audio-recipe-strength 0.45 
 ```
 
 Managed mode requires `--audio-reactive` for playback and never selects a
-microphone. Standalone time and visual switches can also start capture on
-their own. `--no-audio` prevents capture even with modulation enabled.
+microphone. Without an audio channel, standalone time and visual switches can
+start capture on their own. `--no-audio` prevents capture even with modulation enabled.
 Soft Glow requires `--audio-reactive` without `--no-audio`; its strength
 requires the recipe. For pipelines, set strengths in the pipeline file.
 
@@ -130,8 +162,8 @@ papertoy --pipeline pipelines/desktop-audio-post.example.toml --audio-overlay
 
 This draws a compact bar overlay for the analyzer signals directly on the
 wallpaper. It uses the same values as `--audio-debug`: level, bass, mid, treble,
-beat, impact, energy, drive, and brightness. Enabling the overlay also enables
-audio capture.
+beat, impact, energy, drive, and brightness. The overlay can enable capture
+only without an audio channel and without `--no-audio`.
 
 ## Current Behavior
 

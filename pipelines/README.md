@@ -25,13 +25,25 @@ path = "shader.glsl"
 channels = [
   "0=noise-rgba-256,filter=mipmap,wrap=repeat",
   "1=noise-gray-256",
+  "2=audio",
   "3=noise-rgba-64,filter=nearest,wrap=clamp,vflip=true",
 ]
 ```
 
-These are deterministic built-in noise textures, not file paths. The
+These are built-in sources, not file paths. The
 [same sampler options and defaults](../README.md#shadertoy-texture-channels)
 apply as on the command line. The array can also fit on one line.
+
+The example leaves `iChannel2` at zero. To record playback for the 512×2
+spectrum and waveform, add this table to the pipeline:
+
+```toml
+[audio]
+enabled = true
+```
+
+When an audio channel is present, neither modulation nor the overlay grants
+capture permission. `--no-audio` overrides the table and opens no stream.
 
 ## Environment
 

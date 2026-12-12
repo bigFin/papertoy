@@ -173,7 +173,7 @@ const UniformData = extern struct {
     channel_resolution: [4][4]f32 align(16) = std.mem.zeroes([4][4]f32),
     mouse: [4]f32 align(16) = .{ 0, 0, 0, 0 },
     date: [4]f32 align(16) = .{ 0, 0, 0, 0 },
-    sample_rate: f32 align(4) = 1,
+    sample_rate: f32 align(4) = 48000,
     audio_bands: [4]f32 align(16) = .{ 0, 0, 0, 0 },
     audio_state: [4]f32 align(16) = .{ 0, 0, 0, 0 },
     audio_visualizer: [4]f32 align(16) = .{ 0, 0, 0, 0 },
@@ -388,6 +388,10 @@ pub const Shader = struct {
         if (self.channels) |*resources| resources.deinit();
         self.uniforms.deinit();
         self.program.delete();
+    }
+
+    pub fn updateAudioTexture(self: *Shader, image: *const audio.TextureSnapshot) void {
+        if (self.channels) |*resources| resources.updateAudio(image, &self.uniforms.data.channel_time);
     }
 
     /// Render the shader to the currently bound framebuffer.

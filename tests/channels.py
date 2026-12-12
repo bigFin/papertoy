@@ -14,6 +14,20 @@ def check(d):
     shader = d.root / 'channels.glsl'
     shader.write_text("""
 void mainImage(out vec4 c, in vec2 p) {
+    bool ok = iSampleRate == 48000. && iChannelTime[0] == 0. && iChannelTime[3] == 0.
+        && iChannelResolution[0] == vec3(512,2,1) && iChannelResolution[3] == vec3(512,2,1)
+        && textureSize(iChannel0, 0) == ivec2(512,2) && textureSize(iChannel3, 9) == ivec2(1)
+        && texelFetch(iChannel0, ivec2(int(p.x)%512,int(p.y)%2), 0) == vec4(0,0,0,1)
+        && textureLod(iChannel3,vec2(.5),9.) == vec4(0,0,0,1);
+    c = ok ? vec4(0,1,0,1) : vec4(1,0,0,1);
+}
+""")
+    with d.app('audio-off', '--channel', '0=audio', '--channel', '3=audio,filter=mipmap', shader):
+        for output in (TARGET, PEER):
+            pixels(d, 'audio-off' + output, output, (0, 255, 0))
+
+    shader.write_text("""
+void mainImage(out vec4 c, in vec2 p) {
     vec4 a = texture2D(iChannel0, vec2(0.5 / 256.0));
     vec4 b = texture(iChannel1, vec2(-1.0));
     vec4 black = texture(iChannel2, vec2(0.5));

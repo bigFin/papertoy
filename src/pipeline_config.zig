@@ -217,6 +217,12 @@ pub const FileConfig = struct {
     time_modulation: shader.TimeModulation = .{},
     visual_modulation: shader.VisualModulation = .{},
 
+    pub fn captureEnabled(self: *const FileConfig, no_audio: bool, overlay: bool) bool {
+        if (no_audio) return false;
+        if (channel.hasAudio(self.channels)) return self.audio_enabled;
+        return self.audio_enabled or self.time_modulation.enabled or self.visual_modulation.enabled or overlay;
+    }
+
     pub fn activePostprocessPasses(self: *const FileConfig) []const PostProcessConfig {
         return self.postprocess_passes[0..self.post_count];
     }
@@ -443,6 +449,25 @@ test "loadFileConfig rejects invalid pass combinations" {
     const postprocess_with_effect_and_path = try testingTmpPath(allocator, &tmp, "postprocess-with-effect-and-path.toml");
     defer allocator.free(postprocess_with_effect_and_path);
     try std.testing.expectError(error.InvalidPipelineSyntax, loadFileConfig(allocator, postprocess_with_effect_and_path));
+}
+
+test "pipeline audio textures require explicit permission even with modulation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(a, &tmp, "p.toml");
+    defer a.free(path);
+    try tmp.dir.writeFile(.{ .sub_path = "p.toml", .data = "[[passes]]\npath=\"a\"\nchannels=[\"0=audio\"]" });
+    var cfg = try loadFileConfig(a, path);
+    defer cfg.deinit(a);
+    try std.testing.expect(channel.hasAudio(cfg.channels));
+    try std.testing.expectEqual(channel.Wrap.clamp, cfg.channels[0].wrap);
+    try std.testing.expectEqual(channel.Filter.linear, cfg.channels[0].filter);
+    cfg.time_modulation.enabled = true;
+    try std.testing.expect(!cfg.captureEnabled(false, true));
+    cfg.audio_enabled = true;
+    try std.testing.expect(cfg.captureEnabled(false, false));
+    try std.testing.expect(!cfg.captureEnabled(true, true));
 }
 
 test "base channels accept inline and multiline arrays with quoted options" {

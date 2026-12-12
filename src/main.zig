@@ -1286,7 +1286,8 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         (modulation and !opts.@"audio-reactive" and !opts.@"no-audio"))) return error.InvalidManagedAudio;
 
     var result = CliAudio{
-        .capture = !opts.@"no-audio" and (input == .demo or opts.@"audio-reactive" or modulation or opts.@"audio-overlay"),
+        .capture = !opts.@"no-audio" and (opts.@"audio-reactive" or
+            (!channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
         .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
         .visual = .{
             .enabled = opts.@"audio-visual-reactive",
@@ -1320,6 +1321,20 @@ fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
     defer parsed.deinit();
     try validateChannels(parsed.options, managed_mode);
     return resolveCliAudio(parsed.options, .{ .shader = "test.glsl" }, managed_mode);
+}
+
+test "audio channels require explicit capture permission" {
+    defer cli_channels = channels.empty;
+    const args = [_][:0]const u8{ "--channel", "0=audio" };
+    try std.testing.expect(!(try testCliAudio(&args, false)).capture);
+    cli_channels = channels.empty;
+    try std.testing.expect((try testCliAudio(&(.{"--audio-reactive"} ++ args), false)).capture);
+    cli_channels = channels.empty;
+    try std.testing.expect(!(try testCliAudio(&(.{ "--no-audio", "--audio-reactive" } ++ args), false)).capture);
+    cli_channels = channels.empty;
+    try std.testing.expect(!(try testCliAudio(&(args ++ .{ "--audio-overlay", "--audio-time-reactive" }), false)).capture);
+    cli_channels = channels.empty;
+    try std.testing.expectError(error.ManagedChannels, testCliAudio(&args, true));
 }
 
 test "CLI channels collect distinct slots and require standalone shaders" {
@@ -1729,7 +1744,8 @@ pub fn printUsage() !void {
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
         \\  --pipeline <file> Use a TOML pipeline file instead of a direct shader path
         \\  --channel <spec>  Repeat for slots 0..3: 0=noise-rgba-256[,filter=linear,wrap=repeat,vflip=false]
-        \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64 (standalone shaders only)
+        \\                    Sources: noise-rgba-256, noise-gray-256, noise-rgba-64, audio (standalone only)
+        \\                    Audio defaults to clamp and requires --audio-reactive for capture
         \\  --output <config>  Configure individual outputs. Can be specified multiple times.
         \\                     Format: "id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]"
         \\                     Compatibility shorthand: --output <name>
@@ -2057,7 +2073,7 @@ const Paper = struct {
         return self.frame_pacing.due(now_ns, smallest_sleep, &self.render_frame, !self.presented, self.overlayClaimed());
     }
 
-    fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, show_overlay: bool) !void {
+    fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
         try self.surface.makeCurrent();
         if (try self.surface.handleConfiguration()) {
             try self.pipeline.resize(.{ .width = self.surface.width, .height = self.surface.height });
@@ -2067,7 +2083,7 @@ const Paper = struct {
         if (self.frame_pacing.target_frame_interval_ns == null and self.surface.output.ready)
             self.pipeline.base_pass.frame_rate = self.surface.output.refresh_rate;
         self.global_attributes.bind();
-        try self.pipeline.render(snapshot);
+        try self.pipeline.render(snapshot, image);
         if (show_overlay) {
             overlay.renderAudioOverlay(snapshot, .{ .width = self.surface.width, .height = self.surface.height }, self.pipeline.gain);
         }
@@ -2205,7 +2221,7 @@ const ManagedSet = struct {
             self.trial = .{ .id = req.id, .source = try self.allocator.dupe(u8, req.source) };
             for (papers) |p| {
                 p.exchange();
-                try p.drawFrame(snapshot, false);
+                try p.drawFrame(snapshot, &.{}, false);
             }
             return .swapped;
         }
@@ -2214,7 +2230,7 @@ const ManagedSet = struct {
         if (req.op == .finalize) return .finalized;
         for (papers) |p| {
             p.exchange();
-            try p.drawFrame(snapshot, false);
+            try p.drawFrame(snapshot, &.{}, false);
         }
         return .rolled_back;
     }
@@ -2555,9 +2571,11 @@ pub fn main() !u8 {
     else
         .sink;
 
+    const slots = if (pipeline_file_config) |config| config.channels else cli_channels;
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
+        .texture_requested = channels.hasAudio(slots),
         .enabled = if (pipeline_file_config) |config|
-            !options.options.@"no-audio" and (config.audio_enabled or config.time_modulation.enabled or config.visual_modulation.enabled or options.options.@"audio-overlay")
+            config.captureEnabled(options.options.@"no-audio", options.options.@"audio-overlay")
         else
             audio.capture,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
@@ -2628,7 +2646,7 @@ pub fn main() !u8 {
         }
     }
     var settings = WallpaperSettings{
-        .channels = if (pipeline_file_config) |config| config.channels else cli_channels,
+        .channels = slots,
         .opacity = opacity,
         .gain = @as(f32, @floatFromInt(brightness)) / 100.0,
         .source = shader_source,
@@ -2712,7 +2730,7 @@ pub fn main() !u8 {
             }
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
                 const first = !paper.presented;
-                paper.drawFrame(audio_snapshot, options.options.@"audio-overlay") catch |err| {
+                paper.drawFrame(audio_snapshot, &audio_analyzer.image, options.options.@"audio-overlay") catch |err| {
                     if (is_managed) {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput();
                         if (paper.surface.output.removed) {

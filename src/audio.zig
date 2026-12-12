@@ -1,4 +1,6 @@
 const std = @import("std");
+const texture = @import("audio_texture.zig");
+pub const TextureSnapshot = texture.TextureSnapshot;
 
 const Allocator = std.mem.Allocator;
 
@@ -95,6 +97,7 @@ test "time and visual response scale independently and stay calm in silence" {
 
 pub const Config = struct {
     enabled: bool = false,
+    texture_requested: bool = false,
     target: ?[]const u8 = null,
     capture_mode: CaptureMode = .sink,
 };
@@ -130,11 +133,21 @@ const failure_retry_interval_ns = 10 * std.time.ns_per_s;
 
 const SharedState = struct {
     mutex: std.Thread.Mutex = .{},
+    texture_requested: bool = false,
+    image: TextureSnapshot = .{},
     snapshot: Snapshot = .{},
     terminated: bool = false,
     stop_reader: std.Thread.ResetEvent = .{},
     target: ?[]u8 = null,
     target_changed: bool = false,
+
+    fn publishImage(self: *SharedState, image: *const TextureSnapshot) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const generation = self.image.generation +% 1;
+        self.image = image.*;
+        self.image.generation = generation;
+    }
 };
 
 const CaptureBackend = struct {
@@ -263,7 +276,8 @@ const AnalyzerState = struct {
     impact_smooth: f32 = 0,
     brightness_smooth: f32 = 0,
 
-    fn update(self: *AnalyzerState, shared: *SharedState, bytes: []const u8) void {
+    // Specialize for null or *texture.Analyzer outside the sample loop.
+    fn update(self: *AnalyzerState, shared: *SharedState, bytes: []const u8, fft: anytype) void {
         const frame_size = 4; // stereo s16le
         const usable_len = bytes.len - (bytes.len % frame_size);
         if (usable_len == 0) return;
@@ -279,6 +293,10 @@ const AnalyzerState = struct {
             const left = sampleToFloat(bytes[i], bytes[i + 1]);
             const right = sampleToFloat(bytes[i + 2], bytes[i + 3]);
             const mono = 0.5 * (left + right);
+            if (@TypeOf(fft) != @TypeOf(null) and fft.push(mono)) {
+                const image = fft.analyze();
+                shared.publishImage(&image);
+            }
 
             self.low_lp += 0.025 * (mono - self.low_lp);
             self.mid_lp += 0.18 * (mono - self.mid_lp);
@@ -365,7 +383,7 @@ const AnalyzerState = struct {
 
 fn snapshotFromAnalyzer(analyzer: *AnalyzerState, bytes: []const u8) Snapshot {
     var shared: SharedState = .{};
-    analyzer.update(&shared, bytes);
+    analyzer.update(&shared, bytes, null);
     shared.mutex.lock();
     defer shared.mutex.unlock();
     return shared.snapshot;
@@ -475,6 +493,7 @@ pub const AudioAnalyzer = struct {
     capture_mode: CaptureMode = .sink,
     active_target: ?[]u8 = null,
     latest: Snapshot = .{},
+    image: TextureSnapshot = .{},
 
     pub fn init(allocator: Allocator, config: Config) AudioAnalyzer {
         var self = AudioAnalyzer{ .capture_mode = config.capture_mode };
@@ -483,6 +502,7 @@ pub const AudioAnalyzer = struct {
         owner.* = .{
             .allocator = allocator,
             .requested_target = config.target,
+            .shared = .{ .texture_requested = config.texture_requested },
             .capture_mode = config.capture_mode,
         };
         owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
@@ -510,6 +530,8 @@ pub const AudioAnalyzer = struct {
         if (!shared.mutex.tryLock()) return;
         defer shared.mutex.unlock();
         self.latest = shared.snapshot;
+        if (shared.texture_requested and self.image.generation != shared.image.generation)
+            self.image = shared.image;
         // Hand the previous debug string back for off-thread disposal.
         if (shared.target_changed) {
             std.mem.swap(?[]u8, &self.active_target, &shared.target);
@@ -752,18 +774,31 @@ const Supervisor = struct {
         defer {
             shared.mutex.lock();
             shared.snapshot = .{};
+            if (shared.texture_requested) shared.image.clear();
             shared.terminated = true;
             shared.mutex.unlock();
         }
 
         var analyzer: AnalyzerState = .{};
+        var fft: texture.Analyzer = undefined;
+        var idle: std.time.Timer = undefined;
+        if (shared.texture_requested) {
+            fft = .{};
+            idle = std.time.Timer.start() catch return;
+        }
         var buffer: [4096]u8 = undefined;
         var framed_buffer: [4099]u8 = undefined;
         var carry: [3]u8 = undefined;
         var carry_len: usize = 0;
 
         while (!shared.stop_reader.isSet()) {
-            if (!(Tool.readable(stdout.handle) catch return)) continue;
+            const ready = Tool.readable(stdout.handle) catch return;
+            if (shared.texture_requested and fft.expire(idle.read())) {
+                shared.mutex.lock();
+                shared.image.clear();
+                shared.mutex.unlock();
+            }
+            if (!ready) continue;
             const bytes_read = stdout.read(&buffer) catch |err| {
                 audioLog("warning: audio capture stream closed: {}", .{err});
                 return;
@@ -781,7 +816,12 @@ const Supervisor = struct {
             if (carry_len != 0) {
                 @memcpy(carry[0..carry_len], input[input.len - carry_len ..]);
             }
-            analyzer.update(shared, input[0 .. input.len - carry_len]);
+            const frames = input[0 .. input.len - carry_len];
+            if (frames.len == 0) continue;
+            if (shared.texture_requested) {
+                idle.reset();
+                analyzer.update(shared, frames, &fft);
+            } else analyzer.update(shared, frames, null);
         }
     }
 };
@@ -814,11 +854,46 @@ test "audio backend error messages name missing commands" {
 }
 
 test "disabled audio never launches a supervisor" {
-    var audio = AudioAnalyzer.init(std.testing.allocator, .{});
+    var audio = AudioAnalyzer.init(std.testing.allocator, .{ .texture_requested = true });
     defer audio.deinit();
     audio.update();
     try std.testing.expect(audio.supervisor == null);
     try std.testing.expectEqual(Snapshot{}, audio.snapshot());
+    try std.testing.expectEqualDeep(TextureSnapshot{}, audio.image);
+}
+
+test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
+    const pipe = try std.posix.pipe();
+    defer std.posix.close(pipe[0]);
+    var owner = Supervisor{ .allocator = std.testing.allocator, .shared = .{ .texture_requested = true } };
+    var audio = AudioAnalyzer{ .supervisor = &owner };
+    var closed = false;
+    defer if (!closed) std.posix.close(pipe[1]);
+    const reader = try std.Thread.spawn(.{}, Supervisor.captureMain, .{ &owner.shared, std.fs.File{ .handle = pipe[0] } });
+    defer {
+        owner.shared.stop_reader.set();
+        reader.join();
+    }
+    const pcm = [_]u8{0} ** 4096;
+    for ([_]u64{ 2, 3, 5, 6 }) |generation| {
+        if (generation == 2 or generation == 5) {
+            try std.testing.expectEqual(pcm.len, try std.posix.write(pipe[1], &pcm));
+        } else if (generation == 6) {
+            std.posix.close(pipe[1]);
+            closed = true;
+        }
+        var timer = try std.time.Timer.start();
+        while (audio.image.generation < generation and timer.read() < 2 * std.time.ns_per_s) {
+            std.Thread.sleep(std.time.ns_per_ms);
+            audio.update();
+        }
+        try std.testing.expectEqual(generation, audio.image.generation);
+        if (generation == 2 or generation == 5) {
+            try std.testing.expect(audio.image.available);
+            try std.testing.expectEqual(1024, audio.image.capture_frames);
+            try std.testing.expectEqual(128, audio.image.pixels[512]);
+        } else try std.testing.expectEqualDeep(TextureSnapshot{ .generation = generation }, audio.image);
+    }
 }
 
 test "blocked discovery never stalls a frame and deinit kills and reaps the tool" {

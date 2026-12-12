@@ -35,8 +35,11 @@ def require(condition, message):
 
 def device(d, name, cls, priority=100):
     factory = 'support.null-audio-sink' if cls == 'Sink' else 'audiotestsrc'
+    # Give the synthetic source a full FFT window per graph cycle. Without
+    # a latency hint it can exhaust SPA buffers before the recorder reads.
+    latency = 'node.latency = 1024/48000' if cls == 'Source' else ''
     d.run('pw-cli', 'create-node', 'adapter', f'{{ factory.name = {factory} node.name = {name} '
-          f'media.class = Audio/{cls} priority.session = {priority} audio.position = [ FL FR ] object.linger = true }}')
+          f'media.class = Audio/{cls} priority.session = {priority} {latency} audio.position = [ FL FR ] object.linger = true }}')
 
 
 def devices(d):
@@ -167,6 +170,67 @@ def all_displays_audio(d, shader):
         print(f'PASS All Displays: two layers, renderer {proc.pid}, one recorder PID/serial {old} across Apply and Finalize', flush=True)
 
 
+def audio_channels(d):
+    shader = d.root / 'audio.glsl'
+    shader.write_text("""
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(1,0,0,1);
+    if (iSampleRate != 48000. || iChannelResolution[0] != vec3(512,2,1)
+        || textureSize(iChannel0,0) != ivec2(512,2)) return;
+    const int fftRow = 0;
+    const bool dual = false;
+    if (dual && (iChannelResolution[1] != vec3(512,2,1) || iChannelTime[1] != iChannelTime[0]
+                 || textureSize(iChannel1,9) != ivec2(1))) return;
+    float peak = 0., low = 1., high = 0., sum = 0.;
+    for (int i=0; i<512; i++) {
+        float fft = texelFetch(iChannel0,ivec2(i,fftRow),0).r;
+        float pcm = texelFetch(iChannel0,ivec2(i,1-fftRow),0).r;
+        if (dual && (fft != texelFetch(iChannel1,ivec2(i,1),0).r
+                  || pcm != texelFetch(iChannel1,ivec2(i,0),0).r)) return;
+        peak = max(peak, fft);
+        low = min(low, pcm);
+        high = max(high, pcm);
+        sum += pcm;
+    }
+    if (peak == 0. && high == 0. && iChannelTime[0] == 0.
+        && (!dual || textureLod(iChannel1,vec2(.5),9.).r == 0.)) c = vec4(0,0,1,1);
+    if (peak > .7 && low < .49 && high > .51 && abs(sum/512.-.5) < .1
+        && iChannelTime[0] > .05 && (fftRow == 0 || textureLod(iChannel0,vec2(.5),9.).r > .1)
+        && (!dual || textureLod(iChannel1,vec2(.5),9.).r > .1))
+        c = vec4(0,1,0,1);
+}
+""")
+    channel = ['--channel', '0=audio', shader]
+    pipeline = d.root / 'channels.toml'
+    base = f'[[passes]]\npath="{shader}"\nchannels=["0=audio,vflip=true,filter=mipmap"]\n'
+    pipeline.write_text(base)
+    def pixel(label, rgb):
+        until(label, lambda: S['center'](d, 'HEADLESS-1') == rgb)
+    for label, args in [('channel-only', channel),
+                        ('channel-denied', ['--no-audio', '--audio-reactive', *channel]),
+                        ('channel-pipeline', ['--pipeline', pipeline])]:
+        with watch(d, label, silent=True), renderer(d, label, args):
+            pixel(label, (0, 0, 255))
+
+    endpoint = MIC + ':capture'
+    original = shader.read_text()
+    shader.write_text(original.replace('dual = false', 'dual = true'))
+    with watch(d, 'channel-live', [endpoint]), renderer(d, 'channel-live', [
+            '--audio-reactive', '--audio-target', MIC, '--audio-capture', 'source',
+            '--channel', '1=audio,vflip=true,filter=mipmap', *channel]):
+        linked(d, endpoint)
+        pixel('matching normal and flipped FFT and waveform', (0, 255, 0))
+        d.run('pw-cli', 'destroy', str(devices(d)[MIC][0]))
+        pixel('cleared after disconnect', (0, 0, 255))
+    device(d, MIC, 'Source', 900)
+    until('synthetic source restored', lambda: default_is(d, 'Source', MIC))
+    shader.write_text(original.replace('fftRow = 0', 'fftRow = 1'))
+    pipeline.write_text(base + f'[audio]\nenabled=true\ncapture=source\ntarget="{MIC}"\n')
+    with watch(d, 'channel-flipped', [endpoint]), renderer(d, 'channel-flipped', ['--pipeline', pipeline]):
+        linked(d, endpoint)
+        pixel('flipped waveform and FFT', (0, 255, 0))
+
+
 def run(d):
     shader = d.root / 'quiet.glsl'
     shader.write_text('void mainImage(out vec4 c, in vec2 uv) { c=vec4(1,0,1,1); }\n')
@@ -178,6 +242,7 @@ def run(d):
     play = ['--audio-reactive']
     with contextlib.ExitStack() as app, contextlib.ExitStack() as audio:
         endpoints = private_audio(d, audio)
+        audio_channels(d)
         def quiet(label, args, **opts):
             with watch(d, label, silent=True), renderer(d, label, args, **opts):
                 time.sleep(.5)
