@@ -8,3 +8,6 @@ tmp/
 
 # Nix result symlink
 /result
+
+__pycache__/
+*.pyc
