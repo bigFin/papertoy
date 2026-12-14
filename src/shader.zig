@@ -88,15 +88,88 @@ const BUFFER_POSTAMBLE =
     \\}
 ;
 
-test "plain sources retain the 48 line prefix and feedback is passed through" {
+test "plain sources use a stable preamble line count and feedback is passed through" {
     try std.testing.expectEqual(48, std.mem.count(u8, SHADERTOY_PREAMBLE, "\n"));
     try std.testing.expect(std.mem.endsWith(u8, SHADERTOY_PREAMBLE, "\n"));
     try std.testing.expect(std.mem.indexOf(u8, BUFFER_POSTAMBLE, "_fragColor = color;") != null);
 }
+
+test "preamble provides directional sampler2D overloads with optional bias" {
+    try std.testing.expect(std.mem.indexOf(u8, SHADERTOY_PREAMBLE, "#define texture ") == null);
+    for ([_][]const u8{ "vec4 texture(sampler2D s, vec3 dir)", "vec4 texture(sampler2D s, vec3 dir, float bias)", "papertoySample(s, papertoyDirToEquirect(dir), bias)" }) |helper| {
+        try std.testing.expect(std.mem.indexOf(u8, SHADERTOY_PREAMBLE, helper) != null);
+    }
+}
+
+/// Return null if the input can be used as-is. CRLF is one logical line;
+/// lone CR is also one. No Unicode replacement adds or removes a line.
+pub fn normalizeSource(allocator: Allocator, source: []const u8) !?[]u8 {
+    const start = std.mem.indexOfAny(u8, source, "\r\xef\xc2\xe2") orelse return null;
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(allocator);
+    var i = start;
+    while (i < source.len) {
+        const tail = source[i..];
+        const len: usize = if (tail[0] == '\r')
+            if (tail.len > 1 and tail[1] == '\n') 2 else 1
+        else if (std.mem.startsWith(u8, tail, "\xc2\xa0"))
+            2
+        else if (std.mem.startsWith(u8, tail, "\xef\xbb\xbf") or
+            (tail.len >= 3 and tail[0] == 0xe2 and tail[1] == 0x80 and tail[2] >= 0x8b and tail[2] <= 0x8d))
+            3
+        else
+            0;
+        if (len == 0) {
+            if (output.capacity != 0) output.appendAssumeCapacity(tail[0]);
+            i += 1;
+            continue;
+        }
+        if (output.capacity == 0) {
+            try output.ensureTotalCapacityPrecise(allocator, source.len);
+            output.appendSliceAssumeCapacity(source[0..i]);
+        }
+        if (tail[0] == '\r') output.appendAssumeCapacity('\n');
+        if (tail[0] == 0xc2) output.appendAssumeCapacity(' ');
+        i += len;
+    }
+    return if (output.capacity == 0) null else try output.toOwnedSlice(allocator);
+}
+
+test "source normalization preserves exact logical lines and unrelated UTF-8" {
+    const original = "\xef\xbb\xbf// café\r\nvoid\xc2\xa0main\u{200b}Im\u{200c}ag\u{200d}e()\r{\n}\r\n";
+    const clean = (try normalizeSource(std.testing.allocator, original)).?;
+    defer std.testing.allocator.free(clean);
+    try std.testing.expectEqualStrings("// café\nvoid mainImage()\n{\n}\n", clean);
+    try std.testing.expectEqual(4, std.mem.count(u8, clean, "\n"));
+    try std.testing.expectEqual(@as(?[]u8, null), try normalizeSource(std.testing.allocator, "// café, “quote”\n"));
+}
+
+fn missingMainImage(log: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "papertoyUserMainImage") == null) continue;
+        for ([_][]const u8{ "no function with name", "no matching", "undefined", "not declared", "unresolved", "no definition" }) |reason| {
+            if (std.ascii.indexOfIgnoreCase(line, reason) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn noteMissingMainImage(log: []const u8) void {
+    if (missingMainImage(log)) std.debug.print("Note: No mainImage(out vec4, in vec2) entry point found (this looks like a Common/helper shader file).\n", .{});
+}
+
+test "missing mainImage detection distinguishes missing entry from unrelated errors" {
+    try std.testing.expect(missingMainImage("0:91(2): error: no function with name 'papertoyUserMainImage'"));
+    try std.testing.expect(missingMainImage("error: unresolved reference to function `papertoyUserMainImage'"));
+    try std.testing.expect(!missingMainImage("error: 'samplingHelper' undefined\n0:1: papertoyUserMainImage"));
+}
+
 const SHADERTOY_POSTAMBLE =
     \\#undef mainImage
     \\
-    \\vec3 papertoyApplyAudioVisuals(vec3 color, vec2 fragCoord) {
+    \\vec3 papertoyApplyAudioVisuals(vec4 sampleColor, vec2 fragCoord) {
+    \\    vec3 color = sampleColor.rgb;
     \\    vec2 centered = (fragCoord - (iResolution.xy * 0.5)) / max(iResolution.y, 1.0);
     \\    float pulse = iAudioVisualPulse;
     \\    float warp = iAudioVisualWarp;
@@ -127,7 +200,8 @@ const SHADERTOY_POSTAMBLE =
     \\        color = mix(vec3(luma * 0.9), color, 1.0 + glow * 0.65 + energy * 0.45);
     \\        color = ((color - 0.5) * (1.0 + energy * 0.95)) + 0.5;
     \\    }
-    \\    return max(color, vec3(0.0));
+    \\    // Gate every audio-induced color change, including contrast and flash offsets.
+    \\    return max(mix(sampleColor.rgb, color, clamp(sampleColor.a, 0.0, 1.0)), vec3(0.0));
     \\}
     \\
     \\vec2 papertoyWarpAudioCoords(vec2 fragCoord) {
@@ -156,13 +230,17 @@ const SHADERTOY_POSTAMBLE =
     \\}
     \\
     \\uniform float uPapertoyOpacity;
+    \\uniform bool uPapertoyPremultiply;
     \\
     \\void main() {
     \\    vec2 papertoyFragCoord = papertoyWarpAudioCoords(gl_FragCoord.xy);
     \\    vec4 papertoyColor = vec4(0.0);
     \\    papertoyUserMainImage(papertoyColor, papertoyFragCoord);
-    \\    papertoyColor.rgb = papertoyApplyAudioVisuals(papertoyColor.rgb, gl_FragCoord.xy);
-    \\    _fragColor = vec4(papertoyColor.rgb, clamp(papertoyColor.a * uPapertoyOpacity, 0.0, 1.0));
+    \\    papertoyColor.rgb = papertoyApplyAudioVisuals(papertoyColor, gl_FragCoord.xy);
+    \\    float op = clamp(uPapertoyOpacity, 0.0, 1.0);
+    \\    float alpha = clamp(papertoyColor.a * op, 0.0, 1.0);
+    \\    vec3 rgb = uPapertoyPremultiply ? papertoyColor.rgb * op : papertoyColor.rgb;
+    \\    _fragColor = vec4(rgb, alpha);
     \\}
 ;
 
@@ -300,6 +378,7 @@ pub const Shader = struct {
     opacity: f32,
     /// The uniform location for the configured surface opacity.
     opacity_uniform: ?u32,
+    premultiply_uniform: ?u32,
     /// The current frame number. Increments by one each time the shader is rendered.
     frame: u32 = 0,
     /// The first time the shader was rendered.
@@ -324,7 +403,11 @@ pub const Shader = struct {
     /// Link the same stages without creating render buffers or drawing. Only the
     /// validator requests logical source numbers; existing wallpapers keep their
     /// historical __LINE__/__FILE__ values.
-    pub fn buildProgram(source: []const u8, common_source: ?[]const u8, comptime role: PassRole, comptime mode: enum { render, validate, mapped_diagnostic }, label: ?[]const u8) error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink }!gl.Program {
+    pub fn buildProgram(allocator: Allocator, source: []const u8, common_source: ?[]const u8, comptime role: PassRole, comptime mode: enum { render, validate, mapped_diagnostic }, label: ?[]const u8) (Allocator.Error || error{ VertexFailedToCompile, ShaderFailedToCompile, ProgramFailedToLink })!gl.Program {
+        const clean_source = try normalizeSource(allocator, source);
+        defer if (clean_source) |bytes| allocator.free(bytes);
+        const clean_common = if (common_source) |common| try normalizeSource(allocator, common) else null;
+        defer if (clean_common) |bytes| allocator.free(bytes);
         var log: [8192]u8 = undefined;
         var used: i32 = 0;
         const vert = gl.Shader.create(.vertex);
@@ -347,9 +430,9 @@ pub const Shader = struct {
             const postamble = if (role == .image) SHADERTOY_POSTAMBLE else BUFFER_POSTAMBLE;
             const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ postamble else "\n" ++ postamble;
             if (common_source) |common|
-                frag.source(5, &.{ prefix[0..], common, "\n", source, suffix[0..] })
+                frag.source(5, &.{ prefix[0..], clean_common orelse common, "\n", clean_source orelse source, suffix[0..] })
             else
-                frag.source(3, &.{ prefix[0..], source, suffix[0..] });
+                frag.source(3, &.{ prefix[0..], clean_source orelse source, suffix[0..] });
             frag.compile();
 
             const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
@@ -357,6 +440,7 @@ pub const Shader = struct {
                 if (label) |name| std.debug.print("[{s}] ", .{name});
                 gl.binding.getShaderInfoLog(@intFromEnum(frag), log.len, &used, &log);
                 std.log.err(if (mode == .render) "failed to compile shader!\nThis might mean the shader is broken, or that it uses features of GLSL\nthat are beyond 3.30 core.\n\nShader log:\n{s}" else "fragment compile: {s}", .{log[0..@intCast(used)]});
+                if (mode != .mapped_diagnostic) noteMissingMainImage(log[0..@intCast(used)]);
                 return error.ShaderFailedToCompile;
             }
         }
@@ -372,6 +456,7 @@ pub const Shader = struct {
             if (label) |name| std.debug.print("[{s}] ", .{name});
             gl.binding.getProgramInfoLog(@intFromEnum(program), log.len, &used, &log);
             std.log.err(if (mode == .render) "failed to link shader program!\n\nProgram log:\n{s}" else "program link: {s}", .{log[0..@intCast(used)]});
+            if (mode != .mapped_diagnostic) noteMissingMainImage(log[0..@intCast(used)]);
             return error.ProgramFailedToLink;
         }
         return program;
@@ -379,7 +464,7 @@ pub const Shader = struct {
 
     /// Create the shader program with the given source code and parameters.
     pub fn create(allocator: Allocator, source: []const u8, resolution: Resolution, frame_rate: u32, opacity: f32, time_modulation: TimeModulation, visual_modulation: VisualModulation, slots: channel.Channels, common_source: ?[]const u8, comptime role: PassRole) Error!*Shader {
-        const program = buildProgram(source, common_source, role, .render, null) catch |err| switch (err) {
+        const program = buildProgram(allocator, source, common_source, role, .render, null) catch |err| switch (err) {
             error.VertexFailedToCompile => return error.ShaderFailedToCompile,
             else => |e| return e,
         };
@@ -397,6 +482,7 @@ pub const Shader = struct {
             .frame_rate = frame_rate,
             .opacity = opacity,
             .opacity_uniform = program.uniformLocation("uPapertoyOpacity"),
+            .premultiply_uniform = program.uniformLocation("uPapertoyPremultiply"),
             .time_modulation = time_modulation,
             .visual_modulation = visual_modulation,
         };
@@ -463,6 +549,10 @@ pub const Shader = struct {
     }
 
     pub fn renderFrame(self: *Shader, state: *const FrameState) void {
+        self.renderFrameWithOutput(state, self.opacity, false);
+    }
+
+    pub fn renderFrameWithOutput(self: *Shader, state: *const FrameState, opacity: f32, premultiply: bool) void {
         if (state.audio_texture) |texture| self.updateAudioTexture(texture);
         const data = &self.uniforms.data;
         data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 0 };
@@ -470,7 +560,7 @@ pub const Shader = struct {
         data.frame = @intCast(state.frame);
         data.time = state.time;
         data.time_delta = state.time_delta;
-        self.draw(state.audio_uniforms);
+        self.draw(state.audio_uniforms, opacity, premultiply);
     }
 
     pub fn bindBuffer(self: *Shader, slot: usize, texture: gl.Texture, size: Resolution, time: f32) void {
@@ -485,12 +575,13 @@ pub const Shader = struct {
         self.uniforms.data.time = time;
         self.uniforms.data.time_delta = 0;
         self.uniforms.data.frame = 0;
-        self.draw(AudioUniformPayload.fromSnapshot(.{}));
+        self.draw(AudioUniformPayload.fromSnapshot(.{}), self.opacity, false);
     }
 
-    fn draw(self: *Shader, audio_uniforms: AudioUniformPayload) void {
+    fn draw(self: *Shader, audio_uniforms: AudioUniformPayload, opacity: f32, premultiply: bool) void {
         self.program.use();
-        gl.uniform1f(self.opacity_uniform, self.opacity);
+        gl.uniform1f(self.opacity_uniform, opacity);
+        gl.uniform1i(self.premultiply_uniform, @intFromBool(premultiply));
         const visual_uniforms = AudioVisualUniforms.fromPayload(audio_uniforms, self.visual_modulation);
         self.uniforms.data.audio_bands = audio_uniforms.bands;
         self.uniforms.data.audio_state = audio_uniforms.state;

@@ -131,14 +131,15 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
-- `--audio-reactive --audio-recipe soft-glow` adds a glow pass to a plain shader. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive (default `0.70`).
+- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash` or `shock-ring`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
+- `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe` or `heat`. It requires `--audio-visual-reactive` and cannot be used with `--no-audio`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Draw a compact live audio analyzer overlay on the wallpaper.
 
 Strengths reject a minus sign, even on zero, and never turn on capture or effects by themselves. Managed rendering
 supports these same strengths. Managed `--audio-reactive` monitors only playback
 unless you explicitly add `--audio-capture source` or `--audio-capture both`.
-Managed mode rejects `--audio-capture` without `--audio-reactive` and never
+Managed mode requires `--audio-reactive` for capture, including with visual modulation, and never
 accepts `--audio-target`. `--no-audio` always prevents capture.
 
 Without `--output`, Papertoy follows all outputs: a newly connected monitor
@@ -202,8 +203,8 @@ requested orientation on each output. `iSampleRate`
 is 48000 and `iChannelTime[i]` is captured seconds for live audio, zero otherwise.
 
 **An audio channel never authorizes recording.** With an audio channel configured,
-use `--audio-reactive` or set `[audio] enabled = true` in the pipeline. Modulation
-and overlay switches alone do not suffice. `--no-audio` always wins. Without
+use `--audio-reactive` or set `[audio] enabled = true` in the pipeline.
+`--no-audio` always wins. Without
 permission, or when capture disconnects or stalls, both rows are zero. Live
 silence has a [waveform near 0.5](docs/audio-reactive-feature.md#shadertoy-audio-textures).
 

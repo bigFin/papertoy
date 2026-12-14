@@ -22,6 +22,7 @@ void main() {
     vec3 color = src.rgb;
     float vignette = 1.0 - smoothstep(0.35, 0.82, radius);
     color = mix(color * (0.92 + vignette * 0.08), color, 0.55 + brightness * 0.18);
-    color += vec3(0.03, 0.02, 0.01) * energy * vignette * uStrength;
+    float vis = max(clamp(src.a, 0.0, 1.0), clamp(max(src.r, max(src.g, src.b)), 0.0, 1.0));
+    color += vec3(0.03, 0.02, 0.01) * energy * vignette * uStrength * vis;
     fragColor = vec4(max(color, vec3(0.0)), src.a);
 }

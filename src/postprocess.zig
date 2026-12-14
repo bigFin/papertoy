@@ -172,8 +172,16 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\uniform vec4 uAudioVisualizer;
     \\uniform float uTime;
     \\uniform int uEffect;
+    \\uniform float uPapertoyOutputOpacity;
     \\
-    \\vec3 applyPulseZoom(vec2 uv) {
+    \\vec4 sampleInput(vec2 uv) {
+    \\    return texture(uInputTexture, clamp(uv, 0.0, 1.0));
+    \\}
+    \\vec4 gradeWithCoverage(vec4 sampleColor, vec3 graded) {
+    \\    float vis = max(clamp(sampleColor.a, 0.0, 1.0), clamp(max(sampleColor.r, max(sampleColor.g, sampleColor.b)), 0.0, 1.0));
+    \\    return vec4(max(mix(sampleColor.rgb, graded, vis), vec3(0.0)), clamp(sampleColor.a, 0.0, 1.0));
+    \\}
+    \\vec4 applyPulseZoom(vec2 uv) {
     \\    vec2 centered = uv - 0.5;
     \\    float impact = uAudioVisualizer.x;
     \\    float energy = uAudioVisualizer.y;
@@ -184,65 +192,69 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\        sin(uTime * 1.6 + centered.y * 11.0),
     \\        cos(uTime * 1.3 + centered.x * 11.0)
     \\    ) * (impact * 0.01);
-    \\    vec3 color = texture(uInputTexture, clamp(sampleUv + swirl, 0.0, 1.0)).rgb;
+    \\    vec4 sampleColor = sampleInput(sampleUv + swirl);
+    \\    vec3 color = sampleColor.rgb;
     \\    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
     \\    color = mix(vec3(luma), color, 1.0 + brightness * 0.18);
     \\    color = ((color - 0.5) * (1.0 + impact * 0.35 + energy * 0.16)) + 0.5;
     \\    color += vec3(0.05, 0.025, 0.01) * impact;
-    \\    return max(color, vec3(0.0));
+    \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
-    \\vec3 applyGlowGrade(vec2 uv) {
+    \\vec4 applyGlowGrade(vec2 uv) {
     \\    vec2 texel = 1.0 / max(uResolution, vec2(1.0));
     \\    float energy = uAudioVisualizer.y;
     \\    float brightness = uAudioVisualizer.w;
-    \\    vec3 color = texture(uInputTexture, uv).rgb;
-    \\    vec3 glow = texture(uInputTexture, clamp(uv + texel * vec2(2.0, 0.0), 0.0, 1.0)).rgb;
-    \\    glow += texture(uInputTexture, clamp(uv + texel * vec2(-2.0, 0.0), 0.0, 1.0)).rgb;
-    \\    glow += texture(uInputTexture, clamp(uv + texel * vec2(0.0, 2.0), 0.0, 1.0)).rgb;
-    \\    glow += texture(uInputTexture, clamp(uv + texel * vec2(0.0, -2.0), 0.0, 1.0)).rgb;
+    \\    vec4 sampleColor = sampleInput(uv);
+    \\    vec3 color = sampleColor.rgb;
+    \\    vec3 glow = sampleInput(uv + texel * vec2(2.0, 0.0)).rgb;
+    \\    glow += sampleInput(uv + texel * vec2(-2.0, 0.0)).rgb;
+    \\    glow += sampleInput(uv + texel * vec2(0.0, 2.0)).rgb;
+    \\    glow += sampleInput(uv + texel * vec2(0.0, -2.0)).rgb;
     \\    glow *= 0.25;
     \\    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
     \\    vec3 graded = mix(vec3(luma), color, 1.0 + brightness * 0.22);
     \\    graded = ((graded - 0.5) * (1.0 + energy * 0.16)) + 0.5;
     \\    graded += glow * (energy * 0.10 + brightness * 0.06);
-    \\    return max(graded, vec3(0.0));
+    \\    return gradeWithCoverage(sampleColor, graded);
     \\}
     \\
-    \\vec3 applyHeatShift(vec2 uv) {
+    \\vec4 applyHeatShift(vec2 uv) {
     \\    vec2 centered = uv - 0.5;
     \\    float bass = uAudioBands.y;
     \\    float impact = uAudioVisualizer.x;
     \\    float energy = uAudioVisualizer.y;
     \\    float wave = sin((centered.y * 18.0) + (uTime * 2.2)) * (bass * 0.002 + impact * 0.006);
     \\    vec2 offset = vec2(wave, 0.0);
-    \\    float red = texture(uInputTexture, clamp(uv + offset, 0.0, 1.0)).r;
-    \\    float green = texture(uInputTexture, uv).g;
-    \\    float blue = texture(uInputTexture, clamp(uv - offset, 0.0, 1.0)).b;
-    \\    vec3 color = vec3(red, green, blue);
+    \\    vec4 red = sampleInput(uv + offset);
+    \\    vec4 green = sampleInput(uv);
+    \\    vec4 blue = sampleInput(uv - offset);
+    \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
+    \\    vec3 color = sampleColor.rgb;
     \\    vec3 warmth = vec3(1.0 + impact * 0.08, 1.0 + energy * 0.03, 1.0 - bass * 0.035);
     \\    color *= warmth;
     \\    color += vec3(0.08, 0.025, -0.02) * impact;
-    \\    return max(color, vec3(0.0));
+    \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
-    \\vec3 applyImpactFlash(vec2 uv) {
+    \\vec4 applyImpactFlash(vec2 uv) {
     \\    vec2 centered = uv - 0.5;
     \\    float radius = length(centered);
     \\    float beat = uAudioState.x;
     \\    float impact = uAudioVisualizer.x;
     \\    float brightness = uAudioVisualizer.w;
-    \\    vec3 color = texture(uInputTexture, uv).rgb;
+    \\    vec4 sampleColor = sampleInput(uv);
+    \\    vec3 color = sampleColor.rgb;
     \\    float flash = clamp((impact * 0.75) + (beat * 0.55), 0.0, 1.5);
     \\    float ring = 1.0 - smoothstep(0.18, 0.46, abs(radius - (0.22 + flash * 0.10)));
     \\    float vignette = 1.0 - smoothstep(0.20, 0.82, radius);
     \\    color = mix(color, vec3(1.0, 0.92, 0.78), flash * (0.10 + ring * 0.20));
     \\    color += vec3(0.22, 0.12, 0.04) * flash * vignette;
     \\    color = ((color - 0.5) * (1.0 + flash * 0.22 + brightness * 0.18)) + 0.5;
-    \\    return max(color, vec3(0.0));
+    \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
-    \\vec3 applyShockRing(vec2 uv) {
+    \\vec4 applyShockRing(vec2 uv) {
     \\    vec2 centered = uv - 0.5;
     \\    float radius = length(centered);
     \\    float angle = atan(centered.y, centered.x);
@@ -258,31 +270,34 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    float ripple = sin((radius * 68.0) - (uTime * 7.0) + angle * 4.0) * ring;
     \\    vec2 direction = normalize(centered + vec2(0.0001));
     \\    vec2 warp = direction * (ripple * (0.006 + impact * 0.018));
-    \\    vec3 color;
-    \\    color.r = texture(uInputTexture, clamp(uv + warp * 1.4, 0.0, 1.0)).r;
-    \\    color.g = texture(uInputTexture, clamp(uv - warp * 0.6, 0.0, 1.0)).g;
-    \\    color.b = texture(uInputTexture, clamp(uv + vec2(-warp.y, warp.x), 0.0, 1.0)).b;
+    \\    vec4 red = sampleInput(uv + warp * 1.4);
+    \\    vec4 green = sampleInput(uv - warp * 0.6);
+    \\    vec4 blue = sampleInput(uv + vec2(-warp.y, warp.x));
+    \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
+    \\    vec3 color = sampleColor.rgb;
     \\    color = mix(color, vec3(0.98, 0.72, 0.38), ring * impact * 0.24);
     \\    color = ((color - 0.5) * (1.0 + ring * (0.35 + drive * 0.25))) + 0.5;
     \\    color += vec3(0.16, 0.06, 0.22) * ring * brightness;
-    \\    return max(color, vec3(0.0));
+    \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
     \\void main() {
-    \\    float alpha = texture(uInputTexture, vUv).a;
+    \\    vec4 result;
     \\    if (uEffect == 0) {
-    \\        fragColor = vec4(applyPulseZoom(vUv), alpha);
+    \\        result = applyPulseZoom(vUv);
     \\    } else if (uEffect == 1) {
-    \\        fragColor = vec4(applyGlowGrade(vUv), alpha);
+    \\        result = applyGlowGrade(vUv);
     \\    } else if (uEffect == 2) {
-    \\        fragColor = vec4(applyHeatShift(vUv), alpha);
+    \\        result = applyHeatShift(vUv);
     \\    } else if (uEffect == 3) {
-    \\        fragColor = vec4(applyImpactFlash(vUv), alpha);
+    \\        result = applyImpactFlash(vUv);
     \\    } else if (uEffect == 4) {
-    \\        fragColor = vec4(applyShockRing(vUv), alpha);
+    \\        result = applyShockRing(vUv);
     \\    } else {
-    \\        fragColor = texture(uInputTexture, vUv);
+    \\        result = sampleInput(vUv);
     \\    }
+    \\    float op = clamp(uPapertoyOutputOpacity, 0.0, 1.0);
+    \\    fragColor = vec4(max(result.rgb, vec3(0.0)) * op, clamp(result.a * op, 0.0, 1.0));
     \\}
 ;
 
@@ -296,6 +311,7 @@ pub const PostProcessProgram = struct {
     time_uniform: ?u32,
     effect_uniform: ?u32,
     strength_uniform: ?u32,
+    output_opacity_uniform: ?u32,
 
     pub fn init(allocator: Allocator) !PostProcessProgram {
         return initWithFragmentSource(allocator, POST_PROCESS_FRAGMENT_SOURCE, "built-in");
@@ -306,6 +322,8 @@ pub const PostProcessProgram = struct {
     }
 
     fn initWithFragmentSource(allocator: Allocator, source: []const u8, label: []const u8) !PostProcessProgram {
+        const clean = try shader.normalizeSource(allocator, source);
+        defer if (clean) |bytes| allocator.free(bytes);
         const vert = gl.Shader.create(.vertex);
         defer vert.delete();
         vert.source(1, &.{POST_PROCESS_VERTEX_SOURCE[0..]});
@@ -313,7 +331,7 @@ pub const PostProcessProgram = struct {
 
         const frag = gl.Shader.create(.fragment);
         defer frag.delete();
-        frag.source(1, &.{source});
+        frag.source(1, &.{clean orelse source});
         frag.compile();
 
         const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
@@ -346,6 +364,7 @@ pub const PostProcessProgram = struct {
             .time_uniform = program.uniformLocation("uTime"),
             .effect_uniform = program.uniformLocation("uEffect"),
             .strength_uniform = program.uniformLocation("uStrength"),
+            .output_opacity_uniform = program.uniformLocation("uPapertoyOutputOpacity"),
         };
     }
 
@@ -384,7 +403,7 @@ pub const PostProcessPass = struct {
         }
     }
 
-    pub fn render(self: *PostProcessPass, shared_program: ?*PostProcessProgram, input_texture: gl.Texture, snapshot: AudioSnapshot) !void {
+    pub fn render(self: *PostProcessPass, shared_program: ?*PostProcessProgram, input_texture: gl.Texture, snapshot: AudioSnapshot, opacity: f32) !void {
         if (!self.started) {
             self.first_rendered = try std.time.Instant.now();
             self.started = true;
@@ -392,7 +411,13 @@ pub const PostProcessPass = struct {
         const now = try std.time.Instant.now();
         const total_time: f32 = @floatFromInt(now.since(self.first_rendered));
 
-        const audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot).withEffectStrength(self.strength);
+        var audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot).withEffectStrength(self.strength);
+        if (self.effect != null) {
+            // Built-in Heat, Flash and Ring also read bass, beat and drive directly.
+            audio_uniforms.bands[1] *= self.strength;
+            audio_uniforms.state[0] *= self.strength;
+            audio_uniforms.visualizer[2] *= self.strength;
+        }
         const program = if (self.custom_program) |*custom_program| custom_program else shared_program orelse return error.InvalidPipelineValue;
 
         program.program.use();
@@ -403,6 +428,7 @@ pub const PostProcessPass = struct {
         setUniform4f(program.audio_visualizer_uniform, audio_uniforms.visualizer);
         gl.uniform1f(program.time_uniform, total_time / std.time.ns_per_s);
         gl.uniform1f(program.strength_uniform, self.strength);
+        if (self.effect != null) gl.uniform1f(program.output_opacity_uniform, opacity);
         gl.uniform1i(program.effect_uniform, if (self.effect) |effect| effect.shaderValue() else -1);
 
         gl.activeTexture(.texture_0);

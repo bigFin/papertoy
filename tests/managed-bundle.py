@@ -173,6 +173,52 @@ void mainImage(out vec4 c, in vec2 p) {
         audio['device'](d, spare, 'Source', 100)
 
 
+def recipe_cycle(d):
+    def graph(gray):
+        doc = plain_graph()
+        doc['image']['source'] = f'''void mainImage(out vec4 c,in vec2 p) {{
+            c = p.x < iResolution.x * 0.5 ? vec4(vec3({gray}), 1.) : vec4(0.);
+        }}'''
+        return encode(doc)
+
+    def colors(output):
+        w, h, data, _ = f.frame(d, output)
+        left, right = (3 * (w * (h // 2) + x) for x in (w // 4, w * 3 // 4))
+        return tuple(data[left:left + 3]), tuple(data[right:right + 3])
+
+    backdrop = (0, 64, 128)
+
+    def check(label, base, opacity):
+        low = [round((base + 3) * opacity + c * (1 - opacity)) for c in backdrop]
+        high = [round((base + 16) * opacity + c * (1 - opacity)) for c in backdrop]
+        for out in outputs:
+            def sample():
+                left, right = colors(out)
+                return (left, right) if all(lo <= c <= hi for c, lo, hi in zip(left, low, high)) and right == backdrop else None
+            left, right = f.until(f'{label}: graded color and transparent backdrop on {out}', sample)
+            f.receipt(d, label, output=out, graded=left, backdrop=right)
+
+    path = d.root / 'recipe.ptbundle'
+    path.write_bytes(graph(0.6))
+    wallpaper = d.root / 'recipe-backdrop.glsl'
+    wallpaper.write_text('void mainImage(out vec4 c,in vec2 p){ c=vec4(0.,64./255.,128./255.,1.); }')
+    endpoint = audio['MIC'] + ':capture'
+    with d.process('recipe-backdrop', d.args.renderer, '--no-audio', wallpaper, extra=f.renderer_env(d)):
+        for out in outputs:
+            f.pixels(d, 'recipe-backdrop-' + out, out, backdrop)
+        for opacity in (1, 0.5):
+            label = f'recipe-{opacity}'
+            with audio['watch'](d, label + '-watch', [endpoint]), child(
+                    d, label, '--bundle', path, '--audio-reactive', '--audio-capture', 'source',
+                    '--opacity', str(opacity), '--audio-recipe', 'soft-glow', '--audio-recipe-strength', '1') as request:
+                audio['linked'](d, endpoint)
+                check(label + '-startup', 153, opacity)
+                request(1, 1, 0x81, graph(0.7))
+                check(label + '-trial', 179, opacity)
+                request(3, 1, 0x83)
+                check(label + '-rollback', 153, opacity)
+
+
 def run(d):
     initial = d.root / 'initial.ptbundle'
     initial.write_bytes(encode(manifest()))
@@ -255,6 +301,7 @@ def main():
         conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
         audio['private_audio'](d, stack)
         demand_cycle(d)
+        recipe_cycle(d)
         with audio['watch'](d, 'bundle-silent', silent=True):
             run(d)
     f.checkpoint()

@@ -24,11 +24,12 @@ const max_axis = 4096;
 const max_pixels = 4096 * 2160;
 
 fn validatePass(source: []const u8, common: ?[]const u8, comptime role: shader.PassRole, label: []const u8) !void {
-    const program = Shader.buildProgram(source, common, role, .validate, label) catch |err| {
+    const allocator = std.heap.c_allocator;
+    const program = Shader.buildProgram(allocator, source, common, role, .validate, label) catch |err| {
         // Common is a fragment, not an independent pass. Probe it only to
         // explain a failed production build, never to reject a working graph.
         if (common != null) {
-            if (Shader.buildProgram("void mainImage(out vec4 c,in vec2 p){c=vec4(0);}", common, role, .validate, "Common")) |probe|
+            if (Shader.buildProgram(allocator, "void mainImage(out vec4 c,in vec2 p){c=vec4(0);}", common, role, .validate, "Common")) |probe|
                 probe.delete()
             else |_| {}
         }
@@ -73,10 +74,11 @@ fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: sha
     // The unmodified renderer sources decide the verdict. #line can itself
     // affect a shader using __LINE__ or __FILE__; use it only to explain a
     // fragment failure, never to override the production result.
-    const program = Shader.buildProgram(source, null, .image, .validate, null) catch |err| {
+    const allocator = std.heap.c_allocator;
+    const program = Shader.buildProgram(allocator, source, null, .image, .validate, null) catch |err| {
         if (err == error.ShaderFailedToCompile) {
             std.debug.print("Editor diagnostic (source 1 = editor line):\n", .{});
-            if (Shader.buildProgram(source, null, .image, .mapped_diagnostic, null)) |mapped| mapped.delete() else |_| {}
+            if (Shader.buildProgram(allocator, source, null, .image, .mapped_diagnostic, null)) |mapped| mapped.delete() else |_| {}
         }
         return err;
     };

@@ -234,6 +234,162 @@ test "only current output modes change active geometry and refresh" {
     try std.testing.expectEqual(144, out.refresh_rate);
 }
 
+const DismissGate = struct {
+    const grace_ns = 500 * std.time.ns_per_ms;
+    const motion_threshold = 8.0;
+    const Point = struct { x: f64, y: f64 };
+    const Event = union(enum) { press_or_scroll, motion: Point, release };
+
+    origin: ?Point = null,
+    grace_end_ms: ?u32 = null,
+
+    fn handle(self: *DismissGate, elapsed_ns: u64, time_ms: u32, event: Event) bool {
+        if (elapsed_ns < grace_ns) {
+            // Wayland timestamps have an unspecified epoch. Anchor once using
+            // the first event observed before the local grace period expires.
+            if (self.grace_end_ms == null) {
+                const remaining = std.math.divCeil(u64, grace_ns - elapsed_ns, std.time.ns_per_ms) catch unreachable;
+                self.grace_end_ms = time_ms +% @as(u32, @intCast(remaining));
+            }
+            return false;
+        }
+        if (self.grace_end_ms) |end| {
+            // A signed modular difference orders timestamps across u32 wrap.
+            // Stop using it before half the timestamp range makes it ambiguous.
+            if (elapsed_ns < grace_ns + (@as(u64, 1) << 31) * std.time.ns_per_ms) {
+                if (@as(i32, @bitCast(time_ms -% end)) < 0) return false;
+            } else self.grace_end_ms = null;
+        }
+        switch (event) {
+            .press_or_scroll => return true,
+            .release => return false,
+            .motion => |point| {
+                const origin = self.origin orelse {
+                    self.origin = point;
+                    return false;
+                };
+                const dx = point.x - origin.x;
+                const dy = point.y - origin.y;
+                return dx * dx + dy * dy > motion_threshold * motion_threshold;
+            },
+        }
+    }
+};
+
+test "screensaver dismissal ignores startup input and measures cumulative logical motion" {
+    var gate: DismissGate = .{};
+    const grace = DismissGate.grace_ns;
+    try std.testing.expect(!gate.handle(grace - 1, 99, .press_or_scroll));
+    try std.testing.expect(!gate.handle(grace - 1, 99, .{ .motion = .{ .x = 1, .y = 1 } }));
+    try std.testing.expect(gate.origin == null);
+    try std.testing.expect(!gate.handle(grace, 100, .{ .motion = .{ .x = 100, .y = 40 } }));
+    try std.testing.expect(!gate.handle(grace + 1, 101, .{ .motion = .{ .x = 105, .y = 40 } }));
+    try std.testing.expect(!gate.handle(grace + 2, 102, .{ .motion = .{ .x = 108, .y = 40 } }));
+    try std.testing.expect(gate.handle(grace + 3, 103, .{ .motion = .{ .x = 108, .y = 41 } }));
+    try std.testing.expect(gate.handle(grace, 100, .press_or_scroll));
+}
+
+test "screensaver ignores queued grace events after dispatch resumes across timestamp wrap" {
+    var gate: DismissGate = .{};
+    const ms = std.time.ns_per_ms;
+    const stamp: u32 = std.math.maxInt(u32) - 49;
+    try std.testing.expect(!gate.handle(400 * ms, stamp, .release));
+    try std.testing.expectEqual(@as(?u32, 50), gate.grace_end_ms);
+    try std.testing.expect(!gate.handle(750 * ms, stamp +% 80, .press_or_scroll));
+    try std.testing.expect(!gate.handle(751 * ms, 49, .{ .motion = .{ .x = 99, .y = 99 } }));
+    try std.testing.expect(gate.origin == null);
+    try std.testing.expect(gate.handle(752 * ms, 50, .press_or_scroll));
+
+    var no_anchor: DismissGate = .{};
+    try std.testing.expect(no_anchor.handle(750 * ms, 0, .press_or_scroll));
+}
+
+const DismissInput = struct {
+    timer: std.time.Timer,
+    requested: bool = false,
+};
+
+const InputSeat = struct {
+    name: u32,
+    proxy: *wl.Seat,
+    input: *DismissInput,
+    gate: DismissGate = .{},
+    keyboard: ?*wl.Keyboard = null,
+    pointer: ?*wl.Pointer = null,
+    touch: ?*wl.Touch = null,
+
+    fn deinit(self: *InputSeat) void {
+        self.setCapabilities(.{});
+        if (self.proxy.getVersion() >= 5) self.proxy.release() else self.proxy.destroy();
+    }
+
+    fn setCapabilities(self: *InputSeat, caps: wl.Seat.Capability) void {
+        if (caps.keyboard) {
+            if (self.keyboard == null) {
+                self.keyboard = self.proxy.getKeyboard() catch null;
+                if (self.keyboard) |kbd| kbd.setListener(*InputSeat, keyboardListener, self);
+            }
+        } else if (self.keyboard) |kbd| {
+            if (kbd.getVersion() >= 3) kbd.release() else kbd.destroy();
+            self.keyboard = null;
+        }
+        if (caps.pointer) {
+            if (self.pointer == null) {
+                self.pointer = self.proxy.getPointer() catch null;
+                if (self.pointer) |ptr| ptr.setListener(*InputSeat, pointerListener, self);
+            }
+        } else if (self.pointer) |ptr| {
+            if (ptr.getVersion() >= 3) ptr.release() else ptr.destroy();
+            self.pointer = null;
+            self.gate.origin = null;
+        }
+        if (caps.touch) {
+            if (self.touch == null) {
+                self.touch = self.proxy.getTouch() catch null;
+                if (self.touch) |touch| touch.setListener(*InputSeat, touchListener, self);
+            }
+        } else if (self.touch) |touch| {
+            if (touch.getVersion() >= 3) touch.release() else touch.destroy();
+            self.touch = null;
+        }
+    }
+
+    fn seatListener(_: *wl.Seat, event: wl.Seat.Event, self: *InputSeat) void {
+        if (event == .capabilities) self.setCapabilities(event.capabilities.capabilities);
+    }
+
+    fn note(self: *InputSeat, time_ms: u32, event: DismissGate.Event) void {
+        if (self.gate.handle(self.input.timer.read(), time_ms, event)) self.input.requested = true;
+    }
+
+    fn keyboardListener(_: *wl.Keyboard, event: wl.Keyboard.Event, self: *InputSeat) void {
+        switch (event) {
+            .keymap => |map| std.posix.close(map.fd),
+            .key => |key| self.note(key.time, if (key.state == .pressed) .press_or_scroll else .release),
+            else => {},
+        }
+    }
+
+    fn pointerListener(_: *wl.Pointer, event: wl.Pointer.Event, self: *InputSeat) void {
+        switch (event) {
+            // Coordinates are local to the focused surface; never compare
+            // positions from different outputs as if they share an origin.
+            .enter, .leave => self.gate.origin = null,
+            .motion => |motion| self.note(motion.time, .{ .motion = .{
+                .x = motion.surface_x.toDouble(),
+                .y = motion.surface_y.toDouble(),
+            } }),
+            .button => |button| self.note(button.time, if (button.state == .pressed) .press_or_scroll else .release),
+            .axis => |axis| self.note(axis.time, .press_or_scroll),
+            else => {},
+        }
+    }
+
+    fn touchListener(_: *wl.Touch, event: wl.Touch.Event, self: *InputSeat) void {
+        if (event == .down) self.note(event.down.time, .press_or_scroll);
+    }
+};
+
 /// A registry listener. This is used to listen for and instantiate global objects.
 const RegistryListener = struct {
     allocator: Allocator,
@@ -247,6 +403,8 @@ const RegistryListener = struct {
     /// The outputs currently available.
     outputs: std.ArrayListUnmanaged(*Output),
     missed_output: bool = false,
+    dismiss_input: ?*DismissInput = null,
+    seats: std.ArrayListUnmanaged(*InputSeat) = .empty,
 
     /// The listener callback. This should be passed to `wl.Registry.setListener`.
     pub fn listener(registry: *wl.Registry, event: wl.Registry.Event, self: *RegistryListener) void {
@@ -255,6 +413,12 @@ const RegistryListener = struct {
 
     /// Deinitialize the registry listener.
     pub fn deinit(self: *RegistryListener) void {
+        for (self.seats.items) |seat| {
+            seat.deinit();
+            self.allocator.destroy(seat);
+        }
+        self.seats.deinit(self.allocator);
+        if (self.compositor) |compositor| compositor.destroy();
         if (self.layer_shell_v1) |layer_shell_v1| layer_shell_v1.destroy();
         if (self.fractional_scale_manager_v1) |fractional_scale_manager_v1| fractional_scale_manager_v1.destroy();
         if (self.viewporter_v1) |viewporter_v1| viewporter_v1.destroy();
@@ -278,6 +442,9 @@ const RegistryListener = struct {
                     self.fractional_scale_manager_v1 = registry.bind(global.name, wp.FractionalScaleManagerV1, 1) catch return;
                 } else if (std.mem.orderZ(u8, global.interface, wp.Viewporter.interface.name) == .eq) {
                     self.viewporter_v1 = registry.bind(global.name, wp.Viewporter, 1) catch return;
+                } else if (std.mem.orderZ(u8, global.interface, wl.Seat.interface.name) == .eq) {
+                    if (self.dismiss_input) |input| self.addSeat(registry, global.name, global.version, input) catch |err|
+                        std.log.warn("failed to bind input seat {}: {}", .{ global.name, err });
                 }
 
                 // Outputs
@@ -293,6 +460,13 @@ const RegistryListener = struct {
                 }
             },
             .global_remove => |global_remove| {
+                for (self.seats.items, 0..) |seat, index| {
+                    if (seat.name != global_remove.name) continue;
+                    _ = self.seats.swapRemove(index);
+                    seat.deinit();
+                    self.allocator.destroy(seat);
+                    break;
+                }
                 for (self.outputs.items) |output| {
                     if (output.global_name == global_remove.name) {
                         output.removed = true;
@@ -301,6 +475,15 @@ const RegistryListener = struct {
                 }
             },
         }
+    }
+
+    fn addSeat(self: *RegistryListener, registry: *wl.Registry, name: u32, version: u32, input: *DismissInput) !void {
+        try self.seats.ensureUnusedCapacity(self.allocator, 1);
+        const seat = try self.allocator.create(InputSeat);
+        errdefer self.allocator.destroy(seat);
+        seat.* = .{ .name = name, .proxy = try registry.bind(name, wl.Seat, @min(version, 5)), .input = input };
+        seat.proxy.setListener(*InputSeat, InputSeat.seatListener, seat);
+        self.seats.appendAssumeCapacity(seat);
     }
 
     fn addOutput(self: *RegistryListener, global_name: u32, wl_output: *wl.Output) !void {
@@ -505,7 +688,7 @@ const WlrSurface = struct {
     closed: bool = false,
 
     /// Create a wlroots surface with EGL for GPU rendering.
-    pub fn createEgl(allocator: Allocator, gl_display: *GLDisplay, compositor: *wl.Compositor, layer_shell: *zwlr.LayerShellV1, fractional_scale_manager: ?*wp.FractionalScaleManagerV1, viewporter: ?*wp.Viewporter, output: *Output, config: OutputConfig) !*WlrSurface {
+    pub fn createEgl(allocator: Allocator, gl_display: *GLDisplay, compositor: *wl.Compositor, layer_shell: *zwlr.LayerShellV1, fractional_scale_manager: ?*wp.FractionalScaleManagerV1, viewporter: ?*wp.Viewporter, output: *Output, config: OutputConfig, dismiss_on_input: bool) !*WlrSurface {
         const render_scale = config.render_scale orelse 1.0;
         const needs_viewport = fractional_scale_manager != null or config.resolution != null or render_scale < 1.0;
         if (needs_viewport and viewporter == null) {
@@ -548,9 +731,11 @@ const WlrSurface = struct {
 
         self.wl_surface = try compositor.createSurface();
         errdefer self.wl_surface.destroy();
-        const input_region = try compositor.createRegion();
-        defer input_region.destroy();
-        self.wl_surface.setInputRegion(input_region);
+        if (!dismiss_on_input) {
+            const input_region = try compositor.createRegion();
+            defer input_region.destroy();
+            self.wl_surface.setInputRegion(input_region);
+        }
 
         self.wl_egl_window = try wl.EglWindow.create(self.wl_surface, @intCast(self.width), @intCast(self.height));
         errdefer self.wl_egl_window.destroy();
@@ -573,6 +758,8 @@ const WlrSurface = struct {
         errdefer self.wlr_surface.destroy();
 
         self.wlr_surface.setListener(*WlrSurface, listener, self);
+        // Layer-shell v1 represents exclusive keyboard focus as a raw uint.
+        if (dismiss_on_input) self.wlr_surface.setKeyboardInteractivity(1);
 
         // We want to ignore any exclusive zones set by other surfaces.
         self.wlr_surface.setExclusiveZone(-1);
@@ -1226,6 +1413,7 @@ const Options = struct {
     @"audio-reactive": bool = false,
     @"no-audio": bool = false,
     screensaver: bool = false,
+    @"dismiss-on-input": bool = false,
     @"internal-quiet-profile": ?[:0]const u8 = null,
     @"internal-quiet-baseline": ?[]const u8 = null,
     @"audio-target": ?[]const u8 = null,
@@ -1306,13 +1494,15 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         return error.ScreensaverAudio;
     if (is_managed and (opts.@"audio-overlay" or opts.@"audio-target" != null or
         (opts.@"audio-capture" != null and !opts.@"audio-reactive") or
-        opts.@"audio-debug" or opts.@"audio-visual-style" != null or
+        opts.@"audio-debug" or
         (modulation and !opts.@"audio-reactive" and !opts.@"no-audio"))) return error.InvalidManagedAudio;
+    if (opts.@"audio-visual-style" != null and
+        (opts.@"no-audio" or !opts.@"audio-visual-reactive")) return error.InactiveStyle;
 
     var result = CliAudio{
         .mode = mode,
         .capture = !opts.@"no-audio" and (opts.@"audio-reactive" or
-            (input != .bundle and !channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
+            (!is_managed and input != .bundle and !channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
         .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
         .visual = .{
             .enabled = opts.@"audio-visual-reactive",
@@ -1321,11 +1511,12 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         },
     };
     if (opts.@"audio-recipe") |id| {
-        if (input != .shader or !std.mem.eql(u8, id, "soft-glow") or
+        if ((input != .shader and input != .bundle) or
             !opts.@"audio-reactive" or opts.@"no-audio") return error.InvalidRecipe;
+        const effect = effects.PostProcessEffect.parseRecipeId(id) orelse return error.InvalidRecipe;
         result.recipe = .{
-            .effect = .glow_grade,
-            .strength = if (opts.@"audio-recipe-strength") |value| @floatCast(value) else effects.soft_glow_default,
+            .effect = effect,
+            .strength = if (opts.@"audio-recipe-strength") |value| @floatCast(value) else std.math.clamp(effect.defaultStrength(), 0, 1),
         };
     }
     return result;
@@ -1345,7 +1536,8 @@ fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
     const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
     defer parsed.deinit();
     try validateChannels(parsed.options, managed_mode);
-    return resolveCliAudio(parsed.options, .{ .shader = "test.glsl" }, managed_mode);
+    const input: RenderInput = if (parsed.options.bundle) |path| .{ .bundle = path } else .{ .shader = "test.glsl" };
+    return resolveCliAudio(parsed.options, input, managed_mode);
 }
 
 test "audio channels require explicit capture permission" {
@@ -1422,8 +1614,35 @@ test "capture direction is explicit and never overrides no-audio" {
     try std.testing.expectError(error.ScreensaverAudio, testCliAudio(&.{ "--screensaver", "--no-audio", "--audio-capture", "both" }, false));
     inline for (.{ "--audio-debug", "--audio-overlay" }) |flag|
         try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", flag }, true));
-    inline for (.{ "--audio-visual-style", "--audio-target" }) |flag|
-        try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", flag, "blend" }, true));
+    try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&.{ "--audio-reactive", "--audio-target", "pin" }, true));
+}
+
+test "managed shader and bundle accept each recipe and visual style" {
+    inline for (.{ .{}, .{ "--bundle", "test.ptbundle" } }) |input| {
+        for (effects.postProcessEffectInfos()) |info| {
+            // CLI parser takes sentinel-terminated arguments.
+            const id = try std.testing.allocator.dupeZ(u8, info.effect.recipeId());
+            defer std.testing.allocator.free(id);
+            const recipe = (try testCliAudio(&(.{ "--audio-reactive", "--audio-recipe", id } ++ input), true)).recipe.?;
+            try std.testing.expectEqual(info.effect, recipe.effect.?);
+            try std.testing.expectEqual(std.math.clamp(info.strength.default, 0, 1), recipe.strength);
+        }
+        inline for (.{ "blend", "pulse", "drift", "strobe", "heat" }) |style| {
+            const result = try testCliAudio(&(.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", style } ++ input), true);
+            try std.testing.expect(result.capture and result.visual.enabled);
+            try std.testing.expectEqualStrings(style, @tagName(result.visual.style));
+        }
+        try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&(.{"--audio-visual-reactive"} ++ input), true));
+        try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&(.{ "--audio-visual-reactive", "--audio-visual-style", "heat" } ++ input), true));
+    }
+    try std.testing.expectError(error.InactiveStyle, testCliAudio(&.{ "--audio-visual-style", "blend" }, true));
+    try std.testing.expectError(error.InactiveStyle, testCliAudio(&.{ "--no-audio", "--audio-visual-reactive", "--audio-visual-style", "blend" }, true));
+    for ([_]bool{ false, true }) |is_managed| {
+        try std.testing.expectError(error.InactiveStyle, testCliAudio(&.{ "--audio-reactive", "--audio-visual-style", "heat" }, is_managed));
+        const heat = try testCliAudio(&.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", "heat" }, is_managed);
+        try std.testing.expect(heat.capture and heat.visual.enabled and heat.visual.style == .heat);
+    }
+    try std.testing.expectError(error.InvalidStyle, testCliAudio(&.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", "invalid" }, true));
 }
 
 test "CLI Soft Glow scales energy and brightness without changing shader uniforms" {
@@ -1816,6 +2035,7 @@ pub fn printUsage() !void {
         \\  --no-audio         Never open audio capture (overrides demo, pipeline and audio flags)
         \\  --screensaver      Pause managed backgrounds under these standalone overlays
         \\                     (requires --no-audio and explicit layer=overlay outputs)
+        \\  --dismiss-on-input Exit a screensaver on input after a 500 ms grace period
         \\
         \\  --audio-capture <mode> sink (playback, default), source (input), or both (mix)
         \\  --audio-target <n> Set one PipeWire node name or serial (not with both)
@@ -1823,9 +2043,10 @@ pub fn printUsage() !void {
         \\  --audio-time-strength <f> Time strength from 0 to 10 (default: 1.35)
         \\  --audio-visual-reactive  Apply generic audio-driven coordinate and color modulation
         \\  --audio-visual-strength <f> Visual strength from 0 to 10 (default: 1.0)
-        \\  --audio-recipe soft-glow  Add a glow pass to a plain shader with --audio-reactive
-        \\  --audio-recipe-strength <f> Soft Glow strength from 0 to 1 (default: 0.70)
-        \\  --audio-visual-style <s> Visual style: blend (default), pulse, drift, strobe, heat
+        \\  --audio-recipe <id> Add one beat filter to a shader or bundle with --audio-reactive
+        \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
+        \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
+        \\  --audio-visual-style <s> blend (default), pulse, drift, strobe, heat; requires --audio-visual-reactive
         \\  --audio-debug      Print live audio analyzer values to the terminal
         \\  --audio-overlay    Draw a compact live audio analyzer overlay
         \\  --list-effects     List built-in postprocess effects and exit
@@ -2001,6 +2222,7 @@ const Paper = struct {
     surface: *WlrSurface,
     /// The shader pipeline being rendered.
     pipeline: PipelineRunner,
+    passes: []const PostProcessConfig = &.{},
     /// Context-local candidate during preparation; previous shader after activation.
     spare: ?*Shader = null,
     spare_runner: ?PipelineRunner = null,
@@ -2046,6 +2268,7 @@ const Paper = struct {
             registry.viewporter_v1,
             output,
             config,
+            settings.dismiss_on_input,
         );
 
         errdefer self.surface.deinit();
@@ -2068,6 +2291,7 @@ const Paper = struct {
         pipeline_configured.common_source = settings.common_source;
         pipeline_configured.buffers = settings.buffers;
         self.pipeline = try PipelineRunner.create(allocator, pipeline_configured, settings.opacity, settings.gain);
+        self.passes = settings.passes;
 
         errdefer self.pipeline.destroy(allocator);
 
@@ -2187,9 +2411,17 @@ const Paper = struct {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
         if (graph) |b| {
-            var cfg = b.pipeline(.{ .width = self.surface.width, .height = self.surface.height }, old.frame_rate);
-            cfg.passes[0].time_modulation = old.time_modulation;
-            cfg.passes[0].visual_modulation = old.visual_modulation;
+            var cfg = try PipelineConfig.withPostprocessPasses(
+                b.image,
+                .{ .width = self.surface.width, .height = self.surface.height },
+                old.frame_rate,
+                old.time_modulation,
+                old.visual_modulation,
+                self.passes,
+            );
+            cfg.passes[0].channels = b.slots;
+            cfg.common_source = b.common;
+            cfg.buffers = b.definitions();
             self.spare_runner = try PipelineRunner.create(self.allocator, cfg, old.opacity, self.pipeline.gain);
             return;
         }
@@ -2458,6 +2690,7 @@ const WallpaperSettings = struct {
     passes: []const PostProcessConfig,
     handoff: ?screensaver.Session,
     claim_overlay: bool,
+    dismiss_on_input: bool = false,
 };
 
 fn reservePaper(papers: anytype, allocator: Allocator, output: *Output, policy: OutputPolicy) !?OutputConfig {
@@ -2527,6 +2760,13 @@ pub fn main() !u8 {
     };
     defer options.deinit();
 
+    const dismiss_on_input = options.options.@"dismiss-on-input";
+    if (dismiss_on_input and !options.options.screensaver) {
+        std.log.err("--dismiss-on-input requires --screensaver", .{});
+        return 1;
+    }
+    var dismiss_input: ?DismissInput = if (dismiss_on_input) .{ .timer = try std.time.Timer.start() } else null;
+
     if (options.options.help) {
         try printUsage();
         return 0;
@@ -2580,12 +2820,13 @@ pub fn main() !u8 {
             error.InvalidTimeStrength => "--audio-time-strength must be a finite number from 0 to 10",
             error.InvalidVisualStrength => "--audio-visual-strength must be a finite number from 0 to 10",
             error.InvalidRecipeStrength => "--audio-recipe-strength must be a finite number from 0 to 1",
-            error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe soft-glow",
-            error.InvalidRecipe => "--audio-recipe requires soft-glow, a plain shader and --audio-reactive without --no-audio",
+            error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe",
+            error.InvalidRecipe => "--audio-recipe requires a built-in recipe ID, a shader or bundle and --audio-reactive without --no-audio",
             error.InvalidCaptureMode => "--audio-capture requires sink, source or both",
             error.AmbiguousAudioTarget => "--audio-target selects one device and cannot be used with --audio-capture both",
             error.ScreensaverAudio => "--screensaver cannot request audio capture",
-            error.InvalidManagedAudio => "managed mode requires --audio-reactive for capture; target, style, debug and overlay options are unavailable",
+            error.InvalidManagedAudio => "managed mode requires --audio-reactive for audio capture or modulation; audio target, debug and overlay are unavailable",
+            error.InactiveStyle => "--audio-visual-style requires --audio-visual-reactive without --no-audio",
             error.InvalidStyle => "audio visual style must be one of: blend, pulse, drift, strobe, heat",
         }});
         return 1;
@@ -2681,6 +2922,10 @@ pub fn main() !u8 {
     var handoff = if (is_managed or claim_overlay) screensaver.Session.beforeConnect() else null;
     defer if (handoff) |session| session.close();
     const display = try wl.Display.connect(null);
+    defer {
+        _ = display.flush();
+        display.disconnect();
+    }
     if (handoff) |session| {
         if (!session.matchesPeer(display.getFd())) {
             session.close();
@@ -2688,6 +2933,7 @@ pub fn main() !u8 {
         }
     }
     const registry = try display.getRegistry();
+    defer registry.destroy();
 
     var registry_listener: RegistryListener = .{
         .allocator = allocator,
@@ -2696,6 +2942,7 @@ pub fn main() !u8 {
         .fractional_scale_manager_v1 = null,
         .viewporter_v1 = null,
         .outputs = .{},
+        .dismiss_input = if (dismiss_input) |*dismiss| dismiss else null,
     };
     defer registry_listener.deinit();
 
@@ -2900,6 +3147,7 @@ pub fn main() !u8 {
         .passes = effective_postprocess_passes,
         .handoff = handoff,
         .claim_overlay = claim_overlay,
+        .dismiss_on_input = dismiss_on_input,
     };
     var startup = true;
     var shader_validated = false;
@@ -2912,6 +3160,7 @@ pub fn main() !u8 {
         // Always dispatch pending events first.
         const dispatched = display.dispatchPending();
         if (dispatched != .SUCCESS) return error.DispatchFailed;
+        if (dismiss_input) |dismiss| if (dismiss.requested) break;
 
         if (quiet) |watch| {
             const now = try std.time.Instant.now();

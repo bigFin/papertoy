@@ -13,6 +13,8 @@ pub const TextureSnapshot = struct {
 };
 
 const Complex = std.math.Complex(f32);
+pub const Spectrum = [512]f32;
+pub const hop_size = 512;
 const tables = blk: {
     @setEvalBranchQuota(50000);
     var window: [1024]f32 = undefined;
@@ -45,11 +47,11 @@ pub const Analyzer = struct {
     pub fn push(self: *Analyzer, mono: f32) bool {
         self.ring[self.frames % 1024] = mono;
         self.frames += 1;
-        return self.frames % 512 == 0;
+        return self.frames % hop_size == 0;
     }
 
-    pub fn analyze(self: *const Analyzer) TextureSnapshot {
-        var result = TextureSnapshot{ .capture_frames = self.frames, .available = true };
+    /// Linear one-sided amplitudes, before the texture's decibel mapping.
+    pub fn spectrum(self: *const Analyzer) Spectrum {
         var bins: [1024]Complex = undefined;
         const oldest: usize = @intCast(self.frames % 1024);
         // Even/odd means are DC +/- Nyquist. Remove both before the Hann
@@ -62,7 +64,6 @@ pub const Analyzer = struct {
             const index = (oldest + i) % 1024;
             const sample = self.ring[index];
             bins[tables.reverse[i]] = Complex.init((sample - offsets[index % 2]) * tables.window[i], 0);
-            if (i >= 512) result.pixels[i] = byte(sample * 0.5 + 0.5);
         }
         var half: usize = 1;
         while (half <= 512) : (half *= 2) {
@@ -76,16 +77,29 @@ pub const Analyzer = struct {
                 }
             }
         }
-        // Periodic Hann sum = 512. Double non-DC bins for one-sided
-        // amplitude, then map WebAudio's -100..-30 dB range to 0..255.
-        for (bins[0..512], 0..) |bin, i| {
-            const amplitude = if (i == 0)
-                @abs((offsets[0] + offsets[1]) * 0.5)
-            else
-                @sqrt(bin.re * bin.re + bin.im * bin.im) / 256;
-            result.pixels[i] = byte((20 * @log10(@max(amplitude, 1e-5)) + 100) / 70);
+        // Periodic Hann sum = 512. Double non-DC bins for one-sided amplitude.
+        var amplitudes: Spectrum = undefined;
+        amplitudes[0] = @abs((offsets[0] + offsets[1]) * 0.5);
+        for (bins[1..512], amplitudes[1..]) |bin, *amplitude| {
+            amplitude.* = @sqrt(bin.re * bin.re + bin.im * bin.im) / 256;
+        }
+        return amplitudes;
+    }
+
+    pub fn snapshot(self: *const Analyzer, amplitudes: *const Spectrum) TextureSnapshot {
+        var result = TextureSnapshot{ .capture_frames = self.frames, .available = true };
+        const oldest: usize = @intCast(self.frames % 1024);
+        for (amplitudes, result.pixels[0..512]) |amplitude, *pixel| {
+            pixel.* = byte((20 * @log10(@max(amplitude, 1e-5)) + 100) / 70);
+        }
+        for (result.pixels[512..], 512..) |*pixel, i| {
+            pixel.* = byte(self.ring[(oldest + i) % 1024] * 0.5 + 0.5);
         }
         return result;
+    }
+
+    pub fn analyze(self: *const Analyzer) TextureSnapshot {
+        return self.snapshot(&self.spectrum());
     }
 };
 

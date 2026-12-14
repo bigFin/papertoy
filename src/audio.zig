@@ -274,98 +274,90 @@ test "audio diagnostics drop lines on a saturated blocking pipe and resume after
 }
 
 const AnalyzerState = struct {
-    low_lp: f32 = 0,
-    mid_lp: f32 = 0,
-    level_smooth: f32 = 0,
-    bass_smooth: f32 = 0,
-    mid_smooth: f32 = 0,
-    treble_smooth: f32 = 0,
-    beat: f32 = 0,
-    level_baseline: f32 = 0,
-    active_hold: f32 = 0,
-    energy_smooth: f32 = 0,
-    drive_smooth: f32 = 0,
-    impact_smooth: f32 = 0,
-    brightness_smooth: f32 = 0,
+    fft: texture.Analyzer = .{},
+    previous: texture.Spectrum = @splat(0),
+    hop_power: f32 = 0,
+    reference_rms: f32 = 0,
+    flux_floor: f32 = 0,
+    current: Snapshot = .{},
 
     // Specialize for null or *texture.Analyzer outside the sample loop.
     fn update(self: *AnalyzerState, shared: *SharedState, samples: []const f32, fft: anytype) void {
         if (samples.len == 0) return;
-
-        var level_energy: f32 = 0;
-        var bass_energy: f32 = 0;
-        var mid_energy: f32 = 0;
-        var treble_energy: f32 = 0;
-        var frame_count: usize = 0;
-
         for (samples) |mono| {
+            self.hop_power += mono * mono;
+            const at_hop = self.fft.push(mono);
+            const rms = if (at_hop) @sqrt(self.hop_power / texture.hop_size) else 0;
+            const audible = rms > 0.0005; // Below roughly -66 dBFS, never turn up noise.
+            const amplitudes = if (audible) self.fft.spectrum() else null;
+            if (at_hop) {
+                self.hop_power = 0;
+                if (amplitudes) |*bins| self.analyze(rms, bins) else self.silence();
+            }
             if (@TypeOf(fft) != @TypeOf(null) and fft.push(mono)) {
-                const image = fft.analyze();
+                // After a full capture window, aligned hops see identical samples.
+                const image = if (amplitudes != null and (fft.frames == self.fft.frames or fft.frames >= 1024))
+                    fft.snapshot(&amplitudes.?)
+                else
+                    fft.analyze();
                 shared.publishImage(&image);
             }
-
-            self.low_lp += 0.025 * (mono - self.low_lp);
-            self.mid_lp += 0.18 * (mono - self.mid_lp);
-
-            const bass = self.low_lp;
-            const mid = self.mid_lp - self.low_lp;
-            const treble = mono - self.mid_lp;
-
-            level_energy += mono * mono;
-            bass_energy += bass * bass;
-            mid_energy += mid * mid;
-            treble_energy += treble * treble;
-            frame_count += 1;
         }
-
-        if (frame_count == 0) return;
-        const sample_count: f32 = @floatFromInt(frame_count);
-
-        const level = normalizeRms(level_energy / sample_count, 4.0);
-        const bass = normalizeRms(bass_energy / sample_count, 6.0);
-        const mid = normalizeRms(mid_energy / sample_count, 6.0);
-        const treble = normalizeRms(treble_energy / sample_count, 8.0);
-
-        self.level_smooth = smooth(self.level_smooth, level, 0.35, 0.08);
-        self.bass_smooth = smooth(self.bass_smooth, bass, 0.35, 0.10);
-        self.mid_smooth = smooth(self.mid_smooth, mid, 0.35, 0.10);
-        self.treble_smooth = smooth(self.treble_smooth, treble, 0.35, 0.10);
-
-        self.level_baseline = (self.level_baseline * 0.985) + (self.level_smooth * 0.015);
-
-        const onset = @max(0.0, self.level_smooth - (self.level_baseline * 1.35));
-        self.beat = @max(self.beat * 0.84, clamp01(onset * 6.0));
-
-        const impact = clamp01((self.bass_smooth * 0.75) + (self.beat * 1.15));
-        const energy = clamp01((self.level_smooth * 0.55) + (self.mid_smooth * 0.20) + (self.bass_smooth * 0.25));
-        const drive_target = clamp01((self.level_smooth * 0.35) + (self.bass_smooth * 0.35) + (self.mid_smooth * 0.30));
-        const brightness = clamp01((self.treble_smooth * 0.75) + (self.mid_smooth * 0.25));
-
-        self.impact_smooth = smooth(self.impact_smooth, impact, 0.45, 0.16);
-        self.energy_smooth = smooth(self.energy_smooth, energy, 0.20, 0.05);
-        self.drive_smooth = smooth(self.drive_smooth, drive_target, 0.08, 0.02);
-        self.brightness_smooth = smooth(self.brightness_smooth, brightness, 0.18, 0.06);
-
-        if (self.level_smooth > 0.025 or self.beat > 0.05) {
-            self.active_hold = 1.0;
-        } else {
-            self.active_hold = @max(0.0, self.active_hold - 0.05);
-        }
-
         shared.mutex.lock();
         defer shared.mutex.unlock();
-        shared.snapshot = .{
-            .level = self.level_smooth,
-            .bass = self.bass_smooth,
-            .mid = self.mid_smooth,
-            .treble = self.treble_smooth,
-            .beat = self.beat,
-            .active = if (self.active_hold > 0) 1 else 0,
-            .impact = self.impact_smooth,
-            .energy = self.energy_smooth,
-            .drive = self.drive_smooth,
-            .brightness = self.brightness_smooth,
-        };
+        shared.snapshot = self.current;
+    }
+
+    fn silence(self: *AnalyzerState) void {
+        self.current = .{};
+        self.previous = @splat(0);
+        self.flux_floor = 0;
+        // Retain gain through rests; opening the gate must not pump the gain.
+    }
+
+    fn analyze(self: *AnalyzerState, rms: f32, bins: *const texture.Spectrum) void {
+        // A 512-frame hop is 10.7 ms at 48 kHz. Gain rides the mix, not each kick.
+        if (self.reference_rms == 0) self.reference_rms = rms;
+        const reference = @max(self.reference_rms, 0.035);
+        const gain = 0.48 / reference;
+        self.reference_rms = smooth(self.reference_rms, rms, 0.035, 0.008);
+
+        var low_flux: f32 = 0;
+        var full_flux: f32 = 0;
+        for (bins[1..], self.previous[1..], 1..) |amplitude, *previous, bin| {
+            const rise = @max(0, amplitude - previous.*);
+            previous.* = amplitude;
+            full_flux += rise * rise;
+            if (bin <= 9) low_flux += rise * rise * (if (bin <= 4) @as(f32, 1) else 0.35);
+        }
+        const flux = (1.8 * @sqrt(low_flux) + 0.55 * @sqrt(full_flux)) / reference;
+        const onset = @max(0, flux - (0.09 + 2 * self.flux_floor));
+        self.flux_floor = smooth(self.flux_floor, @min(flux, 0.25), 0.07, 0.04);
+
+        const s = &self.current;
+        s.active = 1;
+        s.level = smooth(s.level, compress(rms * gain), 0.55, 0.12);
+        // 46.875 Hz/bin. Adjacent bands share their crossover bins (5 and 64).
+        s.bass = smooth(s.bass, band(bins[1..6], gain), 0.55, 0.18);
+        s.mid = smooth(s.mid, band(bins[5..65], gain), 0.55, 0.18);
+        s.treble = smooth(s.treble, band(bins[64..342], gain), 0.55, 0.18);
+        s.beat = @max(s.beat * 0.78, compress(onset * 1.3));
+
+        s.impact = smooth(s.impact, @min(1, s.bass * 0.33 + s.beat * 0.9), 0.8, 0.24);
+        s.energy = smooth(s.energy, s.level * 0.65 + (s.bass + s.mid + s.treble) * (0.35 / 3.0), 0.23, 0.07);
+        s.drive = smooth(s.drive, s.level * 0.35 + s.bass * 0.35 + s.mid * 0.30, 0.10, 0.03);
+        s.brightness = smooth(s.brightness, s.treble * 0.75 + s.mid * 0.25, 0.22, 0.09);
+    }
+
+    fn band(bins: []const f32, gain: f32) f32 {
+        var power: f32 = 0;
+        for (bins) |amplitude| power += amplitude * amplitude;
+        // Compensate the one-sided Hann spectrum's power for an RMS estimate.
+        return compress(@sqrt(power / 3) * gain);
+    }
+
+    fn compress(value: f32) f32 {
+        return value / (0.65 + value);
     }
 
     fn sampleToFloat(lo: u8, hi: u8) f32 {
@@ -373,17 +365,9 @@ const AnalyzerState = struct {
         return @as(f32, @floatFromInt(sample)) / 32768.0;
     }
 
-    fn normalizeRms(mean_square: f32, gain: f32) f32 {
-        return clamp01(std.math.sqrt(mean_square) * gain);
-    }
-
     fn smooth(current: f32, target: f32, attack: f32, release: f32) f32 {
         const factor = if (target > current) attack else release;
         return current + ((target - current) * factor);
-    }
-
-    fn clamp01(value: f32) f32 {
-        return std.math.clamp(value, 0, 1);
     }
 };
 
@@ -529,13 +513,14 @@ test "AnalyzerState keeps silence inactive" {
 test "AnalyzerState reports active energy for loud samples" {
     var analyzer: AnalyzerState = .{};
     var samples: [4096]u8 = undefined;
-    for (0..(samples.len / 4)) |frame| {
-        const sample: i16 = if (frame % 2 == 0) 18000 else -18000;
-        writeStereoSample(&samples, frame, sample, sample);
-    }
-
     var snapshot: Snapshot = .{};
-    for (0..8) |_| {
+    for (0..8) |block| {
+        for (0..(samples.len / 4)) |frame| {
+            // A Nyquist-only alternating signal is outside all musical bands.
+            const i = block * (samples.len / 4) + frame;
+            const sample: i16 = @intFromFloat(14000 * tone(60, i) + 11000 * tone(1000, i));
+            writeStereoSample(&samples, frame, sample, sample);
+        }
         snapshot = snapshotFromAnalyzer(&analyzer, &samples);
     }
 
@@ -544,6 +529,78 @@ test "AnalyzerState reports active energy for loud samples" {
     try std.testing.expect(snapshot.mid > 0.1 or snapshot.treble > 0.1);
     try std.testing.expect(snapshot.impact > 0.1);
     try std.testing.expect(snapshot.energy > 0.1);
+}
+
+fn tone(hz: f32, frame: usize) f32 {
+    return @sin((2 * std.math.pi * hz / 48000) * @as(f32, @floatFromInt(frame)));
+}
+
+fn steadyTone(hz: f32, amplitude: f32, state: *AnalyzerState, shared: *SharedState) Snapshot {
+    var block: [texture.hop_size]f32 = undefined;
+    for (0..96) |hop| {
+        for (&block, 0..) |*sample, i| sample.* = amplitude * tone(hz, hop * block.len + i);
+        state.update(shared, &block, null);
+    }
+    return shared.snapshot;
+}
+
+test "musical FFT separates bass, mid and treble" {
+    for ([_]f32{ 60, 1000, 8000 }, 0..) |hz, expected| {
+        var state: AnalyzerState = .{};
+        var shared: SharedState = .{};
+        const s = steadyTone(hz, 0.25, &state, &shared);
+        const bands = [_]f32{ s.bass, s.mid, s.treble };
+        try std.testing.expect(bands[expected] > 0.3);
+        for (bands, 0..) |band, i| if (i != expected) try std.testing.expect(band < bands[expected] / 5);
+    }
+}
+
+test "3 kHz crossover drives mid, treble and brightness without a dead zone" {
+    var state: AnalyzerState = .{};
+    var shared: SharedState = .{};
+    const s = steadyTone(3000, 0.25, &state, &shared);
+    try std.testing.expect(s.mid > 0.3 and s.treble > 0.3 and s.brightness > 0.3);
+    try std.testing.expectApproxEqAbs(s.mid, s.treble, 0.01);
+    try std.testing.expect(s.bass < 0.02);
+}
+
+test "spectral flux picks a kick out of a sustained quiet or loud pad" {
+    for ([_]f32{ 0.14, 0.65 }) |pad| {
+        var state: AnalyzerState = .{};
+        var shared: SharedState = .{};
+        const steady = steadyTone(1000, pad, &state, &shared);
+        try std.testing.expect(steady.beat < 0.05 and steady.impact < 0.06);
+        var peak: Snapshot = .{};
+        var block: [texture.hop_size]f32 = undefined;
+        for (0..45) |hop| {
+            for (&block, 0..) |*sample, i| {
+                const frame = hop * block.len + i;
+                const kick = 0.32 * tone(60, frame) * @exp(-@as(f32, @floatFromInt(frame)) / 700);
+                sample.* = pad * tone(1000, 96 * block.len + frame) + kick;
+            }
+            state.update(&shared, &block, null);
+            peak.beat = @max(peak.beat, shared.snapshot.beat);
+            peak.impact = @max(peak.impact, shared.snapshot.impact);
+        }
+        try std.testing.expect(peak.beat > 0.45 and peak.impact > 0.35);
+        try std.testing.expect(shared.snapshot.beat < 0.08 and shared.snapshot.impact < 0.08);
+    }
+}
+
+test "AGC lifts quiet music, leaves headroom and gates silence exactly" {
+    var state: AnalyzerState = .{};
+    var shared: SharedState = .{};
+    const quiet = steadyTone(1000, 0.0630957, &state, &shared); // -24 dBFS peak
+    try std.testing.expect(quiet.energy > 0.25 and quiet.level > 0.35);
+    state = .{};
+    const loud = steadyTone(1000, 0.707946, &state, &shared); // -3 dBFS peak
+    try std.testing.expectApproxEqAbs(quiet.energy, loud.energy, 0.04);
+    var block: [texture.hop_size]f32 = undefined;
+    for (&block, 0..) |*sample, i| sample.* = 0.95 * tone(1000, 96 * block.len + i);
+    state.update(&shared, &block, null);
+    try std.testing.expect(shared.snapshot.level > loud.level + 0.02 and shared.snapshot.level < 0.9);
+    state.update(&shared, &(@as([texture.hop_size]f32, @splat(0))), null);
+    try std.testing.expectEqualDeep(Snapshot{}, shared.snapshot);
 }
 
 test "AnalyzerState ignores incomplete trailing frames" {

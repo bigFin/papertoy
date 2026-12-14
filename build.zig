@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     scanner.addCustomProtocol(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
     scanner.generate("wl_compositor", 4);
     scanner.generate("wl_output", 4);
+    scanner.generate("wl_seat", 5);
     scanner.generate("wl_shm", 1);
     scanner.generate("zwlr_layer_shell_v1", 1);
     scanner.generate("wp_fractional_scale_manager_v1", 1);

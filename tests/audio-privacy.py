@@ -392,6 +392,12 @@ def run(d):
         pipeline.write_text(f'[[passes]]\nkind = base\npath = "{shader}"\n[audio]\nenabled = true\ncapture = source\n')
         quiet('pipeline-off', ['--pipeline', pipeline, '--no-audio'])
         quiet('managed-default', [shader], managed=True)
+        with watch(d, 'managed-visual-only-rejected', silent=True):
+            rejected = sp.run([d.args.binary, '--output', OUTPUT, '--audio-visual-reactive',
+                               '--audio-visual-style', 'heat', shader], cwd=d.cwd,
+                              env={**d.env, 'PAPERTOY_MANAGED': '1'}, capture_output=True, input=b'', timeout=5)
+            require(rejected.returncode == 1 and b'managed mode requires --audio-reactive' in rejected.stderr,
+                    'managed visual modulation accepted without capture opt-in')
         quiet('managed-off', ['--no-audio', *play, shader], managed=True)
         for mode in ('source', 'both'):
             quiet('managed-off-' + mode, ['--no-audio', *play, '--audio-capture', mode, shader], managed=True)

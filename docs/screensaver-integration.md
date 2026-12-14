@@ -24,6 +24,17 @@ overlays are unaffected. Add a separate `--output` argument for each display
 you want to cover. If the renderer cannot share coverage information, the
 screensaver still works and the wallpaper keeps drawing.
 
+Add `--dismiss-on-input` to have PaperToy exit on a key or pointer button
+press, scroll, touch down, or pointer movement more than 8 logical pixels
+from its first motion position. Input is ignored for 500 ms after startup.
+If a seat sends input during that window, PaperToy uses the first event's
+Wayland timestamp and the time remaining to mark the end of grace on that
+seat's clock. An event stamped before that deadline is ignored even if it
+was queued and delivered later. If a seat's first event is delivered after
+grace, there is no timestamp to anchor against, so PaperToy uses the local
+startup timer alone.
+Without the flag, the overlay remains click-through and does not take keyboard focus.
+
 For automatic startup, put that command in a **separate user service** that
 your idle manager starts when idle and stops on input. Use the absolute path
 to your installed `papertoy` executable in the service. Stop that service

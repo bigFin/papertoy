@@ -159,16 +159,20 @@ pub const PipelineRunner = struct {
             bindDestination(destination, self.base_pass.resolution);
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            self.base_pass.renderFrame(state);
+            self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination == .invalid);
             return;
         }
 
         const post_passes = self.post_passes.?[0..self.post_pass_count];
         const post_program: ?*postprocess.PostProcessProgram = if (self.post_program) |*program| program else null;
         const targets = self.render_targets.?[0..self.render_target_count];
+        // Grade at full strength before fading. A custom final pass still
+        // receives the configured opacity through its input texture.
+        const final_builtin = post_passes[post_passes.len - 1].effect != null;
+        const opacity = self.base_pass.opacity;
 
         bindRenderTarget(&targets[0]);
-        self.base_pass.renderFrame(state);
+        self.base_pass.renderFrameWithOutput(state, if (final_builtin) 1 else opacity, true);
         const snapshot = state.audio_snapshot;
 
         var input_index: usize = 0;
@@ -179,14 +183,14 @@ pub const PipelineRunner = struct {
             } else {
                 const output_index: usize = if (input_index == 0) 1 else 0;
                 bindRenderTarget(&targets[output_index]);
-                try pass.render(post_program, targets[input_index].texture, snapshot);
+                try pass.render(post_program, targets[input_index].texture, snapshot, 1);
                 input_index = output_index;
                 continue;
             }
 
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            try pass.render(post_program, targets[input_index].texture, snapshot);
+            try pass.render(post_program, targets[input_index].texture, snapshot, if (final_builtin) opacity else 1);
         }
     }
 
@@ -197,7 +201,7 @@ pub const PipelineRunner = struct {
     fn bindRenderTarget(target: *postprocess.RenderTarget) void {
         target.bind();
         gl.viewport(0, 0, target.resolution.width, target.resolution.height);
-        gl.clearColor(0, 0, 0, 1);
+        gl.clearColor(0, 0, 0, 0);
         gl.clear(.{ .color = true });
     }
 

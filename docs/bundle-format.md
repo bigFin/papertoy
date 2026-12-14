@@ -21,6 +21,8 @@ Use the bundle instead of a positional shader, `--demo`, `--pipeline`,
 explicit overlay outputs. Only `--audio-reactive` authorizes capture for
 bundle playback. `--no-audio` wins even with that flag. An `audio` channel
 alone only requests a texture, which stays silent without capture.
+In managed mode, pass `--audio-reactive --audio-visual-reactive` to opt into
+capture and visual modulation; `--audio-visual-style` only selects the style.
 
 In the helper commands `--bundle` is a switch, not a path. The existing
 `--preview-glsl`, `--preview-live-glsl`, `--preview-live-gpu-glsl` and

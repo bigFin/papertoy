@@ -194,7 +194,10 @@ values are tuning hints, not hard validation limits.
 
 Custom postprocess shader files are full GLSL 330 core fragment shaders. They
 sample the previous pass from `uInputTexture` using normalized coordinates and
-write `fragColor`. Preserve the sampled alpha so `--opacity` still applies.
+write `fragColor`. The input uses premultiplied alpha, so preserve the sampled
+alpha and keep RGB premultiplied in the output. For operations on straight
+color, divide RGB by nonzero alpha before grading, and multiply by alpha again
+when writing the result.
 
 Available inputs:
 
@@ -221,7 +224,7 @@ uniform float uStrength;
 
 void main() {
     vec4 src = texture(uInputTexture, vUv);
-    src.rgb += vec3(0.08, 0.04, 0.02) * uAudioVisualizer.x * uStrength;
+    src.rgb = min(src.rgb + vec3(0.08, 0.04, 0.02) * uAudioVisualizer.x * uStrength * src.a, vec3(src.a));
     fragColor = src;
 }
 ```

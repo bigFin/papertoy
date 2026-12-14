@@ -47,6 +47,30 @@ pub const PostProcessEffect = enum(i32) {
     pub fn shaderValue(self: PostProcessEffect) i32 {
         return @intFromEnum(self);
     }
+
+    pub fn parseRecipeId(id: []const u8) ?PostProcessEffect {
+        for (post_process_effect_infos) |info| {
+            if (std.mem.eql(u8, id, info.effect.recipeId())) return info.effect;
+        }
+        return null;
+    }
+
+    pub fn recipeId(self: PostProcessEffect) []const u8 {
+        return switch (self) {
+            .glow_grade => "soft-glow",
+            .pulse_zoom => "pulse-zoom",
+            .heat_shift => "heat-shift",
+            .impact_flash => "impact-flash",
+            .shock_ring => "shock-ring",
+        };
+    }
+
+    pub fn defaultStrength(self: PostProcessEffect) f32 {
+        for (post_process_effect_infos) |info| {
+            if (info.effect == self) return info.strength.default;
+        }
+        unreachable;
+    }
 };
 
 pub const soft_glow_default: f32 = 0.70;
