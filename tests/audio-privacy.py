@@ -24,6 +24,8 @@ import tempfile
 import time
 import wave
 
+from wayland_fixture import read_exact
+
 S = runpy.run_path(str(Path(__file__).with_name('output-reconnect.py')))
 until, Failure = S['until'], S['Failure']
 A, B, MIC, SPARE = 'privacy-sink-a', 'privacy-sink-b', 'privacy-source', 'privacy-source-b'
@@ -107,7 +109,7 @@ def linked(d, endpoint):
 
 
 @contextlib.contextmanager
-def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, shutdown=None):
+def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, shutdown=None, binary=None):
     env = {**d.env, **(extra or {}), 'WAYLAND_DEBUG': 'client'}
     if managed:
         env['PAPERTOY_MANAGED'] = '1'
@@ -116,7 +118,7 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, s
     log = d.logs / (label + '.log')
     with log.open('wb') as err:
         target = ['--all-displays', '--resolution', '160x90', '--frame-rate', '10'] if all_displays else ['--output', OUTPUT]
-        p = sp.Popen([d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
+        p = sp.Popen([binary or d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
                      stdout=sp.PIPE, stderr=err, start_new_session=True)
         assert p.stdin is not None and p.stdout is not None
         try:
@@ -126,7 +128,8 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, s
                 return b'.attach(wl_buffer' in log.read_bytes()
             until(label + ' attaches a buffer', painting)
             if managed:
-                require(select.select([p.stdout], [], [], 3)[0] and p.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, 0x80, 0, 0),
+                ready = 0x84 if env.get('PAPERTOY_MANAGED_PARAMS') == '1' else 0x80
+                require(select.select([p.stdout], [], [], 3)[0] and p.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, ready, 0, 0),
                         'expected managed READY')
             yield p
             d.check()
@@ -189,6 +192,26 @@ def all_displays_audio(d, shader):
             require(select.select([proc.stdout], [], [], 4)[0] and proc.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, reply, 1, 0), 'missing group reply')
             require(recorder(proc.pid) == old, 'transaction replaced or duplicated the recording stream')
         print(f'PASS All Displays: two layers, renderer {proc.pid}, one recorder PID/serial {old} across Apply and Finalize', flush=True)
+
+    with watch(d, 'live-params', [endpoint]), renderer(
+            d, 'live-params', ['--audio-reactive', shader], managed=True, all_displays=True,
+            extra={'PAPERTOY_MANAGED_PARAMS': '1'}, shutdown='eof') as proc:
+        linked(d, endpoint)
+        old = recorder(proc.pid)
+        def request(op, seq, status, data=b''):
+            proc.stdin.write(struct.pack('>2sBBQI', b'PT', 1, op, seq, len(data)) + data)
+            proc.stdin.flush()
+            require(select.select([proc.stdout], [], [], 4)[0] and
+                    proc.stdout.read(16) == struct.pack('>2sBBQI', b'PT', 1, status, seq, 0),
+                    f'live parameters {op}/{seq}: expected {status:#x}')
+            require(recorder(proc.pid) == old, 'live parameters restarted or duplicated capture')
+        for seq, effect in enumerate([5, 1, 2, 3, 4, 5, 0], 1):
+            params = struct.pack('>6B3H', 1, 40 + seq, 3, seq % 5, effect, seq * 10, 135, 100 * seq, 0)
+            request(4, seq, 0x85, params)
+            request(3 if seq == 1 else 2, seq, 0x83 if seq == 1 else 0x82)
+        request(5, 8, 0x81, bytes.fromhex('015003040564008700640000') + shader.read_bytes())
+        request(3, 8, 0x83)
+        print(f'PASS live controls: renderer {proc.pid}, one recorder PID/serial {old} across all styles, recipes and strengths', flush=True)
 
 
 def audio_channels(d):
@@ -380,6 +403,33 @@ def run(d):
     play = ['--audio-reactive']
     with contextlib.ExitStack() as app, contextlib.ExitStack() as audio:
         private_audio(d, audio)
+        missing_env = {}
+        missing_binary = d.args.binary
+        env = {**d.env, 'LP_NUM_THREADS': '1'}
+        if d.args.egl_vendor:
+            env['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(d.args.egl_vendor)
+        with watch(d, 'test-beat', silent=True), sp.Popen(
+                [d.args.binary, '--preview-live-glsl', '--preview-test-beat', '01640300054b008700640000',
+                 '--preview-test-beat-channel0', '--preview-meter'],
+                env=env, cwd=d.cwd, stdin=sp.PIPE, stdout=sp.PIPE) as preview:
+            try:
+                preview.stdin.write(shader.read_bytes())
+                preview.stdin.close()
+                header = b'papertoy-live/2 384 216 rgba8 meter8\n'
+                fd = preview.stdout.fileno()
+                require(read_exact(fd, len(header), 'preview') == header, 'missing test beat header')
+                for _ in range(3):
+                    require(read_exact(fd, 8 + 384 * 216 * 4, 'test beat')[7] == 255, 'inactive synthetic meter')
+                if d.args.audio_wrapper:
+                    # Capture the exact executable and library path set by
+                    # our own wrapper, without its recorder search path.
+                    proc = Path(f'/proc/{preview.pid}')
+                    missing_binary = (proc / 'exe').resolve(strict=True)
+                    for item in (proc / 'environ').read_bytes().split(b'\0'):
+                        if item.startswith(b'LD_LIBRARY_PATH='):
+                            missing_env['LD_LIBRARY_PATH'] = os.fsdecode(item.split(b'=', 1)[1])
+            finally:
+                preview.kill()
         audio_channels(d)
         endpoints = devices(d)  # Both channel probes recreate synthetic devices.
         def quiet(label, args, **opts):
@@ -411,7 +461,9 @@ def run(d):
         helpers = d.root / 'helpers'
         helpers.mkdir()
         (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))
-        quiet('missing-recorder', [*play, shader], extra={'PATH': str(helpers)})
+        # The Nix audio wrapper always adds pw-record back to PATH. Only for
+        # the missing-command negative control, run its exact ELF directly.
+        quiet('missing-recorder', [*play, shader], binary=missing_binary, extra={**missing_env, 'PATH': str(helpers)})
         require(b'pw-record was not found' in (d.logs / 'missing-recorder.log').read_bytes(), 'missing-recorder not exercised; use a non-audio-wrapper binary')
         with watch(d, 'demo-default', [monitor(A)]), renderer(d, 'demo-default', ['--demo']):
             linked(d, monitor(A))
@@ -461,6 +513,7 @@ def run(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('binary', type=lambda s: Path(s).resolve(strict=True))
+    ap.add_argument('--audio-wrapper', action='store_true', help='test the Nix audio package; isolate its ELF for missing-recorder only')
     ap.add_argument('--egl-vendor', type=lambda s: Path(s).resolve(strict=True))
     ap.add_argument('--evidence', type=Path)
     args = ap.parse_args()

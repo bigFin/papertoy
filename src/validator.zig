@@ -4,6 +4,8 @@ const gl = @import("zgl");
 const shader = @import("shader.zig");
 const Shader = shader.Shader;
 const bundle = @import("bundle.zig");
+const audio = @import("audio.zig");
+const RenderParams = @import("managed.zig").RenderParams;
 const pipeline = @import("pipeline.zig");
 const RenderTarget = @import("postprocess.zig").RenderTarget;
 const egl = @cImport({
@@ -19,6 +21,39 @@ const Mode = enum { validate, preview, live, live_gpu, export_still };
 const preview_size: shader.Resolution = .{ .width = 384, .height = 216 };
 const preview_header = "papertoy-preview/1 384 216 rgba8\n";
 const live_header = "papertoy-live/1 384 216 rgba8\n";
+const meter_header = "papertoy-live/2 384 216 rgba8 meter8\n";
+const LiveOptions = struct {
+    params: ?RenderParams = null,
+    channel0: bool = false,
+    meter: bool = false,
+};
+
+pub fn runLive(mode: Mode, args: []const [*:0]const u8) u8 {
+    var options: LiveOptions = .{};
+    var bundled = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const flag = std.mem.span(args[i]);
+        if (std.mem.eql(u8, flag, "--bundle") and !bundled) {
+            bundled = true;
+        } else if (std.mem.eql(u8, flag, "--preview-meter") and !options.meter) {
+            options.meter = true;
+        } else if (std.mem.eql(u8, flag, "--preview-test-beat-channel0") and !options.channel0) {
+            options.channel0 = true;
+        } else if (std.mem.eql(u8, flag, "--preview-test-beat") and options.params == null) {
+            i += 1;
+            if (i == args.len) return 3;
+            const hex = std.mem.span(args[i]);
+            var bytes: [RenderParams.size]u8 = undefined;
+            if (hex.len != bytes.len * 2) return 3;
+            _ = std.fmt.hexToBytes(&bytes, hex) catch return 3;
+            options.params = RenderParams.decode(&bytes, true) catch return 3;
+        } else return 3;
+    }
+    if (options.channel0 and (options.params == null or bundled)) return 3;
+    return runSized(mode, preview_size, bundled, options);
+}
+
 // Still export limits apply to the raw RGBA frame before encoding.
 const max_axis = 4096;
 const max_pixels = 4096 * 2160;
@@ -45,7 +80,7 @@ fn validateGraph(b: *const bundle.Bundle) !void {
     try validatePass(b.image, b.common, .image, "Image");
 }
 
-fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution) !void {
+fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution, options: LiveOptions) !void {
     const display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, null, null) orelse return error.NoSurfacelessDisplay;
     if (egl.eglInitialize(display, null, null) == egl.EGL_FALSE) return error.EglInitialize;
     defer _ = egl.eglTerminate(display);
@@ -64,10 +99,10 @@ fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: sha
         std.debug.print("{s}: {s}\n", .{ label, renderer[0..@min(renderer.len, 160)] });
         if (mode == .live_gpu) {
             for ([_][]const u8{ "llvmpipe", "softpipe", "swrast", "Software Rasterizer", "lavapipe" }) |software| {
-                if (std.mem.indexOf(u8, renderer, software) != null) return preview(source, graph, .live, size);
+                if (std.mem.indexOf(u8, renderer, software) != null) return preview(source, graph, .live, size, options);
             }
         }
-        return preview(source, graph, mode, size);
+        return preview(source, graph, mode, size, options);
     }
     std.debug.print("papertoy-validate/1: {s}\n", .{renderer[0..@min(renderer.len, 160)]});
     if (graph) |b| return validateGraph(b);
@@ -85,7 +120,7 @@ fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: sha
     program.delete();
 }
 
-fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution) !void {
+fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution, options: LiveOptions) !void {
     const allocator = std.heap.c_allocator;
     const rate: u32 = switch (mode) {
         .live => 5,
@@ -98,13 +133,18 @@ fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: s
     defer attributes.deinit();
     var target = try RenderTarget.init(size);
     defer target.deinit();
-    const config = if (graph) |b| b.pipeline(size, rate) else pipeline.PipelineConfig.legacy(source, size, rate, .{}, .{});
+    var config = if (graph) |b| b.pipeline(size, rate) else pipeline.PipelineConfig.legacy(source, size, rate, .{}, .{});
+    if (options.channel0) config.passes[0].channels[0] = .{ .source = .audio, .wrap = .clamp };
     var runner = pipeline.PipelineRunner.create(allocator, config, 1, 1) catch |err| {
         if (graph) |b| if (err == error.ShaderFailedToCompile or err == error.ProgramFailedToLink)
             try validateGraph(b);
         return err;
     };
     defer runner.destroy(allocator);
+    if (options.params) |params| {
+        try runner.reserveParams(allocator, params);
+        runner.installParams(allocator, params);
+    }
     target.bind();
     attributes.bind();
     gl.viewport(0, 0, size.width, size.height);
@@ -115,11 +155,26 @@ fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: s
     const pixels = try allocator.alloc(u8, stride * size.height);
     defer allocator.free(pixels);
     var first = true;
+    var origin: std.time.Instant = undefined;
+    var previous_ns: u64 = 0;
+    var texture: audio.TextureSnapshot = .{};
     while (true) {
         const start = if (live) try std.time.Instant.now() else null;
+        var snapshot: audio.Snapshot = .{};
         gl.clear(.{ .color = true });
         if (live) {
-            try runner.renderTo(try runner.base_pass.beginFrame(.{}, null), target.framebuffer);
+            var image: ?*const audio.TextureSnapshot = null;
+            if (options.params != null) {
+                if (first) origin = start.?;
+                const ns = start.?.since(origin);
+                snapshot = audio.TestBeat.frame(ns, ns - previous_ns);
+                previous_ns = ns;
+                if (options.channel0 or (graph != null and graph.?.audio)) {
+                    audio.TestBeat.updateTexture(&texture, ns, snapshot);
+                    image = &texture;
+                }
+            }
+            try runner.renderTo(try runner.base_pass.beginFrame(snapshot, image), target.framebuffer);
         } else if (graph != null) {
             const feedback = runner.graph != null;
             for (0..@as(usize, if (feedback) 8 else 1)) |i| {
@@ -141,10 +196,11 @@ fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: s
             try out.writeAll(switch (mode) {
                 .export_still => try std.fmt.bufPrint(&header, "papertoy-still/1 {d} {d} rgba8\n", .{ size.width, size.height }),
                 .preview => preview_header,
-                else => live_header,
+                else => if (options.meter) meter_header else live_header,
             });
             first = false;
         }
+        if (options.meter) try out.writeAll(&snapshot.meter());
         // GL starts at the bottom-left. Consumers get opaque top-down RGBA.
         for (0..size.height) |i| {
             const offset = (size.height - 1 - i) * stride;
@@ -163,7 +219,7 @@ fn preview(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: s
 }
 
 pub fn run(mode: Mode, bundled: bool) u8 {
-    return runSized(mode, preview_size, bundled);
+    return runSized(mode, preview_size, bundled, .{});
 }
 
 fn parseAxis(text: []const u8) ?u32 {
@@ -177,10 +233,10 @@ pub fn runStill(width: []const u8, height: []const u8, bundled: bool) u8 {
     const w = parseAxis(width) orelse return 3;
     const h = parseAxis(height) orelse return 3;
     if (w * h > max_pixels) return 3;
-    return runSized(.export_still, .{ .width = w, .height = h }, bundled);
+    return runSized(.export_still, .{ .width = w, .height = h }, bundled, .{});
 }
 
-fn runSized(mode: Mode, size: shader.Resolution, bundled: bool) u8 {
+fn runSized(mode: Mode, size: shader.Resolution, bundled: bool, options: LiveOptions) u8 {
     const label = switch (mode) {
         .validate => "Validation",
         .export_still => "Still export",
@@ -212,7 +268,7 @@ fn runSized(mode: Mode, size: shader.Resolution, bundled: bool) u8 {
         return 4;
     } else null;
     defer if (graph) |*b| b.deinit();
-    check(bytes, if (graph) |*b| b else null, mode, size) catch |err| switch (err) {
+    check(bytes, if (graph) |*b| b else null, mode, size, options) catch |err| switch (err) {
         error.ShaderFailedToCompile, error.ProgramFailedToLink => return 2,
         else => {
             std.debug.print("{s} unavailable: {s}\n", .{ label, @errorName(err) });

@@ -15,7 +15,112 @@ pub const Snapshot = struct {
     energy: f32 = 0,
     drive: f32 = 0,
     brightness: f32 = 0,
+
+    pub fn meter(self: Snapshot) [8]u8 {
+        var bytes: [8]u8 = undefined;
+        for (&bytes, [_]f32{ self.level, self.bass, self.mid, self.treble, self.beat, self.impact, self.energy, self.active }) |*byte, value| {
+            byte.* = @intFromFloat(@round(std.math.clamp(value, 0, 1) * 255));
+        }
+        return bytes;
+    }
 };
+
+/// Preview-only clock. No recorder, device discovery, or capture threads.
+pub const TestBeat = struct {
+    const minute = 60 * std.time.ns_per_s;
+    const bpm = 124;
+
+    fn ageNs(ns: u64) u64 {
+        return (ns % minute * bpm % minute) / bpm;
+    }
+
+    pub fn sample(ns: u64) Snapshot {
+        const age: f32 = @as(f32, @floatFromInt(ageNs(ns))) / std.time.ns_per_s;
+        const beat = @exp(-age * 32);
+        const impact = @exp(-age * 19);
+        const bass = 0.1 + 0.9 * @exp(-age * 9);
+        const phase = age * (@as(f32, bpm) / 60);
+        const mid = 0.28 + 0.18 * @sin(2 * std.math.pi * phase);
+        const hat = 0.12 + 0.68 * @exp(-10 * @mod(phase * 2, 1));
+        return .{
+            .level = bass * 0.6 + mid * 0.3 + hat * 0.1,
+            .bass = bass,
+            .mid = mid,
+            .treble = hat,
+            .beat = beat,
+            .impact = impact,
+            .energy = 0.22 + bass * 0.52 + mid * 0.25,
+            .brightness = hat * 0.75 + mid * 0.25,
+            .drive = bass * 0.55 + mid * 0.45,
+            .active = 1,
+        };
+    }
+
+    pub fn frame(ns: u64, interval_ns: u64) Snapshot {
+        var result = sample(ns);
+        // The three decays peak exactly on each downbeat. Hold a missed
+        // onset for one frame, never replay a backlog after a blocked pipe.
+        if (ageNs(ns) < @min(interval_ns, 200 * std.time.ns_per_ms)) {
+            result.beat = 1;
+            result.impact = 1;
+            result.bass = 1;
+        }
+        return result;
+    }
+
+    pub fn updateTexture(image: *TextureSnapshot, ns: u64, s: Snapshot) void {
+        const frames: u64 = @intCast(@as(u128, ns) * 48000 / std.time.ns_per_s);
+        // Synthesize only the FFT window, even after long stalls. Integer
+        // frequencies make wrapping the sample clock at one second seamless.
+        var window: texture.Analyzer = .{};
+        for (0..1024) |i| {
+            const t: usize = @intCast((frames % 48000 + 48000 - 1024 + i) % 48000);
+            _ = window.push(0.63 * s.bass * tone(65, t) + 0.35 * s.mid * tone(440, t) + 0.12 * s.treble * tone(6094, t));
+        }
+        const generation = image.generation +% 1;
+        image.* = window.analyze();
+        image.capture_frames = frames;
+        image.generation = generation;
+    }
+};
+
+test "deterministic 124 BPM preview holds a missed kick for one software frame" {
+    const ms = std.time.ns_per_ms;
+    const first = TestBeat.sample(0);
+    try std.testing.expectEqualDeep(first, TestBeat.sample(60 * std.time.ns_per_s));
+    try std.testing.expectEqualDeep(first, TestBeat.sample(15 * std.time.ns_per_s)); // 31 beats
+    try std.testing.expect(TestBeat.sample(483 * ms).beat < 0.001);
+    try std.testing.expect(TestBeat.sample(484 * ms).beat > 0.99);
+    try std.testing.expect(TestBeat.sample(600 * ms).beat < 0.05);
+    const held = TestBeat.frame(600 * ms, 200 * ms);
+    try std.testing.expect(held.beat == 1 and held.impact == 1 and held.bass == 1);
+    try std.testing.expect(TestBeat.frame(800 * ms, 800 * ms).beat < 0.01);
+    try std.testing.expectEqualDeep(held, TestBeat.frame(600 * ms, 200 * ms));
+    try std.testing.expectEqual([_]u8{ 0, 26, 51, 77, 102, 128, 153, 255 }, (Snapshot{
+        .level = -1,
+        .bass = 0.1,
+        .mid = 0.2,
+        .treble = 0.3,
+        .beat = 0.4,
+        .impact = 0.5,
+        .energy = 0.6,
+        .active = 2,
+    }).meter());
+}
+
+test "test beat produces an advancing 512-bin FFT and 512-sample waveform" {
+    var image: TextureSnapshot = .{};
+    TestBeat.updateTexture(&image, 0, TestBeat.sample(0));
+    try std.testing.expect(image.available and image.generation == 1);
+    try std.testing.expect(image.pixels[1] > 200 and image.pixels[130] > 200);
+    try std.testing.expect(std.mem.min(u8, image.pixels[512..]) < 100);
+    try std.testing.expect(std.mem.max(u8, image.pixels[512..]) > 155);
+    const prior = image.pixels;
+    const ns = 200 * std.time.ns_per_ms;
+    TestBeat.updateTexture(&image, ns, TestBeat.sample(ns));
+    try std.testing.expect(image.capture_frames == 9600 and image.generation == 2);
+    try std.testing.expect(!std.mem.eql(u8, &prior, &image.pixels));
+}
 
 /// Render-facing vec4 groups derived from an audio snapshot.
 /// Keep this mapping centralized so base shaders and postprocess passes agree.

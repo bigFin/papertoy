@@ -24,7 +24,7 @@ PT_CORE(texture,papertoySample)
 #undef PT_COLOR
 #undef PT_BIAS
 #undef PT_TEX
-// Directional lookups on PaperToy's 2D channels are equirectangular.
+// Keep the equirectangular overloads on separate lines for the directional fallback.
 vec2 papertoyDirToEquirect(vec3 dir) { vec3 d = normalize(dir);
     return vec2(atan(d.z, d.x) / 6.28318530718 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265359 + 0.5);
 }

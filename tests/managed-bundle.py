@@ -36,8 +36,11 @@ def sample(d, output, reverse, minimum=1):
 
 
 @contextlib.contextmanager
-def child(d, label, *args, expected_exit=0, fps=5):
+def child(d, label, *args, expected_exit=0, fps=5, params=False, extra=None):
     env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
+    if params:
+        env['PAPERTOY_MANAGED_PARAMS'] = '1'
+    env.update(extra or {})
     with (d.logs / (label + '.log')).open('wb') as log, sp.Popen(
             [d.args.renderer, '--all-displays', '--frame-rate', str(fps), *args],
             cwd=d.cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log) as p:
@@ -50,7 +53,7 @@ def child(d, label, *args, expected_exit=0, fps=5):
             f.receipt(d, label, status=hex(status), seq=seq)
         d.children[label] = p
         try:
-            request(0, 0, 0x80)
+            request(0, 0, 0x84 if params else 0x80)
             yield request
             p.stdin.close()
             f.require(p.wait(timeout=4) == expected_exit and not p.stdout.read(), 'unexpected child exit')
@@ -62,6 +65,91 @@ def child(d, label, *args, expected_exit=0, fps=5):
 def plain_graph():
     return dict(version=1, image=dict(source='void mainImage(out vec4 c,in vec2 p){c=vec4(1,0,1,1);}',
                                      channels=[]), assets=manifest()['assets'])
+
+
+def live_params(d, path):
+    full = bytes.fromhex('016400000064008700640000')
+    dim = bytes.fromhex('013200000064008700640000')
+    with child(d, 'params', '--bundle', path, '--no-audio', params=True) as request:
+        before = [sample(d, out, False, 5) for out in outputs]
+        request(4, 1, 0x97, full[:2] + b'\x02' + full[3:])
+        request(4, 2, 0x85, dim)
+        for out in outputs:
+            sample(d, out, False)
+        request(3, 2, 0x83)
+        request(4, 3, 0x85, full)
+        request(2, 3, 0x82)
+        for out, prior in zip(outputs, before):
+            f.require(sample(d, out, False) > prior, 'SET_PARAMS reset feedback')
+        request(5, 4, 0x81, dim + encode(plain_graph()))
+        for out in outputs:
+            f.pixels(d, 'dim-trial-' + out, out, (128, 0, 128))
+        request(3, 4, 0x83)
+        for out, prior in zip(outputs, before):
+            f.require(sample(d, out, False) > prior, 'combined rollback lost history')
+        request(5, 5, 0x81, dim + encode(plain_graph()))
+        request(2, 5, 0x82)
+        f.sway(d, 'output', f.PEER, 'disable')
+        f.pixels(d, 'peer-removed', f.TARGET, (128, 0, 128))
+        f.sway(d, 'output', f.PEER, 'enable')
+        f.pixels(d, 'dim-new-peer', f.PEER, (128, 0, 128))
+        request(4, 6, 0x85, full)
+        request(2, 6, 0x82)
+        request(1, 7, 0x81, encode(plain_graph()))
+        for out in outputs:
+            f.pixels(d, 'inherited-' + out, out, f.MAGENTA)
+        request(2, 7, 0x82)
+
+
+def reservation_failure(d):
+    # Start with one feedback pair per context. Fail the second context's
+    # first additional framebuffer, after the first reservation succeeded.
+    shim = d.root / 'allocation.so'
+    sp.run(['cc', '-shared', '-nostdlib', '-fPIC', '-x', 'c', '-', '-o', shim], check=True, input=b'''
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <string.h>
+        static unsigned (*check)(unsigned);
+        static unsigned status(unsigned target) {
+            static int count;
+            unsigned real = check(target);
+            return ++count == 6 ? 0x8CD6 : real;
+        }
+        void *eglGetProcAddress(const char *name) {
+            void *(*get)(const char *) = dlsym(RTLD_NEXT,"eglGetProcAddress");
+            void *p = get(name);
+            if (!strcmp(name,"glCheckFramebufferStatus")) { check = p; return status; }
+            return p;
+        }
+    ''')
+    doc = manifest()
+    doc['buffers'][0] = dict(id='A', channels=[], source='''
+        void mainImage(out vec4 c, in vec2 p) {
+            c = iAudioVisualStyle.x == 4. ? vec4(0,1,1,1) : vec4(1,0,1,1);
+        }''')
+    path = d.root / 'reservation.ptbundle'
+    path.write_bytes(encode(doc))
+    endpoint = audio['MIC'] + ':capture'
+    params = bytes.fromhex('013202040500008700000000')
+    with audio['watch'](d, 'reservation-watch', [endpoint]), child(
+            d, 'reservation', '--bundle', path, '--audio-reactive', '--audio-capture', 'source',
+            params=True, extra={'LD_PRELOAD': str(shim)}) as request:
+        audio['linked'](d, endpoint)
+        request(4, 1, 0x98, params)
+        for out in outputs:
+            f.pixels(d, 'failed-reservation-' + out, out, f.MAGENTA)
+        request(4, 2, 0x85, params)
+        request(3, 2, 0x83)
+        request(4, 3, 0x85, params)
+        for out in outputs:
+            f.pixels(d, 'prepared-' + out, out, f.MAGENTA)
+        request(2, 3, 0x82)
+        for out in outputs:
+            f.pixels(d, 'buffer-style-' + out, out, (0, 128, 128))
+        request(5, 4, 0x81, bytes.fromhex('016400000000008700000000') + encode(plain_graph()))
+        f.pixels(d, 'trial-no-recipe', f.TARGET, f.MAGENTA)
+        request(3, 4, 0x83)
+        f.pixels(d, 'rollback-style', f.TARGET, (0, 128, 128))
 
 
 def four_buffers():
@@ -222,6 +310,7 @@ def recipe_cycle(d):
 def run(d):
     initial = d.root / 'initial.ptbundle'
     initial.write_bytes(encode(manifest()))
+    live_params(d, initial)
     with d.process('standalone', d.args.renderer, '--bundle', initial, '--frame-rate', '5',
                    extra=f.renderer_env(d)):
         sample(d, f.TARGET, False)
@@ -302,6 +391,7 @@ def main():
         audio['private_audio'](d, stack)
         demand_cycle(d)
         recipe_cycle(d)
+        reservation_failure(d)
         with audio['watch'](d, 'bundle-silent', silent=True):
             run(d)
     f.checkpoint()

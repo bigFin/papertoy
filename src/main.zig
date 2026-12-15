@@ -10,6 +10,7 @@ const gl = @import("zgl");
 const wayland = @import("wayland");
 const zig_args = @import("zig-args");
 const managed = @import("managed.zig");
+const RenderParams = managed.RenderParams;
 const bundle = @import("bundle.zig");
 const screensaver = @import("screensaver.zig");
 const Shader = @import("shader.zig").Shader;
@@ -2222,7 +2223,6 @@ const Paper = struct {
     surface: *WlrSurface,
     /// The shader pipeline being rendered.
     pipeline: PipelineRunner,
-    passes: []const PostProcessConfig = &.{},
     /// Context-local candidate during preparation; previous shader after activation.
     spare: ?*Shader = null,
     spare_runner: ?PipelineRunner = null,
@@ -2291,7 +2291,6 @@ const Paper = struct {
         pipeline_configured.common_source = settings.common_source;
         pipeline_configured.buffers = settings.buffers;
         self.pipeline = try PipelineRunner.create(allocator, pipeline_configured, settings.opacity, settings.gain);
-        self.passes = settings.passes;
 
         errdefer self.pipeline.destroy(allocator);
 
@@ -2384,7 +2383,7 @@ const Paper = struct {
     }
 
     // The owning context is current and the runner fits this destination.
-    // In particular a PT2 swap must not attempt another fallible resize.
+    // A full-runner swap must not attempt another fallible resize.
     fn drawConfigured(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
         std.debug.assert(self.pipeline.base_pass.resolution.width == self.surface.width and
             self.pipeline.base_pass.resolution.height == self.surface.height);
@@ -2407,22 +2406,21 @@ const Paper = struct {
         self.presented = true;
     }
 
-    fn prepare(self: *Paper, source: []const u8, graph: ?*const bundle.Bundle) !void {
+    fn prepare(self: *Paper, source: []const u8, graph: ?*const bundle.Bundle, params: RenderParams, combined: bool) !void {
         try self.surface.makeCurrent();
         const old = self.pipeline.base_pass;
-        if (graph) |b| {
-            var cfg = try PipelineConfig.withPostprocessPasses(
-                b.image,
-                .{ .width = self.surface.width, .height = self.surface.height },
-                old.frame_rate,
-                old.time_modulation,
-                old.visual_modulation,
-                self.passes,
-            );
-            cfg.passes[0].channels = b.slots;
-            cfg.common_source = b.common;
-            cfg.buffers = b.definitions();
-            self.spare_runner = try PipelineRunner.create(self.allocator, cfg, old.opacity, self.pipeline.gain);
+        if (graph != null or combined) {
+            const size = @import("shader.zig").Resolution{ .width = self.surface.width, .height = self.surface.height };
+            var cfg = if (graph) |b| b.pipeline(size, old.frame_rate) else PipelineConfig.legacy(source, size, old.frame_rate, .{}, .{});
+            if (graph == null) cfg.passes[0].channels = cli_channels;
+            var candidate = try PipelineRunner.create(self.allocator, cfg, old.opacity, params.gain());
+            errdefer candidate.destroy(self.allocator);
+            candidate.reserveParams(self.allocator, params) catch |err| {
+                if (combined) return error.ParamResourceLimit;
+                return err;
+            };
+            candidate.installParams(self.allocator, params);
+            self.spare_runner = candidate;
             return;
         }
         self.spare = try Shader.create(self.allocator, source, old.resolution, old.frame_rate, old.opacity, old.time_modulation, old.visual_modulation, cli_channels, null, .image);
@@ -2525,15 +2523,26 @@ const ManagedSet = struct {
     targets: std.ArrayListUnmanaged(*Output) = .empty,
     ready: bool = false,
     last_id: u64 = 0,
-    trial: ?struct { id: u64, source: []u8, graph: ?bundle.Bundle } = null,
+    params_enabled: bool = false,
+    params: RenderParams = .{},
+    audio_enabled: bool = false,
+    trial: ?struct {
+        id: u64,
+        params: RenderParams,
+        // Null means a parameter reservation, never a shader exchange.
+        payload: ?[]u8 = null,
+        source_offset: usize = 0,
+        graph: ?bundle.Bundle = null,
+    } = null,
     confirmed: ?[]u8 = null,
+    source_offset: usize = 0,
     graph: ?bundle.Bundle = null,
 
     fn deinit(self: *ManagedSet) void {
         self.targets.deinit(self.allocator);
         if (self.trial) |*t| {
             if (t.graph) |*b| b.deinit();
-            self.allocator.free(t.source);
+            if (t.payload) |bytes| self.allocator.free(bytes);
         }
         if (self.graph) |*b| b.deinit();
         if (self.confirmed) |s| self.allocator.free(s);
@@ -2561,41 +2570,82 @@ const ManagedSet = struct {
         if (count == 0 or count != papers.len) return false;
         for (papers) |paper| {
             if (paper.shouldStop()) return false;
-            // A previously presented PT2 output may be suspended after a
-            // resize. A smaller graph can recover it without a new configure.
-            if (self.ready and self.graph != null and paper.presented and paper.frame_pacing.resize_suspended) continue;
+            // PT2 and negotiated PT1 can replace a suspended runner without
+            // a new configure. Never skip the first swap of a new output.
+            if (self.ready and (self.graph != null or self.params_enabled) and paper.presented and paper.frame_pacing.resize_suspended) continue;
             if (paper.frame_pacing.resize_suspended or paper.pipeline.frame() == 0) return false;
         }
         return true;
     }
 
+    fn paramsPending(self: *const ManagedSet) bool {
+        return self.trial != null and self.trial.?.payload == null;
+    }
+
+    fn reserveParams(self: *ManagedSet, papers: []const *Paper, id: u64, params: RenderParams) !managed.Status {
+        for (papers) |p| {
+            // A suspended graph needs a successful resize or replacement first.
+            const size = p.pipeline.base_pass.resolution;
+            if (p.frame_pacing.resize_suspended or size.width != p.surface.width or size.height != p.surface.height)
+                return .param_resource_limit;
+        }
+        self.targets.ensureTotalCapacity(self.allocator, papers.len) catch return .param_resource_limit;
+        for (papers, 0..) |p, i| {
+            try p.surface.makeCurrent();
+            p.pipeline.reserveParams(self.allocator, params) catch {
+                for (papers[0..i]) |prepared| {
+                    try prepared.surface.makeCurrent();
+                    prepared.pipeline.cancelParams(self.allocator);
+                }
+                return .param_resource_limit;
+            };
+        }
+        for (papers) |p| self.targets.appendAssumeCapacity(p.surface.output);
+        self.trial = .{ .id = id, .params = params };
+        return .params_prepared;
+    }
+
     fn control(self: *ManagedSet, reader: *managed.Reader, req: managed.Request, papers: []const *Paper, analyzer: *AudioAnalyzer) !managed.Status {
-        if (req.op == .apply) {
+        if (req.op != .finalize and req.op != .rollback) {
             if (req.id <= self.last_id) return .stale_or_no_trial;
             self.last_id = req.id;
             if (self.trial != null) return .busy;
+            const offset: usize = if (req.op == .apply) 0 else RenderParams.size;
+            const params = if (offset == 0) self.params else RenderParams.decode(req.source[0..offset], self.audio_enabled) catch return .invalid_params;
+            if (req.op == .set_params) return self.reserveParams(papers, req.id, params);
+            const source = req.source[offset..];
             var graph: ?bundle.Bundle = if (self.graph != null)
-                bundle.parse(self.allocator, req.source) catch |err| return if (err == error.OutOfMemory) .resource_limit else .invalid_source
+                bundle.parse(self.allocator, source) catch |err| return if (err == error.OutOfMemory) .resource_limit else .invalid_source
             else
                 null;
             defer if (graph) |*b| b.deinit();
-            if (graph == null and std.mem.indexOfScalar(u8, req.source, 0) != null) return .invalid_source;
+            if (graph == null and std.mem.indexOfScalar(u8, source, 0) != null) return .invalid_source;
             std.debug.assert(papers.len > 0 and self.targets.items.len == 0);
             self.targets.ensureTotalCapacity(self.allocator, papers.len) catch |err| {
                 if (graph != null) return .resource_limit;
                 return err;
             };
+            // A shader-only PT1 exchange would reuse the suspended target.
+            // Prepare a full replacement with the committed params instead.
+            var combined = req.op == .apply_with_params;
+            if (self.params_enabled and graph == null) {
+                for (papers) |p| if (p.frame_pacing.resize_suspended) {
+                    combined = true;
+                    break;
+                };
+            }
             // A frame cap or occlusion can defer a configure past APPLY.
             // Resolve every destination before allocating any runner. Do not
             // resize the confirmed graph: if preparation fails its next draw
             // detects the size mismatch and handles the resize normally.
-            if (graph != null) {
+            if (graph != null or combined) {
                 for (papers) |p| _ = try p.surface.handleConfiguration();
             }
             for (papers) |p| self.targets.appendAssumeCapacity(p.surface.output);
             for (papers) |p| {
-                p.prepare(req.source, if (graph) |*b| b else null) catch |err| {
+                p.prepare(source, if (graph) |*b| b else null, params, combined) catch |err| {
                     const status: managed.Status = switch (err) {
+                        error.ParamResourceLimit => .param_resource_limit,
                         error.ShaderFailedToCompile => .compile_error,
                         error.ProgramFailedToLink => if (graph != null) .compile_error else .link_error,
                         error.FeedbackBudgetExceeded, error.FeedbackTextureTooLarge, error.TargetAllocationFailed, error.FramebufferIncomplete, error.FeedbackMipmapFailed, error.ChannelUploadFailed, error.OutOfMemory => if (graph != null) .resource_limit else return err,
@@ -2608,13 +2658,13 @@ const ManagedSet = struct {
                 };
             }
             // Move the backing allocation together with its borrowed slices.
-            self.trial = .{ .id = req.id, .source = reader.payload, .graph = graph };
+            self.trial = .{ .id = req.id, .payload = reader.payload, .source_offset = offset, .graph = graph, .params = params };
             reader.payload = &.{};
             if (graph) |*b| analyzer.requestTexture(b.audio or self.graph.?.audio);
             graph = null;
             for (papers) |p| p.exchange();
             for (papers) |p| {
-                if (self.graph != null) {
+                if (p.spare_runner != null) {
                     try p.surface.makeCurrent();
                     try p.drawConfigured(analyzer.snapshot(), &analyzer.image, false);
                 } else try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
@@ -2623,13 +2673,25 @@ const ManagedSet = struct {
         }
         const trial = self.trial orelse return .stale_or_no_trial;
         if (req.id != trial.id) return .stale_or_no_trial;
+        if (trial.payload == null) {
+            for (papers) |p| {
+                try p.surface.makeCurrent();
+                if (req.op == .rollback) {
+                    p.pipeline.cancelParams(self.allocator);
+                } else {
+                    p.pipeline.installParams(self.allocator, trial.params);
+                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image, false);
+                }
+            }
+            return if (req.op == .rollback) .rolled_back else .finalized;
+        }
         if (req.op == .finalize) return .finalized;
         for (papers) |p| p.exchange();
         for (papers) |p| {
             p.drawFrame(analyzer.snapshot(), &analyzer.image, false) catch |err| {
-                // The confirmed graph owns the output again even if it no
-                // longer fits. Resume on a fresh configure or a new APPLY.
-                if (self.graph != null and err == error.ResizeSuspended) continue;
+                // A full exchange restores ownership even if the parked
+                // runner no longer fits. A configure or replacement can resume it.
+                if (p.spare_runner != null and err == error.ResizeSuspended) continue;
                 return err;
             };
         }
@@ -2639,18 +2701,22 @@ const ManagedSet = struct {
     // Only after the decision fence. No more fallible rendering is allowed
     // between adopting source bytes and replying to the controller.
     fn finish(self: *ManagedSet, papers: []const *Paper, finalized: bool, analyzer: *AudioAnalyzer) !void {
-        for (papers) |p| try p.discardSpare();
-        const source = self.trial.?.source;
-        if (finalized) {
-            if (self.graph) |*b| b.deinit();
-            self.graph = self.trial.?.graph;
-            if (self.confirmed) |s| self.allocator.free(s);
-            self.confirmed = source;
-        } else {
-            if (self.trial.?.graph) |*b| b.deinit();
-            self.allocator.free(source);
+        const trial = &self.trial.?;
+        if (trial.payload) |payload| {
+            for (papers) |p| try p.discardSpare();
+            if (finalized) {
+                if (self.graph) |*b| b.deinit();
+                self.graph = trial.graph;
+                if (self.confirmed) |s| self.allocator.free(s);
+                self.confirmed = payload;
+                self.source_offset = trial.source_offset;
+            } else {
+                if (trial.graph) |*b| b.deinit();
+                self.allocator.free(payload);
+            }
+            if (self.graph) |*b| analyzer.requestTexture(b.audio);
         }
-        if (self.graph) |*b| analyzer.requestTexture(b.audio);
+        if (finalized) self.params = trial.params;
         self.trial = null;
         self.targets.clearRetainingCapacity();
     }
@@ -2728,6 +2794,12 @@ pub fn main() !u8 {
         const validator = @import("validator.zig");
         const argv = std.os.argv[1..];
         const arg = std.mem.span(argv[0]);
+        if (std.mem.eql(u8, arg, "--preview-live-glsl")) return validator.runLive(.live, argv[1..]);
+        if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return validator.runLive(.live_gpu, argv[1..]);
+        for (argv) |raw| {
+            const token = std.mem.span(raw);
+            if (std.mem.startsWith(u8, token, "--preview-test-beat") or std.mem.startsWith(u8, token, "--preview-meter")) return 3;
+        }
         const bundled = argv.len >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "--bundle");
         const params = argv[if (bundled) @as(usize, 2) else 1..];
         if (std.mem.eql(u8, arg, "--export-still-glsl") or std.mem.eql(u8, arg, "--export-still")) {
@@ -2738,8 +2810,7 @@ pub fn main() !u8 {
         if (params.len == 0) {
             if (std.mem.eql(u8, arg, "--validate-glsl")) return validator.run(.validate, bundled);
             if (std.mem.eql(u8, arg, "--preview-glsl") or std.mem.eql(u8, arg, "--preview-still")) return validator.run(.preview, bundled);
-            if (std.mem.eql(u8, arg, "--preview-live-glsl") or std.mem.eql(u8, arg, "--preview-live")) return validator.run(.live, bundled);
-            if (std.mem.eql(u8, arg, "--preview-live-gpu-glsl")) return validator.run(.live_gpu, bundled);
+            if (std.mem.eql(u8, arg, "--preview-live")) return validator.run(.live, bundled);
         }
     }
 
@@ -2907,7 +2978,18 @@ pub fn main() !u8 {
     } else null;
     var next_quiet_check_ns: u64 = 0;
 
-    var group = ManagedSet{ .allocator = allocator };
+    var group = ManagedSet{
+        .allocator = allocator,
+        .params_enabled = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED_PARAMS") orelse "", "1"),
+        .audio_enabled = audio.capture,
+        .params = .{
+            .brightness = brightness,
+            .time = audio.time,
+            .visual = audio.visual,
+            .recipe = if (audio.recipe) |pass| pass.effect else null,
+            .strength = if (audio.recipe) |pass| pass.strength else 1,
+        },
+    };
     defer group.deinit();
     if (bundle_path) |path| {
         group.confirmed = bundle.readFile(allocator, path) catch |err| {
@@ -3153,7 +3235,7 @@ pub fn main() !u8 {
     var shader_validated = false;
 
     var next_audio_debug_ns: u64 = 0;
-    var reader = managed.Reader{ .version = version };
+    var reader = managed.Reader{ .version = version, .params = group.params_enabled };
     defer reader.reset(allocator);
 
     while (!terminating.load(.monotonic)) {
@@ -3186,7 +3268,15 @@ pub fn main() !u8 {
             settings.channels = b.slots;
             settings.common_source = b.common;
             settings.buffers = b.definitions();
-        } else settings.source = group.confirmed orelse shader_source;
+        } else settings.source = if (group.confirmed) |bytes| bytes[group.source_offset..] else shader_source;
+        var recipe: [1]PostProcessConfig = undefined;
+        if (is_managed) {
+            settings.gain = group.params.gain();
+            settings.time_modulation = group.params.time;
+            settings.visual_modulation = group.params.visual;
+            recipe[0] = .{ .effect = group.params.recipe, .strength = group.params.strength };
+            settings.passes = if (group.params.recipe != null) &recipe else &.{};
+        }
         pruneStoppedPapers(&papers);
         registry_listener.pruneRemovedOutputs();
         for (registry_listener.outputs.items) |output| {
@@ -3229,7 +3319,13 @@ pub fn main() !u8 {
             }
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
                 const first = !paper.presented;
-                paper.drawFrame(audio_snapshot, &audio_analyzer.image, options.options.@"audio-overlay") catch |err| {
+                // Keep rendering the old state, but defer any pending size
+                // change until the reservation has been installed or dropped.
+                const draw = if (group.paramsPending()) blk: {
+                    try paper.surface.makeCurrent();
+                    break :blk paper.drawConfigured(audio_snapshot, &audio_analyzer.image, false);
+                } else paper.drawFrame(audio_snapshot, &audio_analyzer.image, options.options.@"audio-overlay");
+                draw catch |err| {
                     if (err == error.ResizeSuspended) {
                         i += 1;
                         continue;
@@ -3265,7 +3361,7 @@ pub fn main() !u8 {
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
-                try managed.reply(version, 0, .ready);
+                try managed.reply(version, 0, if (reader.params) .ready_params else .ready);
                 group.ready = true;
                 group.targets.clearRetainingCapacity();
             }
@@ -3282,9 +3378,9 @@ pub fn main() !u8 {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
                         return err;
                     };
-                    if (status == .swapped or status == .rolled_back or status == .finalized) {
+                    if (status == .swapped or status == .params_prepared or status == .rolled_back or status == .finalized) {
                         if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
-                        if (status != .swapped) try group.finish(papers.items, status == .finalized, &audio_analyzer);
+                        if (status == .rolled_back or status == .finalized) try group.finish(papers.items, status == .finalized, &audio_analyzer);
                     }
                     try managed.reply(version, req.id, status);
                 },

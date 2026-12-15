@@ -41,6 +41,19 @@ history between frames. Stills start at 0.75 s; with buffers they run eight
 frames (0–7) at 1/60 s intervals and return only the last. Export axes must
 be 1–4096 with at most 4096 × 2160 pixels.
 
+Only `--preview-live-glsl` and `--preview-live-gpu-glsl` accept these options:
+
+- `--preview-test-beat 01640300054b008700640000` supplies a synthetic 124 BPM
+  signal without opening an audio device. The argument is the 12-byte
+  [render record](#live-render-parameters-pt1-and-pt2) as 24 hex digits.
+  This example enables both modulations and Shock Ring at 75%.
+- Add `--preview-test-beat-channel0` for a synthetic 512×2 FFT and waveform
+  on plain GLSL's `iChannel0`. Bundles use their declared audio slots instead.
+- `--preview-meter` changes the header to `papertoy-live/2 384 216 rgba8 meter8\n`.
+  Each frame begins with eight bytes (level, bass, mid, treble, beat, impact,
+  energy, active, each scaled to 0–255) followed by 331,776 RGBA bytes.
+  Without a test beat the meter reads zero.
+
 ## PTBND001
 
 Concatenate the following, without alignment padding, terminators or footer:
@@ -101,7 +114,7 @@ with its original 1 MiB limit and status codes. Never mix versions.
 
 Each record starts with 16 bytes: `PT`, byte `0x02`, one opcode byte,
 big-endian u64 sequence, big-endian u32 byte count (Python `>2sBBQI`).
-Replies have no body. Only APPLY (`0x01`) carries bytes: one complete
+Replies have no body. By default only APPLY (`0x01`) carries bytes: one complete
 bundle, 1 byte through 80 MiB. Use increasing nonzero sequences even after
 rejection. Wait for READY, then for SWAPPED before sending FINALIZE (`0x02`)
 or ROLLBACK (`0x03`) with the trial sequence and zero length.
@@ -135,3 +148,30 @@ EOF is not a decision acknowledgement.
 While a trial is pending, either graph can keep an authorized audio texture
 active. When neither needs it, PaperToy clears FFT history, pixels and the
 channel clock. A later graph starts silent until fresh samples arrive.
+
+## Live render parameters (PT1 and PT2)
+
+Set `PAPERTOY_MANAGED_PARAMS=1` on the managed child. Wait for `84`
+READY_PARAMS instead of `80` before using either new operation. Both take
+new increasing transaction IDs and share the existing one-trial limit.
+
+- `04` SET_PARAMS takes exactly one record. `85` PARAMS_PREPARED means all
+  outputs reserved any needed postprocess resources. FINALIZE draws with
+  the new settings before replying; ROLLBACK discards the reservation.
+  Neither recompiles the user shader or clears feedback.
+- `05` APPLY_WITH_PARAMS takes a record followed by an ordinary APPLY body.
+  The 1 or 80 MiB cap applies only to that body. SWAPPED includes the new
+  settings; ROLLBACK restores both the previous shader and settings. In
+  either protocol, if a resized output cannot allocate the restored targets,
+  rollback still completes. The output keeps its last frame until another
+  configure or a replacement that fits, such as a trial without a recipe.
+
+The record uses big-endian `>6B3H`: schema `1`, brightness (0–100), flags
+(bit 0 time, bit 1 visual), style (0–4: blend, pulse, drift, strobe, heat),
+recipe (0–5: none, soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring),
+recipe strength (0–100), time and visual strengths (each 0–1000), then zero.
+All strengths are percentages. Without authorized capture, flags and recipe
+must be zero. This protocol cannot change capture or channel selection.
+`97` INVALID_PARAMS and `98` PARAM_RESOURCE_LIMIT consume the ID without
+changing the running wallpaper. Subsequent APPLYs and new outputs inherit
+the last finalized settings.

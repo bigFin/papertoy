@@ -171,6 +171,8 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\uniform vec4 uAudioState;
     \\uniform vec4 uAudioVisualizer;
     \\uniform float uTime;
+    \\uniform float uShockAge;
+    \\uniform float uShockStrength;
     \\uniform int uEffect;
     \\uniform float uPapertoyOutputOpacity;
     \\
@@ -238,8 +240,9 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\}
     \\
     \\vec4 applyImpactFlash(vec2 uv) {
-    \\    vec2 centered = uv - 0.5;
-    \\    float radius = length(centered);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
     \\    float beat = uAudioState.x;
     \\    float impact = uAudioVisualizer.x;
     \\    float brightness = uAudioVisualizer.w;
@@ -255,29 +258,25 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\}
     \\
     \\vec4 applyShockRing(vec2 uv) {
-    \\    vec2 centered = uv - 0.5;
-    \\    float radius = length(centered);
-    \\    float angle = atan(centered.y, centered.x);
-    \\    float beat = uAudioState.x;
-    \\    float impact = uAudioVisualizer.x;
-    \\    float drive = uAudioVisualizer.z;
-    \\    float brightness = uAudioVisualizer.w;
-    \\    float phase = fract(uTime * 0.12 + impact * 0.18 + beat * 0.12);
-    \\    float ring_radius = mix(0.12, 0.78, phase);
-    \\    float ring_width = 0.035 + impact * 0.05;
-    \\    float ring_activity = clamp(beat + impact + drive * 0.5 + brightness * 0.25, 0.0, 1.0);
-    \\    float ring = (1.0 - smoothstep(ring_width, ring_width + 0.20, abs(radius - ring_radius))) * ring_activity;
-    \\    float ripple = sin((radius * 68.0) - (uTime * 7.0) + angle * 4.0) * ring;
-    \\    vec2 direction = normalize(centered + vec2(0.0001));
-    \\    vec2 warp = direction * (ripple * (0.006 + impact * 0.018));
-    \\    vec4 red = sampleInput(uv + warp * 1.4);
-    \\    vec4 green = sampleInput(uv - warp * 0.6);
-    \\    vec4 blue = sampleInput(uv + vec2(-warp.y, warp.x));
+    \\    if (uShockStrength <= 0.0) return sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    float phase = clamp(uShockAge / 0.42, 0.0, 1.0);
+    \\    float distanceToFront = radius - mix(0.08, length(aspect) * 0.5, phase);
+    \\    float ring = (1.0 - smoothstep(0.008, 0.052, abs(distanceToFront)))
+    \\                 * (1.0 - smoothstep(0.48, 1.0, phase)) * uShockStrength;
+    \\    if (ring <= 0.0) return sampleInput(uv);
+    \\    float angle = atan(p.y, p.x);
+    \\    vec2 direction = vec2(cos(angle), sin(angle));
+    \\    vec2 warp = direction * (0.022 * sin(distanceToFront * 80.0) * ring);
+    \\    vec4 red = sampleInput(uv + warp * 1.4 / aspect);
+    \\    vec4 green = sampleInput(uv - warp * 0.6 / aspect);
+    \\    vec4 blue = sampleInput(uv + vec2(-warp.y, warp.x) / aspect);
     \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
     \\    vec3 color = sampleColor.rgb;
-    \\    color = mix(color, vec3(0.98, 0.72, 0.38), ring * impact * 0.24);
-    \\    color = ((color - 0.5) * (1.0 + ring * (0.35 + drive * 0.25))) + 0.5;
-    \\    color += vec3(0.16, 0.06, 0.22) * ring * brightness;
+    \\    color = mix(color, vec3(0.98, 0.72, 0.38), ring * 0.35);
+    \\    color += vec3(0.12, 0.06, 0.18) * ring;
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
@@ -309,6 +308,8 @@ pub const PostProcessProgram = struct {
     audio_state_uniform: ?u32,
     audio_visualizer_uniform: ?u32,
     time_uniform: ?u32,
+    shock_age_uniform: ?u32,
+    shock_strength_uniform: ?u32,
     effect_uniform: ?u32,
     strength_uniform: ?u32,
     output_opacity_uniform: ?u32,
@@ -362,6 +363,8 @@ pub const PostProcessProgram = struct {
             .audio_state_uniform = program.uniformLocation("uAudioState"),
             .audio_visualizer_uniform = program.uniformLocation("uAudioVisualizer"),
             .time_uniform = program.uniformLocation("uTime"),
+            .shock_age_uniform = program.uniformLocation("uShockAge"),
+            .shock_strength_uniform = program.uniformLocation("uShockStrength"),
             .effect_uniform = program.uniformLocation("uEffect"),
             .strength_uniform = program.uniformLocation("uStrength"),
             .output_opacity_uniform = program.uniformLocation("uPapertoyOutputOpacity"),
@@ -374,6 +377,67 @@ pub const PostProcessProgram = struct {
     }
 };
 
+const Shock = struct {
+    onset_ns: ?u64 = null,
+    peak: f32 = 0,
+    armed: bool = true,
+
+    const Pulse = struct { age: f32 = 0, strength: f32 = 0 };
+
+    fn update(self: *Shock, now_ns: u64, s: AudioSnapshot, strength: f32) Pulse {
+        if (s.active <= 0 or strength <= 0) {
+            // Kill the tail immediately but keep the refractory deadline
+            // across a single silent block between two peaks.
+            self.armed = true;
+            self.peak = 0;
+            return .{};
+        }
+        const transient = @max(s.beat, s.impact);
+        if (transient < 0.36) self.armed = true;
+        if (self.armed and transient >= 0.45) {
+            self.armed = false;
+            if (self.onset_ns == null or now_ns - self.onset_ns.? >= 140 * std.time.ns_per_ms) {
+                self.onset_ns = now_ns;
+                self.peak = transient;
+            }
+        }
+        if (self.peak == 0) return .{};
+        const age = now_ns - self.onset_ns.?;
+        if (age >= 420 * std.time.ns_per_ms) return .{};
+        return .{ .age = @as(f32, @floatFromInt(age)) / std.time.ns_per_s, .strength = self.peak * strength };
+    }
+};
+
+test "shock launches on an onset, rejects rapid retriggers and sustained highs, and stops in silence" {
+    var shock: Shock = .{};
+    const kick = AudioSnapshot{ .active = 1, .beat = 0.8 };
+    const quiet = AudioSnapshot{ .active = 1, .impact = 0.2 };
+    const ms = std.time.ns_per_ms;
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(0, quiet, 1));
+    try std.testing.expectEqual(Shock.Pulse{ .strength = 0.4 }, shock.update(ms, kick, 0.5));
+    _ = shock.update(50 * ms, quiet, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), shock.update(101 * ms, kick, 1).age, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), shock.update(201 * ms, kick, 1).age, 0.0001);
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(421 * ms, kick, 1));
+    _ = shock.update(440 * ms, quiet, 1);
+    try std.testing.expectEqual(Shock.Pulse{ .strength = 1 }, shock.update(480 * ms, .{ .active = 1, .impact = 1 }, 1));
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(490 * ms, .{}, 1));
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(500 * ms, quiet, 1));
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(505 * ms, kick, 1));
+    try std.testing.expectEqual(Shock.Pulse{}, shock.update(510 * ms, kick, 0));
+    try std.testing.expectEqual(Shock.Pulse{ .strength = 0.8 }, shock.update(620 * ms, kick, 1));
+}
+
+test "equal pixel offsets have equal radial distance in portrait and ultrawide" {
+    for ([_]f32{ 1440, 3440 }, [_]f32{ 3440, 1440 }) |w, h| {
+        const short = @min(w, h);
+        const x = (360 / w) * (w / short);
+        const y = (360 / h) * (h / short);
+        try std.testing.expectApproxEqAbs(x, y, 0.000001);
+        try std.testing.expectApproxEqAbs(@as(f32, 360), x / (h / short) * h, 0.001);
+    }
+}
+
 pub const PostProcessPass = struct {
     resolution: shader.Resolution,
     effect: ?PostProcessEffect = null,
@@ -381,6 +445,7 @@ pub const PostProcessPass = struct {
     strength: f32 = 1.0,
     started: bool = false,
     first_rendered: std.time.Instant = undefined,
+    shock: Shock = .{},
 
     pub fn init(resolution: shader.Resolution, effect: PostProcessEffect) PostProcessPass {
         return .{
@@ -413,7 +478,7 @@ pub const PostProcessPass = struct {
 
         var audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot).withEffectStrength(self.strength);
         if (self.effect != null) {
-            // Built-in Heat, Flash and Ring also read bass, beat and drive directly.
+            // Built-ins also read raw bass, beat and drive directly.
             audio_uniforms.bands[1] *= self.strength;
             audio_uniforms.state[0] *= self.strength;
             audio_uniforms.visualizer[2] *= self.strength;
@@ -427,6 +492,11 @@ pub const PostProcessPass = struct {
         setUniform4f(program.audio_state_uniform, audio_uniforms.state);
         setUniform4f(program.audio_visualizer_uniform, audio_uniforms.visualizer);
         gl.uniform1f(program.time_uniform, total_time / std.time.ns_per_s);
+        if (self.effect == .shock_ring) {
+            const pulse = self.shock.update(now.since(self.first_rendered), snapshot, self.strength);
+            gl.uniform1f(program.shock_age_uniform, pulse.age);
+            gl.uniform1f(program.shock_strength_uniform, pulse.strength);
+        }
         gl.uniform1f(program.strength_uniform, self.strength);
         if (self.effect != null) gl.uniform1f(program.output_opacity_uniform, opacity);
         gl.uniform1i(program.effect_uniform, if (self.effect) |effect| effect.shaderValue() else -1);

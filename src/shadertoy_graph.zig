@@ -185,6 +185,13 @@ pub const Graph = struct {
         };
     }
 
+    // Buffers share the image's frame clock, but pack their own visual uniforms.
+    pub fn setVisualModulation(self: *Graph, visual: shader.VisualModulation) void {
+        for (self.buffers) |entry| if (entry) |b| {
+            b.pass.visual_modulation = visual;
+        };
+    }
+
     pub fn renderBuffers(self: *Graph, image: *shader.Shader, state: *const shader.FrameState) !void {
         if (self.invalid) return error.FeedbackResizeIncomplete;
         for (&self.buffers, 0..) |*entry, i| if (entry.*) |*b| {

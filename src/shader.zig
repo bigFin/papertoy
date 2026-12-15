@@ -16,22 +16,33 @@ pub const TimeModulation = struct {
     enabled: bool = false,
     strength: f32 = 1.0,
 
-    fn advance(self: TimeModulation, shader_time: *f32, delta: f32, payload: AudioUniformPayload) f32 {
-        const modulated = delta * payload.timeMultiplier(self.strength);
+    fn advance(self: TimeModulation, shader_time: *f64, delta: f32, payload: AudioUniformPayload) f32 {
+        const modulated = if (self.enabled) delta * payload.timeMultiplier(self.strength) else delta;
         const next = shader_time.* + modulated;
         // Pipeline files can supply larger strengths than the CLI. Never
         // persist an overflow into subsequent frames, even after silence.
-        if (!std.math.isFinite(next)) return 0;
+        if (!std.math.isFinite(next) or @abs(next) > std.math.floatMax(f32)) return 0;
         shader_time.* = next;
         return modulated;
     }
 };
 
+test "switching modulation off changes speed without rewinding the clock" {
+    const loud = AudioUniformPayload.fromSnapshot(.{ .impact = 1, .drive = 1, .energy = 1 });
+    var time: f64 = 0;
+    var modulation = TimeModulation{ .strength = 10 };
+    for ([_]bool{ false, true, false, true }, [_]f64{ 1, 21, 22, 42 }) |enabled, expected| {
+        modulation.enabled = enabled;
+        _ = modulation.advance(&time, 1, loud);
+        try std.testing.expectEqual(expected, time);
+    }
+}
+
 test "sustained maximum modulation keeps shader time finite and silence restores normal speed" {
     const loud = AudioUniformPayload.fromSnapshot(.{ .impact = 1, .drive = 1, .energy = 1 });
     const silent = AudioUniformPayload.fromSnapshot(.{});
     const modulation = TimeModulation{ .enabled = true, .strength = 10 };
-    var shader_time: f32 = 0;
+    var shader_time: f64 = 0;
     for (0..36000) |_| {
         const delta = modulation.advance(&shader_time, 1.0 / 60.0, loud);
         try std.testing.expectApproxEqAbs(@as(f32, 20.0 / 60.0), delta, 0.00001);
@@ -68,6 +79,52 @@ const VERTEX_SHADER_SOURCE =
     \\}
 ;
 const SHADERTOY_PREAMBLE = @embedFile("shadertoy_preamble.glsl");
+// Erase only the helper body, not its newline. User __LINE__ and mapped
+// diagnostics must not depend on which overloads the shader defines.
+fn withoutHelper(comptime text: []const u8, comptime signature: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, text, signature).?;
+    const end = std.mem.indexOfScalarPos(u8, text, start, '\n').?;
+    return text[0..start] ++ text[end..];
+}
+
+const preambles = blk: {
+    @setEvalBranchQuota(100000);
+    const simple = "vec4 texture(sampler2D s, vec3 dir)";
+    const biased = "vec4 texture(sampler2D s, vec3 dir, float bias)";
+    const no_simple = withoutHelper(SHADERTOY_PREAMBLE, simple);
+    break :blk [_][]const u8{
+        SHADERTOY_PREAMBLE, no_simple, withoutHelper(SHADERTOY_PREAMBLE, biased), withoutHelper(no_simple, biased),
+    };
+};
+
+const mapped_preambles = blk: {
+    var result: [preambles.len][]const u8 = undefined;
+    for (preambles, 0..) |text, i| result[i] = text ++ "\n#line 1 1\n";
+    break :blk result;
+};
+
+fn textureConflict(log: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "texture") == null) continue;
+        for ([_][]const u8{ "redefin", "already defined", "already has a body", "duplicate", "previously defined" }) |reason| {
+            if (std.ascii.indexOfIgnoreCase(line, reason) != null) return true;
+        }
+    }
+    return false;
+}
+
+test "each directional fallback leaves all 48 preamble lines in place" {
+    for (preambles, 0..) |prefix, mask| {
+        try std.testing.expectEqual(48, std.mem.count(u8, prefix, "\n"));
+        try std.testing.expect(std.mem.endsWith(u8, prefix, "\n"));
+        try std.testing.expectEqual(mask & 1 == 0, std.mem.indexOf(u8, prefix, "vec3 dir) { return papertoySample") != null);
+        try std.testing.expectEqual(mask & 2 == 0, std.mem.indexOf(u8, prefix, "vec3 dir, float bias)") != null);
+    }
+    try std.testing.expect(textureConflict("error: function `texture' redefined"));
+    try std.testing.expect(!textureConflict("error: no matching function texture\nerror: main redefined"));
+}
+
 pub const PassRole = enum { image, buffer };
 pub const FrameState = struct {
     time: f32,
@@ -381,16 +438,14 @@ pub const Shader = struct {
     premultiply_uniform: ?u32,
     /// The current frame number. Increments by one each time the shader is rendered.
     frame: u32 = 0,
-    /// The first time the shader was rendered.
-    first_rendered: std.time.Instant = undefined,
     /// The last time the shader was rendered.
     last_rendered: std.time.Instant = undefined,
     /// Optional audio-driven time modulation for existing iTime-based shaders.
     time_modulation: TimeModulation = .{},
     /// Optional generic audio-driven visual modulation wrapper.
     visual_modulation: VisualModulation = .{},
-    /// The time value currently exposed to the shader.
-    shader_time: f32 = 0,
+    /// Keep sub-frame increments even after days of continuous playback.
+    shader_time: f64 = 0,
 
     pub const Error = Allocator.Error || error{
         /// Failed to compile the shader.
@@ -421,45 +476,44 @@ pub const Shader = struct {
             return error.VertexFailedToCompile;
         }
 
-        const frag = gl.Shader.create(.fragment);
-        defer frag.delete();
-        {
-            const prefix = if (mode == .mapped_diagnostic) SHADERTOY_PREAMBLE ++ "\n#line 1 1\n" else SHADERTOY_PREAMBLE;
+        const prefixes = if (mode == .mapped_diagnostic) mapped_preambles else preambles;
+        for (prefixes, 0..) |preamble, attempt| {
+            const frag = gl.Shader.create(.fragment);
+            defer frag.delete();
             // OpenGL concatenates these strings directly. Keep the postamble's
             // #undef on its own line even if the shader ends without a newline.
             const postamble = if (role == .image) SHADERTOY_POSTAMBLE else BUFFER_POSTAMBLE;
             const suffix = if (mode == .mapped_diagnostic) "\n#line 1 2\n" ++ postamble else "\n" ++ postamble;
             if (common_source) |common|
-                frag.source(5, &.{ prefix[0..], clean_common orelse common, "\n", clean_source orelse source, suffix[0..] })
+                frag.source(5, &.{ preamble, clean_common orelse common, "\n", clean_source orelse source, suffix[0..] })
             else
-                frag.source(3, &.{ prefix[0..], clean_source orelse source, suffix[0..] });
+                frag.source(3, &.{ preamble, clean_source orelse source, suffix[0..] });
             frag.compile();
 
-            const frag_compiled = frag.get(.compile_status) == gl.binding.TRUE;
-            if (!frag_compiled) {
-                if (label) |name| std.debug.print("[{s}] ", .{name});
+            if (frag.get(.compile_status) != gl.binding.TRUE) {
+                if (attempt != 0) continue;
                 gl.binding.getShaderInfoLog(@intFromEnum(frag), log.len, &used, &log);
-                std.log.err(if (mode == .render) "failed to compile shader!\nThis might mean the shader is broken, or that it uses features of GLSL\nthat are beyond 3.30 core.\n\nShader log:\n{s}" else "fragment compile: {s}", .{log[0..@intCast(used)]});
-                if (mode != .mapped_diagnostic) noteMissingMainImage(log[0..@intCast(used)]);
-                return error.ShaderFailedToCompile;
+                if (textureConflict(log[0..@intCast(used)])) continue;
+                break;
             }
-        }
 
-        const program = gl.Program.create();
-        errdefer program.delete();
-
-        program.attach(vert);
-        program.attach(frag);
-        program.link();
-        const program_linked = program.get(.link_status) == gl.binding.TRUE;
-        if (!program_linked) {
+            const program = gl.Program.create();
+            program.attach(vert);
+            program.attach(frag);
+            program.link();
+            if (program.get(.link_status) == gl.binding.TRUE) return program;
+            defer program.delete();
+            if (attempt != 0) continue;
             if (label) |name| std.debug.print("[{s}] ", .{name});
             gl.binding.getProgramInfoLog(@intFromEnum(program), log.len, &used, &log);
             std.log.err(if (mode == .render) "failed to link shader program!\n\nProgram log:\n{s}" else "program link: {s}", .{log[0..@intCast(used)]});
             if (mode != .mapped_diagnostic) noteMissingMainImage(log[0..@intCast(used)]);
             return error.ProgramFailedToLink;
         }
-        return program;
+        if (label) |name| std.debug.print("[{s}] ", .{name});
+        std.log.err(if (mode == .render) "failed to compile shader!\nThis might mean the shader is broken, or that it uses features of GLSL\nthat are beyond 3.30 core.\n\nShader log:\n{s}" else "fragment compile: {s}", .{log[0..@intCast(used)]});
+        if (mode != .mapped_diagnostic) noteMissingMainImage(log[0..@intCast(used)]);
+        return error.ShaderFailedToCompile;
     }
 
     /// Create the shader program with the given source code and parameters.
@@ -475,7 +529,7 @@ pub const Shader = struct {
         self.* = .{
             .program = program,
             .uniforms = .init(.{
-                .resolution = .{ @floatFromInt(resolution.width), @floatFromInt(resolution.height), 0 },
+                .resolution = .{ @floatFromInt(resolution.width), @floatFromInt(resolution.height), 1 },
                 .frame_rate = @floatFromInt(frame_rate),
             }),
             .resolution = resolution,
@@ -520,25 +574,13 @@ pub const Shader = struct {
     }
 
     pub fn beginFrame(self: *Shader, snapshot: AudioSnapshot, texture: ?*const audio.TextureSnapshot) !FrameState {
-        if (self.frame == 0) {
-            self.first_rendered = try std.time.Instant.now();
-            self.last_rendered = self.first_rendered;
-        }
-
         const now = try std.time.Instant.now();
-        const total_ns: f32 = @floatFromInt(now.since(self.first_rendered));
-        const delta_ns: f32 = @floatFromInt(now.since(self.last_rendered));
-
-        var delta = delta_ns / std.time.ns_per_s;
+        const delta_ns: f32 = if (self.frame == 0) 0 else @floatFromInt(now.since(self.last_rendered));
         const payload = AudioUniformPayload.fromSnapshot(snapshot);
-        if (self.time_modulation.enabled) {
-            delta = self.time_modulation.advance(&self.shader_time, delta, payload);
-        } else {
-            self.shader_time = total_ns / std.time.ns_per_s;
-        }
+        const delta = self.time_modulation.advance(&self.shader_time, delta_ns / std.time.ns_per_s, payload);
         self.last_rendered = now;
         return .{
-            .time = self.shader_time,
+            .time = @floatCast(self.shader_time),
             .time_delta = delta,
             .frame_rate = @floatFromInt(self.frame_rate),
             .frame = self.frame,
@@ -555,7 +597,7 @@ pub const Shader = struct {
     pub fn renderFrameWithOutput(self: *Shader, state: *const FrameState, opacity: f32, premultiply: bool) void {
         if (state.audio_texture) |texture| self.updateAudioTexture(texture);
         const data = &self.uniforms.data;
-        data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 0 };
+        data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 1 };
         data.frame_rate = state.frame_rate;
         data.frame = @intCast(state.frame);
         data.time = state.time;

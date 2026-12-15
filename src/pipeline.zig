@@ -9,6 +9,7 @@ const pipeline_config = @import("pipeline_config.zig");
 const postprocess = @import("postprocess.zig");
 const shader = @import("shader.zig");
 const Graph = @import("shadertoy_graph.zig").Graph;
+const RenderParams = @import("managed.zig").RenderParams;
 
 pub const PipelineConfig = pipeline_config.PipelineConfig;
 
@@ -90,14 +91,58 @@ pub const PipelineRunner = struct {
         return self;
     }
 
-    pub fn destroy(self: *PipelineRunner, allocator: Allocator) void {
+    // Managed shaders and previews have at most one built-in pass. Allocate
+    // it in its owning context but keep the draw count zero until FINALIZE.
+    pub fn reserveParams(self: *PipelineRunner, allocator: Allocator, params: RenderParams) !void {
+        const effect = params.recipe orelse return;
+        if (self.post_pass_count != 0) return;
+        std.debug.assert(self.post_passes == null);
+        const size = self.base_pass.resolution;
+        errdefer self.releasePost(allocator);
+        self.post_passes = try allocator.alloc(postprocess.PostProcessPass, 1);
+        self.post_passes.?[0] = .init(size, effect);
+        self.render_targets = try allocator.alloc(postprocess.RenderTarget, 1);
+        self.render_targets.?[0] = try .init(size);
+        self.render_target_count = 1;
+        self.post_program = try .init(allocator);
+    }
+
+    pub fn cancelParams(self: *PipelineRunner, allocator: Allocator) void {
+        if (self.post_pass_count == 0) self.releasePost(allocator);
+    }
+
+    pub fn installParams(self: *PipelineRunner, allocator: Allocator, params: RenderParams) void {
+        self.gain = params.gain();
+        self.base_pass.time_modulation = params.time;
+        self.base_pass.visual_modulation = params.visual;
+        if (self.graph) |g| g.setVisualModulation(params.visual);
+        if (params.recipe) |effect| {
+            const pass = &self.post_passes.?[0];
+            if (pass.effect != effect) pass.* = .init(self.base_pass.resolution, effect);
+            pass.strength = params.strength;
+            self.post_pass_count = 1;
+        } else self.releasePost(allocator);
+    }
+
+    fn releasePost(self: *PipelineRunner, allocator: Allocator) void {
         if (self.post_passes) |passes| {
             for (passes[0..self.post_pass_count]) |*pass| pass.deinit(allocator);
+            allocator.free(passes);
         }
         if (self.post_program) |*program| program.deinit(allocator);
         if (self.render_targets) |targets| {
             for (targets[0..self.render_target_count]) |*target| target.deinit();
+            allocator.free(targets);
         }
+        self.post_passes = null;
+        self.post_program = null;
+        self.render_targets = null;
+        self.post_pass_count = 0;
+        self.render_target_count = 0;
+    }
+
+    pub fn destroy(self: *PipelineRunner, allocator: Allocator) void {
+        self.releasePost(allocator);
         self.base_pass.deinit();
         if (self.graph) |g| g.deinit();
         self.freeStorage(allocator);

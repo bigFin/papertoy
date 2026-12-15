@@ -9,6 +9,7 @@ from wayland_fixture import read_exact
 p = argparse.ArgumentParser()
 p.add_argument('renderer', type=Path)
 p.add_argument('mesa_vendor', type=Path)
+p.add_argument('--audio-shader', type=Path, help='also exercise a local audio-reactive wallpaper')
 a = p.parse_args()
 env = dict(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
            MESA_SHADER_CACHE_DISABLE='true', LP_NUM_THREADS='1',
@@ -37,6 +38,23 @@ cases = [
     ('many errors', b'void mainImage(out vec4 c,in vec2 p){\n'+b''.join(f'c=vec4(unknown{i});\n'.encode() for i in range(1200))+b'}\n', 2, [b'fragment compile:']),
     ('unavailable', good, 3, [b'Validation unavailable:']),
 ]
+simple = b'vec4 texture(sampler2D s,vec3 d){return vec4(1,0,0,0);}\n'
+biased = b'vec4 texture(sampler2D s,vec3 d,float bias){return vec4(0,1,0,0);}\n'
+both = simple + biased
+line_guard = b'#if __LINE__ != 49\n#error wrong preamble length\n#endif\n'
+directional = b'''void mainImage(out vec4 c,in vec2 p){
+    c = texture(iChannel0,vec3(1)) + texture(iChannel1,vec3(1),0.);
+    c.b = iResolution.z;
+    c.a = 1.;
+}'''
+for name, helpers in [('simple', simple), ('biased', biased), ('both', both)]:
+    cases.append(('custom directional ' + name, line_guard + helpers + directional, 0, []))
+cases += [
+    ('collision and bad source preserve original line', simple + b'void mainImage(out vec4 c,in vec2 p){c=vec4(unbound);}', 2,
+     [b'0:49', b'1:1', b'texture', b'unbound']),
+    ('collision followed by failed link', simple + b'float missing();void mainImage(out vec4 c,in vec2 p){c=vec4(missing());}',
+     2, [b'fragment compile:', b'0:49', b'texture']),
+]
 for case, data, code, parts in cases:
     runenv = dict(env)
     if case == 'unavailable': runenv['__EGL_VENDOR_LIBRARY_FILENAMES'] = '/nonexistent/mesa.json'
@@ -53,6 +71,11 @@ print('unconfigured channels preview exit 0: all 384x216 pixels black')
 r = subprocess.run([a.renderer.resolve(), '--preview-glsl'], input=line_and_texture, capture_output=True, env=env, timeout=8)
 assert r.returncode == 0 and r.stdout == b'papertoy-preview/1 384 216 rgba8\n' + bytes((0, 255, 0, 255)) * (384 * 216), r.stderr
 print('line 49 and no texture macro in preview: all 384x216 pixels green')
+for helpers, rgb in [(simple, (255, 0, 255)), (biased, (0, 255, 255)), (both, (255, 255, 255))]:
+    r = subprocess.run([a.renderer.resolve(), '--preview-glsl'], input=line_guard + helpers + directional,
+                       capture_output=True, env=env, timeout=8)
+    assert r.returncode == 0 and r.stdout.split(b'\n', 1)[1] == bytes((*rgb, 255)) * (384 * 216), r.stderr
+print('custom directional overloads and square pixels in preview')
 
 
 def validate(data, code, token=b''):
@@ -63,6 +86,7 @@ def validate(data, code, token=b''):
 
 
 doc = manifest()
+validate(encode(dict(doc, common=doc['common'] + '\n' + both.decode())), 0)
 for name, noise in zip("BCD", ("noise-rgba-64", "noise-gray-256", "noise-rgba-256")):
     doc['buffers'].append(dict(id=name, source=doc['image']['source'],
                                channels=[dict(slot=0, source=noise)]))
@@ -120,3 +144,66 @@ with subprocess.Popen([a.renderer.resolve(), '--preview-live', '--bundle'], env=
         print('bundle live frames 1, 2')
     finally:
         proc.kill()
+
+
+def frames(source, *flags, count=3, mode='--preview-live-glsl'):
+    with subprocess.Popen([a.renderer.resolve(), mode, *flags], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, env=env) as proc:
+        try:
+            proc.stdin.write(source)
+            proc.stdin.close()
+            header = b'papertoy-live/2 384 216 rgba8 meter8\n' if '--preview-meter' in flags else b'papertoy-live/1 384 216 rgba8\n'
+            fd = proc.stdout.fileno()
+            assert read_exact(fd, len(header), 'live header') == header
+            return [(read_exact(fd, 8, 'meter') if '--preview-meter' in flags else None,
+                     read_exact(fd, 384 * 216 * 4, 'rgba')) for _ in range(count)]
+        finally:
+            proc.kill()
+
+
+params = '016400000064008700640000'
+reactive = '01500304055a008700960000'
+beat = ['--preview-test-beat', params, '--preview-meter']
+meter_shader = b'''void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(iAudioLevel, iAudioBass, iAudioBeat, 1.);
+    if (p.x > 100.) c = vec4(iAudioImpact, iAudioEnergy, iAudioActive, 1.);
+    if (p.x > 200.) c = vec4(iAudioMid, iAudioTreble, iResolution.z, 1.);
+}'''
+assert frames(good, '--preview-meter', count=1)[0][0] == bytes(8)
+for meter, pixels in frames(meter_shader, *beat, count=6):
+    assert meter[7] == 255 and any(meter[:7])
+    for x, indices in [(0, [0, 1, 4]), (150, [5, 6, 7]), (250, [2, 3, 7])]:
+        assert all(abs(pixels[4*x+i] - meter[j]) <= 1 for i, j in enumerate(indices)), (pixels[4*x:4*x+3], meter)
+texture_shader = b'''void mainImage(out vec4 c,in vec2 p) {
+    bool size = iChannelResolution[0] == vec3(512,2,1);
+    c = vec4(texelFetch(iChannel0,ivec2(1,0),0).r, float(size),
+             iChannelTime[0] > 0. ? texelFetch(iChannel0,ivec2(int(p.x),1),0).r : 0., 1.);
+}'''
+tex = frames(texture_shader, *beat, '--preview-test-beat-channel0', mode='--preview-live-gpu-glsl')
+assert tex[0][1][:3] == bytes((255, 255, 0)) and all(frame[2] > 0 for _, frame in tex[1:])
+assert tex[1][1] != tex[2][1]
+assert frames(good, '--preview-test-beat', '013200000064008700640000', count=1)[0][1][:4] == bytes((0, 128, 128, 255))
+for recipe in range(1, 6):
+    record = params[:8] + f'{recipe:02x}' + params[10:]
+    samples = frames(b'void mainImage(out vec4 c,in vec2 p){c=vec4(.6,.5,.4,1);}',
+                     '--preview-test-beat', record, '--preview-meter', count=2)
+    assert samples[0][1] != samples[1][1], recipe
+if a.audio_shader:
+    live = frames(a.audio_shader.read_bytes(), '--preview-test-beat', reactive, '--preview-meter', count=5)
+    assert all(meter[7] and any(meter[:7]) for meter, _ in live)
+    assert all(sum(abs(x-y) > 3 for x, y in zip(left[1], right[1])) > 1000
+               for left, right in zip(live, live[1:]))
+    print('changing audio frames:', a.audio_shader)
+print('meter matches all eight uniforms; live texture, gain and five recipes passed')
+
+bad = [[mode, *flag] for mode in ['--validate-glsl', '--preview-glsl', '--export-still', '--screensaver', '--demo']
+       for flag in [beat[:2], ['--preview-test-beat-channel0'], ['--preview-meter']]]
+bad += [['--preview-live-glsl', '--preview-test-beat', text]
+        for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1']]
+bad += [['--preview-live-glsl', '--preview-test-beat-channel0'],
+        ['--preview-live-glsl', '--bundle', *beat, '--preview-test-beat-channel0'],
+        ['--preview-live-glsl', '--preview-meter', '--preview-meter']]
+for args in bad:
+    r = subprocess.run([a.renderer.resolve(), *args], input=good, env=env, capture_output=True, timeout=4)
+    assert r.returncode == 3 and not r.stdout and not r.stderr, (args, r)
+print('rejected', len(bad), 'invalid preview options before EGL or wallpaper startup')
