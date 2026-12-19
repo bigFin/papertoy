@@ -74,6 +74,22 @@ python3 tests/managed-all.py --renderer ./result/bin/papertoy --evidence ./all-e
 The tests check replies on the managed pipes against actual compositor pixels,
 including rejected shaders, rollback, and finalization on one or more outputs.
 
+### Managed desktop audio meter
+
+```sh
+python3 tests/managed-meter.py --renderer ./result/bin/papertoy --evidence ./meter-evidence
+```
+
+Use the headless Sway setup above, `nix build .#audio`, and the PipeWire and
+WirePlumber fixture tools (`pw-cli`, `pw-dump`, `pw-link`, `pw-mon`, `pw-play`,
+`wpctl`, and the null-sink and `audiotestsrc` SPA plugins). Add `--egl-vendor`
+if needed and `--isolate-app-path` to test the audio wrapper's helper lookup.
+The test checks negotiation and malformed records in PT1 and PT2, pulls meter
+data from a private desktop sink, checks the reply cap and lack of unsolicited
+meter data, and interleaves meter and trial IDs while checking compositor
+pixels. It also checks that the existing recording stream is not replaced or
+duplicated and shuts down at EOF. It does not use the host audio session.
+
 ## GLSL validator
 
 ```sh

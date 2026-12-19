@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise opt-in PT1 and PT2 meters on private headless Sway and PipeWire."""
+import argparse
+import contextlib
+import math
+import os
+from pathlib import Path
+import runpy
+import select
+import signal
+import struct
+import subprocess as sp
+import tempfile
+import time
+import wave
+
+from bundle_fixture import encode, manifest
+import wayland_fixture as f
+
+audio = runpy.run_path(str(Path(__file__).with_name('audio-privacy.py')))
+DESKTOP = ['--audio-reactive', '--audio-capture', 'sink']
+FULL = bytes.fromhex('016400000064008700640000')
+DIM = bytes.fromhex('013200000064008700640000')
+METER_INTERVAL_NS = 100_000_000
+
+
+def wire(version, op, seq, data=b''):
+    return f.HEADER.pack(b'PT', version, op, seq, len(data)) + data
+
+
+@contextlib.contextmanager
+def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None):
+    env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
+    if params:
+        env['PAPERTOY_MANAGED_PARAMS'] = '1'
+    if meter:
+        env['PAPERTOY_MANAGED_METER'] = '1'
+    if d.args.isolate_app_path:
+        env['PATH'] = str(d.cwd)
+    log_path = d.logs / (label + '.log')
+    with log_path.open('wb') as log, sp.Popen(
+            [d.args.renderer, '--output', f'id={f.TARGET},resolution=160x90,frame-rate=10',
+             *flags, *(['--bundle'] if version == 2 else []), path],
+            cwd=d.cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, start_new_session=True) as proc:
+        fd = proc.stdout.fileno()
+
+        def read(seq, *statuses):
+            header = f.read_exact(fd, f.HEADER.size, f'{label} {seq}')
+            magic, ver, status, got_seq, size = f.HEADER.unpack(header)
+            f.require((magic, ver, got_seq) == (b'PT', version, seq) and status in statuses
+                      and size == (8 if status == 0x88 else 0), f'{label}: unexpected {header.hex()}')
+            payload = f.read_exact(fd, size, f'{label} payload')
+            f.receipt(d, label, version=version, status=hex(status), seq=seq, payload=payload.hex())
+            return payload
+
+        def send(op, seq, status, data=b''):
+            proc.stdin.write(wire(version, op, seq, data))
+            proc.stdin.flush()
+            return read(seq, *status) if isinstance(status, tuple) else read(seq, status)
+
+        try:
+            # Software EGL startup can take longer than a control round trip.
+            f.require(select.select([fd], [], [], 12)[0], f'{label}: timed out waiting for READY')
+            read(0, ready)
+            yield proc, read, send
+            proc.stdin.close()
+            status = proc.wait(timeout=4)
+            f.require(select.select([fd], [], [], 4)[0], f'{label}: stdout did not close')
+            f.require(not os.read(fd, 1), f'{label}: unsolicited output')
+            if error:
+                f.require(status != 0 and f'error: {error}' in log_path.read_text(),
+                          f'{label}: expected {error}, got exit {status}')
+            else:
+                f.require(status == 0, f'{label}: child exit {status}')
+                if on_eof:
+                    on_eof()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=4)
+            raise
+
+
+def source(version, rgb):
+    glsl = f'void mainImage(out vec4 c, in vec2 p) {{ c=vec4({rgb},1); }}'
+    if version == 1:
+        return glsl.encode()
+    return encode(dict(version=1, image=dict(source=glsl, channels=[]), assets=manifest()['assets']))
+
+
+def tone(d):
+    path = d.root / 'tone.wav'
+    period = b''.join(struct.pack('<hh', x, x) for x in
+                      (int(12000 * math.sin(2 * math.pi * i / 400)) for i in range(400)))
+    with wave.open(str(path), 'wb') as out:
+        out.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
+        out.writeframes(period * 1200)
+    return path
+
+
+def recorder_identity(d, renderer_pid):
+    # The audio supervisor spawns pw-record from its own thread, so check
+    # every renderer task, not just the main thread's children.
+    pids = set()
+    for children in Path(f'/proc/{renderer_pid}/task').glob('*/children'):
+        with contextlib.suppress(FileNotFoundError):
+            for pid in children.read_text().split():
+                with contextlib.suppress(FileNotFoundError):
+                    argv0 = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0', 1)[0]
+                    if os.path.basename(argv0) == b'pw-record':
+                        pids.add(int(pid))
+    streams = audio['recordings'](d)
+    f.require(len(pids) == len(streams) == 1,
+              f'expected one pw-record child and stream, found PIDs {pids}, streams {streams}')
+    return next(iter(pids)), next(iter(streams))
+
+
+def check_meter_rate(d, name, version, proc, read, send):
+    # Enclose all renderer writes between the first send and the last reply.
+    # A 10 Hz meter can send at most 1 + floor(elapsed / 100 ms) data replies.
+    start = end = time.monotonic_ns()
+    requests = data = 0
+    last_data_start = None
+    while end - start < 4 * METER_INTERVAL_NS:
+        sent = time.monotonic_ns()
+        payload = send(7, 100 + requests, (0x88, 0x89))
+        end = time.monotonic_ns()
+        requests += 1
+        if payload:
+            if last_data_start is not None:
+                f.require(end - last_data_start >= METER_INTERVAL_NS,
+                          f'{name}: consecutive data replies less than 100 ms apart')
+            last_data_start = sent
+            data += 1
+        time.sleep(0.005)
+    elapsed = end - start
+    max_data = 1 + elapsed // METER_INTERVAL_NS
+    f.require(2 <= data <= max_data < requests,
+              f'{name}: {data} data / {requests} requests in {elapsed / 1e6:.1f} ms; ceiling {max_data}')
+    f.receipt(d, name + '-rate', elapsed_ms=elapsed / 1e6, requests=requests, data=data, max_data=max_data)
+
+    # Send the controls in one batch. Only count a probe if the first sample
+    # got data and the whole exchange completed strictly inside its cooldown.
+    def toggle_inside_cooldown():
+        probes = range(93, 97)
+        records = [(7, 90), (8, 91), (6, 92), *((7, seq) for seq in probes)]
+        sent = time.monotonic_ns()
+        proc.stdin.write(b''.join(wire(version, op, seq) for op, seq in records))
+        proc.stdin.flush()
+        first = read(90, 0x88, 0x89)
+        read(91, 0x87)
+        read(92, 0x87)
+        after_toggle = [read(seq, 0x88, 0x89) for seq in probes]
+        elapsed = time.monotonic_ns() - sent
+        if not first or elapsed >= METER_INTERVAL_NS:
+            return False
+        f.require(not any(after_toggle), f'{name}: disable/enable reset the cooldown')
+        f.receipt(d, name + '-cooldown', elapsed_ms=elapsed / 1e6, unavailable=len(after_toggle))
+        return True
+
+    f.until(name + ' disable/enable inside meter cooldown', toggle_inside_cooldown)
+
+
+def live(d, version, path, wav):
+    name = f'pt{version}-live'
+    endpoint = audio['A'] + ':monitor'
+    play_edges = [(f'pw-play:output_{ch}', f"{audio['A']}:playback_{ch}") for ch in ('FL', 'FR')]
+
+    def check_eof():
+        pid, serial = shutdown_recorder
+        f.until(name + ' recorder process and stream to disappear after stdin EOF',
+                lambda: not Path(f'/proc/{pid}').exists() and not audio['recordings'](d), timeout=4)
+        f.receipt(d, name + '-eof', recorder_pid=pid, recorder_serial=serial, process_gone=True, stream_gone=True)
+
+    with audio['watch'](d, name, [endpoint], playback_edges=play_edges), \
+            child(d, name, version, path, DESKTOP, True, True, 0x86, on_eof=check_eof) as (proc, read, send):
+        audio['linked'](d, endpoint)
+        recorder = recorder_identity(d, proc.pid)
+        f.require(not select.select([proc.stdout], [], [], 0.25)[0], f'{name}: pre-enable push')
+        send(7, 800, 0x89)
+        send(6, 900, 0x87)
+        send(6, 900, 0x87)
+        send(7, 1, 0x89)  # Enable does not synthesize a sample in a quiet graph.
+
+        def active_sample():
+            data = send(7, 1, (0x88, 0x89))
+            if data:
+                f.require(data[0] > 0 and data[1] > 0 and data[7] == 255,
+                          f'{name}: invalid level/bass/active {data.hex()}')
+            return data
+
+        with d.process(name + '-tone', 'pw-play', '--target', audio['A'], wav, service=False):
+            f.until(name + ' tone meter data', active_sample)
+            f.require(not select.select([proc.stdout], [], [], 0.25)[0], f'{name}: live push')
+            check_meter_rate(d, name, version, proc, read, send)
+
+            send(4, 1, 0x85, DIM)
+            send(7, 1, (0x88, 0x89))
+            send(2, 1, 0x82)
+            f.pixels(d, name + '-dim', f.TARGET, (128, 0, 128))
+            candidate = source(version, '0,1,1')
+            send(1, 2, 0x81, candidate)
+            send(8, 999, 0x87)
+            send(8, 999, 0x87)
+            send(7, 2, 0x89)
+            send(3, 2, 0x83)
+            f.pixels(d, name + '-rollback', f.TARGET, (128, 0, 128))
+            send(5, 3, 0x81, FULL + candidate)
+            send(6, 3, 0x87)
+            f.until(name + ' reenabled meter data', active_sample)
+            send(2, 3, 0x82)
+            f.pixels(d, name + '-final', f.TARGET, f.CYAN)
+            f.require(recorder_identity(d, proc.pid) == recorder, f'{name}: meter replaced or duplicated the recorder')
+        # Wait past both the reply cap and the capture stall limit so the
+        # unavailable reply cannot be explained by rate limiting.
+        time.sleep(0.6)
+        send(7, 1, 0x89)
+        send(8, 3, 0x87)
+        f.require(not select.select([proc.stdout], [], [], 0.25)[0], f'{name}: post-disable push')
+        shutdown_recorder = recorder_identity(d, proc.pid)
+
+
+def run(d, stack):
+    paths = {v: d.root / f'initial-pt{v}' for v in (1, 2)}
+    for v, path in paths.items():
+        path.write_bytes(source(v, '1,0,1'))
+        for label, flags, params, meter, ready in [
+                ('plain', DESKTOP, False, False, 0x80), ('old-params', DESKTOP, True, False, 0x84),
+                ('meter-without-params', DESKTOP, False, True, 0x80), ('silent', ['--no-audio', *DESKTOP], True, True, 0x84),
+                ('source', ['--audio-reactive', '--audio-capture', 'source'], True, True, 0x84),
+                ('mixed', ['--audio-reactive', '--audio-capture', 'both'], True, True, 0x84),
+                ('no-capture-server', DESKTOP, True, True, 0x86)]:
+            with child(d, f'pt{v}-{label}', v, path, flags, params, meter, ready) as (_, _, send):
+                if label == 'no-capture-server':
+                    send(6, 1, 0x87)
+                    send(7, 2, 0x89)
+        for label, negotiated, seq, length, error in [
+                ('unnegotiated', False, 1, 0, 'InvalidControlOperation'),
+                ('invalid-id', True, 0, 0, 'InvalidTransactionId'),
+                ('invalid-length', True, 1, 1, 'InvalidControlLength')]:
+            with child(d, f'pt{v}-{label}', v, path, DESKTOP, True, negotiated, 0x86 if negotiated else 0x84,
+                       error=error) as (proc, _, _):
+                # No body: reject a nonzero length from the header alone.
+                proc.stdin.write(f.HEADER.pack(b'PT', v, 7, seq, length))
+                proc.stdin.flush()
+                f.require(proc.wait(timeout=4) != 0, f'{label}: malformed meter request was not fatal')
+
+    conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
+    conf.parent.mkdir(parents=True)
+    conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
+    audio['private_audio'](d, stack)
+    wav = tone(d)
+    for v, path in paths.items():
+        live(d, v, path, wav)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--renderer', required=True, type=Path)
+    parser.add_argument('--egl-vendor', type=Path)
+    parser.add_argument('--evidence', type=Path)
+    parser.add_argument('--isolate-app-path', action='store_true')
+    args = parser.parse_args()
+    args.renderer = args.renderer.resolve(strict=True)
+    logs = args.evidence or Path(tempfile.mkdtemp(prefix='managed-meter-'))
+    if args.evidence:
+        logs.mkdir(parents=True, exist_ok=False)
+    print(f'Package: {args.renderer}\nEvidence: {logs}', flush=True)
+    with tempfile.TemporaryDirectory(prefix='pt-') as tmp, contextlib.ExitStack() as stack:
+        d = f.Desktop(Path(tmp), logs, args)
+        f.start_sway(d, stack)
+        run(d, stack)
+    f.checkpoint()
+    print('PASS PT1/PT2 meters; private runtime removed')
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, f.interrupt)
+    main()

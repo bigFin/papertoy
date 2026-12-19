@@ -114,7 +114,7 @@ with its original 1 MiB limit and status codes. Never mix versions.
 
 Each record starts with 16 bytes: `PT`, byte `0x02`, one opcode byte,
 big-endian u64 sequence, big-endian u32 byte count (Python `>2sBBQI`).
-Replies have no body. By default only APPLY (`0x01`) carries bytes: one complete
+Without opt-ins, replies have no body and only APPLY (`0x01`) carries bytes: one complete
 bundle, 1 byte through 80 MiB. Use increasing nonzero sequences even after
 rejection. Wait for READY, then for SWAPPED before sending FINALIZE (`0x02`)
 or ROLLBACK (`0x03`) with the trial sequence and zero length.
@@ -152,7 +152,8 @@ channel clock. A later graph starts silent until fresh samples arrive.
 ## Live render parameters (PT1 and PT2)
 
 Set `PAPERTOY_MANAGED_PARAMS=1` on the managed child. Wait for `84`
-READY_PARAMS instead of `80` before using either new operation. Both take
+READY_PARAMS (or `86` READY_PARAMS_METER, below) instead of `80` before
+using either new operation. Both take
 new increasing transaction IDs and share the existing one-trial limit.
 
 - `04` SET_PARAMS takes exactly one record. `85` PARAMS_PREPARED means all
@@ -175,3 +176,23 @@ must be zero. This protocol cannot change capture or channel selection.
 `97` INVALID_PARAMS and `98` PARAM_RESOURCE_LIMIT consume the ID without
 changing the running wallpaper. Subsequent APPLYs and new outputs inherit
 the last finalized settings.
+
+## Pull-based desktop audio meter (PT1 and PT2)
+
+With `PAPERTOY_MANAGED_PARAMS=1` and `PAPERTOY_MANAGED_METER=1`, PaperToy
+replies `86` READY_PARAMS_METER (ID zero, empty body) only if desktop-only
+capture is configured (`--audio-reactive --audio-capture sink`, with no
+`--no-audio`). Silent, microphone and mixed capture keep the ordinary
+handshake. Negotiation does not mean an audio stream is already live.
+
+| Request | Reply |
+|---|---|
+| `06` METER_ENABLE | `87` METER_ACK; idempotent. |
+| `07` METER_SAMPLE | `88` METER_DATA with eight bytes: level, bass, mid, treble, beat, impact, energy, active. `89` METER_UNAVAILABLE (empty) when disabled, without a fresh active snapshot, or within 100 ms of the last data reply. |
+| `08` METER_DISABLE | `87` METER_ACK; idempotent. |
+
+The meter starts disabled and sends no unsolicited packets. Requests carry
+no body and must use a nonzero ID in a separate namespace from trials. Each
+reply echoes its request ID. A meter request without negotiation, a zero ID,
+or a nonzero length terminates the stream. Requests neither change capture
+nor alter render parameters, trial state or feedback.

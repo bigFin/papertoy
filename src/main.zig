@@ -3142,6 +3142,11 @@ pub fn main() !u8 {
         config.captureEnabled(options.options.@"no-audio", options.options.@"audio-overlay")
     else
         audio.capture;
+    const capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode;
+    var reader = managed.Reader.negotiate(version, group.params_enabled, is_managed and
+        std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED_METER") orelse "", "1"), capture_enabled, capture_mode);
+    defer reader.reset(allocator);
+    var meter: managed.Meter = .{};
     // Let the render loop unwind and reap recorder children even when only
     // the renderer receives SIGTERM. Bound its poll when no output is active.
     if (capture_enabled) std.posix.sigaction(std.posix.SIG.TERM, &.{
@@ -3153,7 +3158,8 @@ pub fn main() !u8 {
         .texture_requested = if (group.graph) |*b| b.audio else if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
         .enabled = capture_enabled,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
-        .capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode,
+        .capture_mode = capture_mode,
+        .track_snapshot_time = reader.meter,
     });
     defer audio_analyzer.deinit();
 
@@ -3235,8 +3241,6 @@ pub fn main() !u8 {
     var shader_validated = false;
 
     var next_audio_debug_ns: u64 = 0;
-    var reader = managed.Reader{ .version = version, .params = group.params_enabled };
-    defer reader.reset(allocator);
 
     while (!terminating.load(.monotonic)) {
         // Always dispatch pending events first.
@@ -3361,7 +3365,7 @@ pub fn main() !u8 {
         if (is_managed) {
             if (!group.ready and group.allStarted(&registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, &registry_listener, papers.items)) return managed.lostOutput(version);
-                try managed.reply(version, 0, if (reader.params) .ready_params else .ready);
+                try managed.reply(version, 0, reader.readyStatus());
                 group.ready = true;
                 group.targets.clearRetainingCapacity();
             }
@@ -3369,6 +3373,11 @@ pub fn main() !u8 {
             if (try waitForEvents(display, timeout, accept)) switch (try reader.read(allocator)) {
                 .eof => return 0,
                 .partial => {},
+                .meter => |req| {
+                    defer reader.reset(allocator);
+                    if (!group.ready or !accept) return error.ManagedOutputNotReady;
+                    try meter.handle(version, req, &audio_analyzer);
+                },
                 .request => |req| {
                     defer reader.reset(allocator);
                     // HUP can wake poll even with readable-data interest off.

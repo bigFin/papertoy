@@ -2,6 +2,7 @@
 const std = @import("std");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
+const audio = @import("audio.zig");
 const shader = @import("shader.zig");
 const Effect = @import("effects.zig").PostProcessEffect;
 
@@ -91,6 +92,7 @@ test "reject malformed params and audio requests without capture" {
 
 pub const max_source = 1024 * 1024;
 pub const Operation = enum(u8) { apply = 1, finalize = 2, rollback = 3, set_params = 4, apply_with_params = 5 };
+pub const MeterOperation = enum(u8) { enable = 6, sample = 7, disable = 8 };
 pub const Status = enum(u8) {
     ready = 0x80,
     swapped,
@@ -98,6 +100,10 @@ pub const Status = enum(u8) {
     rolled_back,
     ready_params = 0x84,
     params_prepared = 0x85,
+    ready_params_meter = 0x86,
+    meter_ack = 0x87,
+    meter_data = 0x88,
+    meter_unavailable = 0x89,
     compile_error = 0x90,
     link_error,
     busy,
@@ -126,36 +132,116 @@ pub fn validatePipes() !void {
     _ = try posix.fcntl(posix.STDOUT_FILENO, posix.F.SETFL, flags | (@as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK")));
 }
 
-pub fn reply(version: Version, id: u64, status: Status) !void {
-    var h = [_]u8{0} ** 16;
-    h[0..3].* = .{ 'P', 'T', @intFromEnum(version) };
-    h[3] = @intFromEnum(status);
+fn header(version: Version, opcode: u8, id: u64, len: u32) [16]u8 {
+    var h: [16]u8 = undefined;
+    h[0..4].* = .{ 'P', 'T', @intFromEnum(version), opcode };
     std.mem.writeInt(u64, h[4..12], id, .big);
-    if (try posix.write(posix.STDOUT_FILENO, &h) != h.len) return error.ShortControlWrite;
+    std.mem.writeInt(u32, h[12..16], len, .big);
+    return h;
 }
 
+fn writePacket(bytes: []const u8) !void {
+    if (try posix.write(posix.STDOUT_FILENO, bytes) != bytes.len) return error.ShortControlWrite;
+}
+
+pub fn reply(version: Version, id: u64, status: Status) !void {
+    try writePacket(&header(version, @intFromEnum(status), id, 0));
+}
+
+pub const MeterReply = union(enum) {
+    ack,
+    unavailable,
+    data: [8]u8,
+
+    fn packet(version: Version, id: u64, payload: [8]u8) [24]u8 {
+        return header(version, @intFromEnum(Status.meter_data), id, payload.len) ++ payload;
+    }
+
+    pub fn send(self: MeterReply, version: Version, id: u64) !void {
+        switch (self) {
+            .ack => try reply(version, id, .meter_ack),
+            .unavailable => try reply(version, id, .meter_unavailable),
+            .data => |payload| try writePacket(&packet(version, id, payload)),
+        }
+    }
+};
+
+pub const Meter = struct {
+    enabled: bool = false,
+    last_data_ns: ?u64 = null,
+    const interval_ns = 100 * std.time.ns_per_ms;
+
+    fn canSample(self: Meter, now_ns: u64) bool {
+        return self.enabled and if (self.last_data_ns) |last| now_ns -| last >= interval_ns else true;
+    }
+
+    pub fn handle(self: *Meter, version: Version, req: MeterRequest, analyzer: *const audio.AudioAnalyzer) !void {
+        const now_ns = if (req.op == .sample and self.enabled) try monotonicNs() else 0;
+        const snapshot = if (req.op == .sample and self.canSample(now_ns)) analyzer.desktopMeterSnapshot() else null;
+        const response = self.respond(req.op, now_ns, snapshot);
+        try response.send(version, req.id);
+        // Measure after the atomic write, not before possible preemption.
+        if (response == .data) self.last_data_ns = try monotonicNs();
+    }
+
+    fn monotonicNs() !u64 {
+        return (try std.time.Instant.now()).since(std.mem.zeroes(std.time.Instant));
+    }
+
+    fn respond(self: *Meter, op: MeterOperation, now_ns: u64, snapshot: ?audio.Snapshot) MeterReply {
+        switch (op) {
+            .enable => self.enabled = true,
+            .disable => self.enabled = false,
+            .sample => {
+                if (!self.canSample(now_ns)) return .unavailable;
+                const live = snapshot orelse return .unavailable;
+                if (live.active <= 0) return .unavailable;
+                return .{ .data = live.meter() };
+            },
+        }
+        return .ack;
+    }
+};
+
 pub const Request = struct { op: Operation, id: u64, source: []const u8 };
-pub const Input = union(enum) { partial, eof, request: Request };
+pub const MeterRequest = struct { op: MeterOperation, id: u64 };
+pub const Input = union(enum) { partial, eof, request: Request, meter: MeterRequest };
 
 pub const Reader = struct {
     version: Version = .glsl,
     params: bool = false,
+    meter: bool = false,
     header: [16]u8 = undefined,
     used: usize = 0,
     payload: []u8 = &.{},
     payload_used: usize = 0,
 
+    pub fn negotiate(version: Version, params: bool, want_meter: bool, capture_enabled: bool, mode: audio.CaptureMode) Reader {
+        return .{ .version = version, .params = params, .meter = params and want_meter and capture_enabled and mode == .sink };
+    }
+
+    pub fn readyStatus(self: Reader) Status {
+        return if (self.meter) .ready_params_meter else if (self.params) .ready_params else .ready;
+    }
+
     pub fn reset(self: *Reader, allocator: Allocator) void {
         allocator.free(self.payload);
-        self.* = .{ .version = self.version, .params = self.params };
+        self.* = .{ .version = self.version, .params = self.params, .meter = self.meter };
     }
 
     fn length(self: *const Reader) !usize {
         if (!std.mem.eql(u8, self.header[0..2], "PT") or self.header[2] != @intFromEnum(self.version)) return error.InvalidControlHeader;
-        const op = std.enums.fromInt(Operation, self.header[3]) orelse return error.InvalidControlOperation;
-        if (!self.params and (op == .set_params or op == .apply_with_params)) return error.InvalidControlOperation;
-        if (std.mem.readInt(u64, self.header[4..12], .big) == 0) return error.InvalidTransactionId;
+        const opcode = self.header[3];
         const len = std.mem.readInt(u32, self.header[12..16], .big);
+        if (std.enums.fromInt(MeterOperation, opcode) != null) {
+            if (!self.meter) return error.InvalidControlOperation;
+            if (self.id() == 0) return error.InvalidTransactionId;
+            if (len != 0) return error.InvalidControlLength;
+            return 0;
+        }
+        const op = std.enums.fromInt(Operation, opcode) orelse return error.InvalidControlOperation;
+        if (!self.params and (op == .set_params or op == .apply_with_params)) return error.InvalidControlOperation;
+        if (self.id() == 0) return error.InvalidTransactionId;
         const cap: usize = if (self.version == .bundle) @import("bundle.zig").max_size else max_source;
         const valid = switch (op) {
             .apply => len > 0 and len <= cap,
@@ -167,19 +253,30 @@ pub const Reader = struct {
         return len;
     }
 
+    fn id(self: *const Reader) u64 {
+        return std.mem.readInt(u64, self.header[4..12], .big);
+    }
+
     /// Exactly one read per poll notification: neither a partial header nor a
     /// partially written shader can block a frame. Request borrows until reset.
     pub fn read(self: *Reader, allocator: Allocator) !Input {
+        return self.readFrom(allocator, posix.STDIN_FILENO);
+    }
+
+    fn readFrom(self: *Reader, allocator: Allocator, fd: posix.fd_t) !Input {
         const dst = if (self.used < self.header.len) self.header[self.used..] else self.payload[self.payload_used..];
-        const n = try posix.read(posix.STDIN_FILENO, dst);
+        const n = try posix.read(fd, dst);
         if (n == 0) return if (self.used == 0) .eof else error.TruncatedControlRecord;
         if (self.used < self.header.len) {
             self.used += n;
             if (self.used != self.header.len) return .partial;
-            self.payload = try allocator.alloc(u8, try self.length());
+            const len = try self.length();
+            if (std.enums.fromInt(MeterOperation, self.header[3])) |op|
+                return .{ .meter = .{ .op = op, .id = self.id() } };
+            self.payload = try allocator.alloc(u8, len);
         } else self.payload_used += n;
         if (self.payload_used < self.payload.len) return .partial;
-        return .{ .request = .{ .op = @enumFromInt(self.header[3]), .id = std.mem.readInt(u64, self.header[4..12], .big), .source = self.payload } };
+        return .{ .request = .{ .op = @enumFromInt(self.header[3]), .id = self.id(), .source = self.payload } };
     }
 };
 
@@ -208,5 +305,127 @@ test "session version fixes header and APPLY cap" {
         try std.testing.expectError(error.InvalidControlLength, r.length());
         r.header[2] ^= 3;
         try std.testing.expectError(error.InvalidControlHeader, r.length());
+    }
+}
+
+test "meter negotiation and exact PT1 and PT2 headers" {
+    for ([_]Version{ .glsl, .bundle }) |version| {
+        const v = @intFromEnum(version);
+        for ([_]bool{ false, true }) |params| {
+            for ([_]bool{ false, true }) |want_meter| {
+                for ([_]bool{ false, true }) |capture| {
+                    for ([_]audio.CaptureMode{ .sink, .source, .both }) |mode| {
+                        const r = Reader.negotiate(version, params, want_meter, capture, mode);
+                        const want: u8 = if (!params) 0x80 else if (want_meter and capture and mode == .sink) 0x86 else 0x84;
+                        try std.testing.expectEqual([_]u8{ 'P', 'T', v, want, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, header(version, @intFromEnum(r.readyStatus()), 0, 0));
+                    }
+                }
+            }
+        }
+        const id = 0xFEDCBA9876543210;
+        try std.testing.expectEqual([_]u8{ 'P', 'T', v, 0x87, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 0, 0 }, header(version, @intFromEnum(Status.meter_ack), id, 0));
+        try std.testing.expectEqual([_]u8{ 'P', 'T', v, 0x89, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 0, 0 }, header(version, @intFromEnum(Status.meter_unavailable), id, 0));
+        var meter: Meter = .{};
+        _ = meter.respond(.enable, 0, null);
+        const result = meter.respond(.sample, 0, .{
+            .level = 0.1,
+            .bass = 0.2,
+            .mid = 0.3,
+            .treble = 0.4,
+            .beat = 0.5,
+            .impact = 0.6,
+            .energy = 0.7,
+            .active = 1,
+        });
+        try std.testing.expect(result == .data);
+        try std.testing.expectEqual([_]u8{ 'P', 'T', v, 0x88, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 0, 8, 26, 51, 77, 102, 128, 153, 179, 255 }, MeterReply.packet(version, id, result.data));
+    }
+}
+
+test "meter commands require negotiation, an id, and an empty payload" {
+    for ([_]Version{ .glsl, .bundle }) |version| {
+        for ([_]u8{ 6, 7, 8 }) |op| {
+            var r = Reader.negotiate(version, true, false, true, .sink);
+            r.header = header(version, op, 1, 0);
+            try std.testing.expectError(error.InvalidControlOperation, r.length());
+            r.meter = true;
+            r.header = header(version, op, 0, 0);
+            try std.testing.expectError(error.InvalidTransactionId, r.length());
+            for ([_]u32{ 1, RenderParams.size, std.math.maxInt(u32) }) |len| {
+                r.header = header(version, op, 1, len);
+                try std.testing.expectError(error.InvalidControlLength, r.length());
+            }
+            r.header = header(version, op, 1, 0);
+            try std.testing.expectEqual(0, try r.length());
+        }
+    }
+}
+
+test "meter is off by default, idempotent, active-only and limited to 10 Hz" {
+    const live: audio.Snapshot = .{ .active = 1 };
+    const ms = std.time.ns_per_ms;
+    var meter: Meter = .{};
+    try std.testing.expect(meter.respond(.sample, 0, live) == .unavailable);
+    try std.testing.expect(meter.respond(.disable, 0, null) == .ack);
+    try std.testing.expect(meter.respond(.enable, 0, null) == .ack);
+    try std.testing.expect(meter.respond(.enable, 0, null) == .ack);
+    try std.testing.expect(meter.respond(.sample, 0, null) == .unavailable);
+    try std.testing.expect(meter.respond(.sample, 0, .{}) == .unavailable);
+    try std.testing.expect(meter.respond(.sample, 0, live) == .data);
+    meter.last_data_ns = 0;
+    try std.testing.expect(meter.respond(.sample, 50 * ms, live) == .unavailable);
+    try std.testing.expect(meter.respond(.disable, 50 * ms, null) == .ack);
+    try std.testing.expect(meter.respond(.disable, 50 * ms, null) == .ack);
+    try std.testing.expect(meter.respond(.sample, 99 * ms, live) == .unavailable);
+    try std.testing.expect(meter.respond(.enable, 99 * ms, null) == .ack);
+    try std.testing.expect(meter.respond(.sample, 100 * ms - 1, live) == .unavailable);
+    try std.testing.expect(meter.respond(.sample, 100 * ms, live) == .data);
+    meter.last_data_ns = 100 * ms;
+    try std.testing.expect(meter.respond(.sample, 200 * ms, null) == .unavailable);
+    try std.testing.expect(meter.respond(.sample, 201 * ms, live) == .data);
+}
+
+test "interleaved meter records never become trial requests and reset keeps negotiation" {
+    const params = (RenderParams{}).encode();
+    const frames = .{
+        .{ 6, 999, "" },     .{ 4, 1, &params }, .{ 7, 1, "" }, .{ 2, 1, "" },
+        .{ 1, 2, "source" }, .{ 8, 1000, "" },   .{ 3, 2, "" }, .{ 5, 3, &(params ++ "source".*) },
+        .{ 7, 999, "" },     .{ 2, 3, "" },
+    };
+    for ([_]Version{ .glsl, .bundle }) |version| {
+        const pipe = try posix.pipe();
+        defer posix.close(pipe[0]);
+        defer posix.close(pipe[1]);
+        var r = Reader.negotiate(version, true, true, true, .sink);
+        defer r.reset(std.testing.allocator);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        inline for (frames) |frame| {
+            try wire.appendSlice(std.testing.allocator, &header(version, frame[0], frame[1], frame[2].len));
+            try wire.appendSlice(std.testing.allocator, frame[2]);
+        }
+        try std.testing.expectEqual(5, try posix.write(pipe[1], wire.items[0..5]));
+        try std.testing.expect((try r.readFrom(std.testing.allocator, pipe[0])) == .partial);
+        try std.testing.expectEqual(wire.items.len - 5, try posix.write(pipe[1], wire.items[5..]));
+        // The wire uses repeated IDs across namespaces, plus meter IDs
+        // greater than every trial ID. Only .request can reach ManagedSet.
+        inline for (frames) |frame| {
+            var input = try r.readFrom(std.testing.allocator, pipe[0]);
+            if (frame[2].len > 0) {
+                try std.testing.expect(input == .partial);
+                input = try r.readFrom(std.testing.allocator, pipe[0]);
+            }
+            if (frame[0] >= 6) {
+                try std.testing.expect(input == .meter);
+                try std.testing.expectEqual(MeterRequest{ .op = @enumFromInt(frame[0]), .id = frame[1] }, input.meter);
+            } else {
+                try std.testing.expect(input == .request);
+                try std.testing.expectEqual(@as(Operation, @enumFromInt(frame[0])), input.request.op);
+                try std.testing.expectEqual(@as(u64, frame[1]), input.request.id);
+                try std.testing.expectEqualSlices(u8, frame[2], input.request.source);
+            }
+            r.reset(std.testing.allocator);
+            try std.testing.expectEqual(Status.ready_params_meter, r.readyStatus());
+        }
     }
 }

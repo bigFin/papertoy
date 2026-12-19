@@ -203,6 +203,7 @@ test "time and visual response scale independently and stay calm in silence" {
 pub const Config = struct {
     enabled: bool = false,
     texture_requested: bool = false,
+    track_snapshot_time: bool = false,
     target: ?[]const u8 = null,
     capture_mode: CaptureMode = .sink,
 };
@@ -236,6 +237,7 @@ test "recorder targets cannot request auto routing or bypass name-based directio
 }
 
 const target_refresh_interval_ns = 2 * std.time.ns_per_s;
+const capture_stall_ns = 500 * std.time.ns_per_ms;
 const failure_retry_interval_ns = 10 * std.time.ns_per_s;
 
 const SharedState = struct {
@@ -245,6 +247,8 @@ const SharedState = struct {
     texture_requested: bool = false,
     image: TextureSnapshot = .{},
     snapshot: Snapshot = .{},
+    track_snapshot_time: bool = false,
+    snapshot_at: ?std.time.Instant = null,
     terminated: bool = false,
     stalled: bool = false,
     stop_reader: std.Thread.ResetEvent = .{},
@@ -389,6 +393,7 @@ const AnalyzerState = struct {
     // Specialize for null or *texture.Analyzer outside the sample loop.
     fn update(self: *AnalyzerState, shared: *SharedState, samples: []const f32, fft: anytype) void {
         if (samples.len == 0) return;
+        var analyzed = false;
         for (samples) |mono| {
             self.hop_power += mono * mono;
             const at_hop = self.fft.push(mono);
@@ -396,6 +401,7 @@ const AnalyzerState = struct {
             const audible = rms > 0.0005; // Below roughly -66 dBFS, never turn up noise.
             const amplitudes = if (audible) self.fft.spectrum() else null;
             if (at_hop) {
+                analyzed = true;
                 self.hop_power = 0;
                 if (amplitudes) |*bins| self.analyze(rms, bins) else self.silence();
             }
@@ -411,6 +417,7 @@ const AnalyzerState = struct {
         shared.mutex.lock();
         defer shared.mutex.unlock();
         shared.snapshot = self.current;
+        if (analyzed and shared.track_snapshot_time) shared.snapshot_at = std.time.Instant.now() catch null;
     }
 
     fn silence(self: *AnalyzerState) void {
@@ -573,6 +580,7 @@ const Mixer = struct {
         shared.mutex.lock();
         defer shared.mutex.unlock();
         shared.snapshot = .{};
+        shared.snapshot_at = null;
         if (shared.texture_requested) shared.image.clear();
     }
 };
@@ -781,7 +789,11 @@ pub const AudioAnalyzer = struct {
         owner.* = .{
             .allocator = allocator,
             .requested_target = config.target,
-            .shared = .{ .texture_requested = config.texture_requested, .mix_into = mix_into },
+            .shared = .{
+                .texture_requested = config.texture_requested,
+                .mix_into = mix_into,
+                .track_snapshot_time = config.track_snapshot_time and config.capture_mode == .sink,
+            },
             .capture_mode = if (mix_into != null) .source else if (config.capture_mode == .both) .sink else config.capture_mode,
         };
         owner.thread = std.Thread.spawn(.{}, Supervisor.run, .{owner}) catch |err| {
@@ -849,6 +861,20 @@ pub const AudioAnalyzer = struct {
 
     pub fn snapshot(self: *const AudioAnalyzer) Snapshot {
         return self.latest;
+    }
+
+    /// Read the same analyzer snapshot as rendering, without waiting for a
+    /// render-cache update or ever enabling, restarting or changing capture.
+    pub fn desktopMeterSnapshot(self: *const AudioAnalyzer) ?Snapshot {
+        if (self.capture_mode != .sink) return null;
+        const owner = self.supervisor orelse return null;
+        const shared = &owner.shared;
+        if (!shared.mutex.tryLock()) return null;
+        defer shared.mutex.unlock();
+        const at = shared.snapshot_at orelse return null;
+        const now = std.time.Instant.now() catch return null;
+        if (now.since(at) >= capture_stall_ns) return null;
+        return shared.snapshot;
     }
 
     pub fn activeTarget(self: *const AudioAnalyzer) ?[]const u8 {
@@ -1105,7 +1131,7 @@ const Supervisor = struct {
 
         while (!shared.stop_reader.isSet()) {
             const ready = Tool.readable(stdout.handle) catch return;
-            if (!stalled and idle.read() >= 500 * std.time.ns_per_ms) {
+            if (!stalled and idle.read() >= capture_stall_ns) {
                 output.mixer.disconnect(output, side);
                 // Accept a spontaneous resume, but replace a stuck recorder
                 // on its next discovery pass, without touching its peer.
@@ -1314,8 +1340,9 @@ test "a delayed peer cannot block the healthy stream or leave stale uniforms wit
 test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
     const pipe = try std.posix.pipe();
     defer std.posix.close(pipe[0]);
-    var owner = Supervisor{ .allocator = std.testing.allocator, .shared = .{ .texture_requested = true } };
+    var owner = Supervisor{ .allocator = std.testing.allocator, .shared = .{ .texture_requested = true, .track_snapshot_time = true } };
     var audio = AudioAnalyzer{ .supervisor = &owner };
+    try std.testing.expect(audio.desktopMeterSnapshot() == null);
     var closed = false;
     defer if (!closed) std.posix.close(pipe[1]);
     const reader = try std.Thread.spawn(.{}, Supervisor.captureMain, .{ &owner.shared, std.fs.File{ .handle = pipe[0] } });
@@ -1342,9 +1369,21 @@ test "reader publishes each hop, clears on stall, resumes and clears on EOF" {
             try std.testing.expectEqual(1024, audio.image.capture_frames);
             try std.testing.expectEqual(191, audio.image.pixels[512]);
             try std.testing.expect(audio.latest.energy > 0);
+            var live = audio.desktopMeterSnapshot();
+            while (live == null and timer.read() < capture_stall_ns) {
+                std.Thread.sleep(std.time.ns_per_ms);
+                live = audio.desktopMeterSnapshot();
+            }
+            try std.testing.expect(live != null and live.?.active == 1);
+            audio.capture_mode = .source;
+            try std.testing.expect(audio.desktopMeterSnapshot() == null);
+            audio.capture_mode = .both;
+            try std.testing.expect(audio.desktopMeterSnapshot() == null);
+            audio.capture_mode = .sink;
         } else {
             try std.testing.expectEqualDeep(TextureSnapshot{ .generation = generation }, audio.image);
             try std.testing.expectEqual(Snapshot{}, audio.latest);
+            try std.testing.expect(audio.desktopMeterSnapshot() == null);
         }
     }
 }

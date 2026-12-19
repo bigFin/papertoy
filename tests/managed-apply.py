@@ -6,7 +6,7 @@ startup file and exactly one named --output (or --all-displays; see managed-all.
 stdout. No socket, discovery or credentials. Logs/compiler details use stderr.
 Both directions use a 16-byte header: ASCII PT, u8 version 1, u8 opcode,
 nonzero u64 transaction ID (except startup and terminal events), u32 payload byte count;
-all integers big endian. Only APPLY has a payload: 1..1048576 exact shader
+all integers big endian. Without opt-ins only APPLY has a payload: 1..1048576 exact shader
 bytes, not a pathname, no NUL or terminator. No newline, padding, or JSON.
 
 Requests: 1 APPLY (new strictly increasing ID), 2 FINALIZE, 3 ROLLBACK (both
@@ -35,6 +35,17 @@ record and replies PARAMS_PREPARED (0x85), without changing the drawing
 until FINALIZE. APPLY_WITH_PARAMS (5) prefixes the source with the same
 record and follows APPLY's swap/decision rules. Both start new IDs; 0x97
 means invalid params, 0x98 means reservation failure, never output loss.
+
+With params enabled, PAPERTOY_MANAGED_METER=1 and desktop-only live capture
+configured, READY_PARAMS_METER (0x86) replaces READY_PARAMS on PT1 and PT2.
+The meter starts disabled. METER_ENABLE (6) and METER_DISABLE (8) are
+idempotent and reply METER_ACK (0x87). METER_SAMPLE (7) replies METER_DATA
+(0x88) with eight bytes (level, bass, mid, treble, beat, impact, energy,
+active), or empty METER_UNAVAILABLE (0x89) when disabled, inactive, stale,
+or within 100 ms of the last data reply. Meter commands have no payload and
+use nonzero IDs independent of trial IDs. All meter replies echo the request
+ID. Commands sent without negotiation or with invalid framing are fatal.
+There are no unsolicited meter packets.
 """
 import argparse
 import contextlib
