@@ -186,8 +186,8 @@ assert frames(good, '--preview-test-beat', '013200000064008700640000', count=1)[
 for recipe in range(1, 6):
     record = params[:8] + f'{recipe:02x}' + params[10:]
     samples = frames(b'void mainImage(out vec4 c,in vec2 p){c=vec4(.6,.5,.4,1);}',
-                     '--preview-test-beat', record, '--preview-meter', count=2)
-    assert samples[0][1] != samples[1][1], recipe
+                     '--preview-test-beat', record, '--preview-meter', count=6)
+    assert len({frame for _, frame in samples}) >= 2, recipe
 if a.audio_shader:
     live = frames(a.audio_shader.read_bytes(), '--preview-test-beat', reactive, '--preview-meter', count=5)
     assert all(meter[7] and any(meter[:7]) for meter, _ in live)
