@@ -225,6 +225,22 @@ test "missing mainImage detection distinguishes missing entry from unrelated err
 const SHADERTOY_POSTAMBLE =
     \\#undef mainImage
     \\
+    \\vec3 papertoyRotateHue(vec3 c, float angle) {
+    \\    const vec3 k = vec3(0.57735027);
+    \\    float cs = cos(angle);
+    \\    float sn = sin(angle);
+    \\    return max(c * cs + cross(k, c) * sn + k * dot(k, c) * (1.0 - cs), vec3(0.0));
+    \\}
+    \\
+    \\vec3 papertoyThemeHighlight(vec3 c) {
+    \\    float peak = max(c.r, max(c.g, c.b));
+    \\    float valley = min(c.r, min(c.g, c.b));
+    \\    float chroma = peak - valley;
+    \\    vec3 dir = peak > 1e-4 ? (c / peak) : vec3(1.0);
+    \\    float tint = smoothstep(0.02, 0.22, chroma);
+    \\    return mix(vec3(1.0), mix(vec3(1.0), dir, 0.72), tint);
+    \\}
+    \\
     \\vec3 papertoyApplyAudioVisuals(vec4 sampleColor, vec2 fragCoord) {
     \\    vec3 color = sampleColor.rgb;
     \\    vec2 centered = (fragCoord - (iResolution.xy * 0.5)) / max(iResolution.y, 1.0);
@@ -235,26 +251,36 @@ const SHADERTOY_POSTAMBLE =
     \\    float style = iAudioVisualStyle.x;
     \\
     \\    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    \\    vec3 themeLight = papertoyThemeHighlight(color);
+    \\    vec3 themeWarm = papertoyRotateHue(themeLight, 0.26);
+    \\    vec3 themeCool = papertoyRotateHue(themeLight, -0.32);
     \\    if (style < 0.5) {
-    \\        color = mix(vec3(luma), color, 1.0 + glow * 0.85 + pulse * 0.45);
+    \\        color = mix(vec3(luma), color, 1.0 + glow * 0.65 + pulse * 0.35);
+    \\        color = papertoyRotateHue(color, (pulse * 0.16 - glow * 0.12));
     \\        color = ((color - 0.5) * (1.0 + pulse * 1.10 + energy * 0.45)) + 0.5;
-    \\        color += vec3(0.18, 0.08, 0.03) * pulse;
-    \\        color += vec3(0.05, 0.10, 0.18) * glow;
-    \\        color += vec3(0.05, 0.035, 0.02) * (energy * (1.0 - length(centered)));
+    \\        color += themeWarm * (0.14 * pulse);
+    \\        color += themeCool * (0.12 * glow);
+    \\        color += themeLight * (0.05 * energy * max(1.0 - length(centered), 0.0));
     \\    } else if (style < 1.5) {
+    \\        color = mix(vec3(luma), color, 1.0 + pulse * 0.35);
+    \\        color = papertoyRotateHue(color, pulse * 0.20);
     \\        color = ((color - 0.5) * (1.0 + pulse * 1.85 + energy * 0.50)) + 0.5;
-    \\        color += vec3(0.24, 0.12, 0.04) * pulse;
+    \\        color += themeWarm * (0.18 * pulse);
     \\    } else if (style < 2.5) {
-    \\        color = mix(vec3(luma), color, 1.0 + glow * 1.05);
-    \\        color += vec3(0.04, 0.08, 0.18) * (glow + energy * 0.5);
+    \\        float drift = sin(iTime * 0.55) * 0.36 * clamp(glow + energy * 0.5, 0.0, 1.5);
+    \\        color = mix(vec3(luma), color, 1.0 + glow * 0.75);
+    \\        color = papertoyRotateHue(color, drift);
+    \\        color += themeCool * (0.11 * (glow + energy * 0.5));
     \\        color = ((color - 0.5) * (1.0 + glow * 0.70)) + 0.5;
     \\    } else if (style < 3.5) {
     \\        float flash = smoothstep(0.35, 0.95, pulse);
-    \\        color = mix(color, vec3(max(luma, flash)), flash * 0.95);
+    \\        vec3 strobeTint = mix(vec3(max(luma, flash)), themeLight * max(luma + 0.35, flash), 0.58);
+    \\        color = mix(color, strobeTint, flash * 0.92);
     \\        color = ((color - 0.5) * (1.0 + flash * 2.20)) + 0.5;
     \\    } else {
-    \\        color += vec3(0.22, 0.06, 0.01) * (energy + pulse * 0.6);
-    \\        color = mix(vec3(luma * 0.9), color, 1.0 + glow * 0.65 + energy * 0.45);
+    \\        color = papertoyRotateHue(color, 0.34 * clamp(energy + pulse * 0.5, 0.0, 1.4));
+    \\        color += themeWarm * (0.15 * (energy + pulse * 0.6));
+    \\        color = mix(vec3(luma * 0.92), color, 1.0 + glow * 0.55 + energy * 0.40);
     \\        color = ((color - 0.5) * (1.0 + energy * 0.95)) + 0.5;
     \\    }
     \\    // Gate every audio-induced color change, including contrast and flash offsets.

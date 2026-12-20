@@ -183,6 +183,43 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    float vis = max(clamp(sampleColor.a, 0.0, 1.0), clamp(max(sampleColor.r, max(sampleColor.g, sampleColor.b)), 0.0, 1.0));
     \\    return vec4(max(mix(sampleColor.rgb, graded, vis), vec3(0.0)), clamp(sampleColor.a, 0.0, 1.0));
     \\}
+    \\vec3 rotateHue(vec3 c, float angle) {
+    \\    const vec3 k = vec3(0.57735027);
+    \\    float cs = cos(angle);
+    \\    float sn = sin(angle);
+    \\    return max(c * cs + cross(k, c) * sn + k * dot(k, c) * (1.0 - cs), vec3(0.0));
+    \\}
+    \\vec3 themeAccent(vec3 localColor) {
+    \\    // Sample five points across the shader frame to derive a palette-consistent
+    \\    // accent weighted by chroma so dark backgrounds do not wash out theme hues.
+    \\    vec3 taps[5];
+    \\    taps[0] = sampleInput(vec2(0.50, 0.50)).rgb;
+    \\    taps[1] = sampleInput(vec2(0.25, 0.25)).rgb;
+    \\    taps[2] = sampleInput(vec2(0.75, 0.25)).rgb;
+    \\    taps[3] = sampleInput(vec2(0.25, 0.75)).rgb;
+    \\    taps[4] = sampleInput(vec2(0.75, 0.75)).rgb;
+    \\    vec3 accum = vec3(0.0);
+    \\    float wSum = 0.0;
+    \\    float maxChroma = 0.0;
+    \\    for (int i = 0; i < 5; i++) {
+    \\        vec3 c = taps[i];
+    \\        float peak = max(c.r, max(c.g, c.b));
+    \\        float valley = min(c.r, min(c.g, c.b));
+    \\        float chroma = peak - valley;
+    \\        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    \\        float w = chroma * chroma + 0.025 * luma + 1e-4;
+    \\        accum += c * w;
+    \\        wSum += w;
+    \\        maxChroma = max(maxChroma, chroma);
+    \\    }
+    \\    vec3 frameAvg = accum / max(wSum, 1e-4);
+    \\    float localChroma = max(localColor.r, max(localColor.g, localColor.b)) - min(localColor.r, min(localColor.g, localColor.b));
+    \\    vec3 blended = mix(frameAvg, localColor, 0.35);
+    \\    float peak = max(blended.r, max(blended.g, blended.b));
+    \\    vec3 dir = peak > 1e-4 ? (blended / peak) : vec3(1.0);
+    \\    float tint = smoothstep(0.02, 0.22, max(maxChroma, localChroma));
+    \\    return mix(vec3(1.0), mix(vec3(1.0), dir, 0.78), tint);
+    \\}
     \\vec4 applyPulseZoom(vec2 uv) {
     \\    vec2 centered = uv - 0.5;
     \\    float impact = uAudioVisualizer.x;
@@ -196,10 +233,11 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    ) * (impact * 0.01);
     \\    vec4 sampleColor = sampleInput(sampleUv + swirl);
     \\    vec3 color = sampleColor.rgb;
+    \\    vec3 accent = themeAccent(color);
     \\    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
     \\    color = mix(vec3(luma), color, 1.0 + brightness * 0.18);
     \\    color = ((color - 0.5) * (1.0 + impact * 0.35 + energy * 0.16)) + 0.5;
-    \\    color += vec3(0.05, 0.025, 0.01) * impact;
+    \\    color += accent * (0.055 * impact);
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
@@ -233,9 +271,12 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    vec4 blue = sampleInput(uv - offset);
     \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
     \\    vec3 color = sampleColor.rgb;
-    \\    vec3 warmth = vec3(1.0 + impact * 0.08, 1.0 + energy * 0.03, 1.0 - bass * 0.035);
-    \\    color *= warmth;
-    \\    color += vec3(0.08, 0.025, -0.02) * impact;
+    \\    vec3 accent = themeAccent(color);
+    \\    float shiftAngle = 0.30 * clamp(impact * 0.75 + energy * 0.35, 0.0, 1.2);
+    \\    color = rotateHue(color, shiftAngle);
+    \\    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    \\    color = mix(vec3(luma), color, 1.0 + energy * 0.14 + bass * 0.08);
+    \\    color += rotateHue(accent, 0.24) * (0.07 * impact);
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
@@ -248,11 +289,13 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    float brightness = uAudioVisualizer.w;
     \\    vec4 sampleColor = sampleInput(uv);
     \\    vec3 color = sampleColor.rgb;
+    \\    vec3 accent = themeAccent(color);
+    \\    vec3 highlight = mix(vec3(1.0), accent, 0.45);
     \\    float flash = clamp((impact * 0.75) + (beat * 0.55), 0.0, 1.5);
     \\    float ring = 1.0 - smoothstep(0.18, 0.46, abs(radius - (0.22 + flash * 0.10)));
     \\    float vignette = 1.0 - smoothstep(0.20, 0.82, radius);
-    \\    color = mix(color, vec3(1.0, 0.92, 0.78), flash * (0.10 + ring * 0.20));
-    \\    color += vec3(0.22, 0.12, 0.04) * flash * vignette;
+    \\    color = mix(color, highlight, flash * (0.10 + ring * 0.20));
+    \\    color += accent * (0.16 * flash * vignette);
     \\    color = ((color - 0.5) * (1.0 + flash * 0.22 + brightness * 0.18)) + 0.5;
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
@@ -275,8 +318,11 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    vec4 blue = sampleInput(uv + vec2(-warp.y, warp.x) / aspect);
     \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
     \\    vec3 color = sampleColor.rgb;
-    \\    color = mix(color, vec3(0.98, 0.72, 0.38), ring * 0.35);
-    \\    color += vec3(0.12, 0.06, 0.18) * ring;
+    \\    vec3 accent = themeAccent(color);
+    \\    vec3 crest = mix(vec3(1.0), accent, 0.58);
+    \\    vec3 rim = rotateHue(accent, -0.38);
+    \\    color = mix(color, crest, ring * 0.34);
+    \\    color += rim * (0.14 * ring);
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
