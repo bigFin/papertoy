@@ -127,7 +127,7 @@ pub const Hud = struct {
         };
     }
 
-    /// The paper's context, default framebuffer, and shared quad are current.
+    /// The paper's context, presentation framebuffer, and shared quad are current.
     /// The context owns the program and releases it when the paper is retired.
     pub fn render(self: *Hud, snapshot: audio.Snapshot, resolution: Resolution, gain: f32) void {
         const layout = Layout.forOutput(resolution);

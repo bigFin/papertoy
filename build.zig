@@ -78,6 +78,11 @@ pub fn build(b: *std.Build) void {
     exe_unit_tests.linkSystemLibrary("wayland-egl");
     exe_unit_tests.linkSystemLibrary("EGL");
     for ([_]*std.Build.Step.Compile{ exe, exe_unit_tests }) |artifact| {
+        // pkg-config names are lowercase; their metadata links X11, Xrandr and Xext.
+        artifact.root_module.linkSystemLibrary("x11", .{ .use_pkg_config = .force });
+        artifact.root_module.linkSystemLibrary("xrandr", .{ .use_pkg_config = .force });
+        artifact.root_module.linkSystemLibrary("xext", .{ .use_pkg_config = .force });
+        artifact.root_module.linkSystemLibrary("xrender", .{ .use_pkg_config = .force }); // Xrandr.h includes Xrender.h.
         artifact.linkSystemLibrary("png");
         artifact.addCSourceFile(.{ .file = b.path("src/png_reader.c") });
     }

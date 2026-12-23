@@ -1,8 +1,9 @@
 # PaperToy
 
-Run Shadertoy-compatible GLSL shaders as animated wallpapers on Wayland.
+Run Shadertoy-compatible GLSL shaders as animated wallpapers on Wayland or X11.
 Choose a render size and frame rate per display, or let the renderer follow
-all connected outputs. Your compositor needs the layer-shell protocol.
+all connected outputs. Wayland requires layer-shell. X11 requires RandR 1.3,
+XShape 1.1 and an EGL driver with X11 desktop OpenGL support.
 
 On Linux, try the bundled **Tidelines** shader with the `.#audio` package.
 It includes the PipeWire tools for reacting to music on your default output:
@@ -36,10 +37,8 @@ Shader: *Auroras* by Nimitz - https://www.shadertoy.com/view/XtGGRt
 
 ## Dependencies
 
-You'll most likely have these installed if you have a Wayland compositor anyway.
-
-- Debian and variants: `libwayland-client0 libwayland-egl1 libegl1 libglvnd0 libffi8 libpng16-16` (or `libpng16-16t64`)
-- Gentoo: `dev-util/wayland media-libs/glvnd dev-libs/libffi media-libs/libpng`
+- Debian and variants: `libwayland-client0 libwayland-egl1 libegl1 libglvnd0 libffi8 libpng16-16` (or `libpng16-16t64`), `libx11-6 libxrandr2 libxext6`
+- Gentoo: `dev-util/wayland media-libs/glvnd dev-libs/libffi media-libs/libpng x11-libs/libX11 x11-libs/libXrandr x11-libs/libXext`
 
 ## Install
 
@@ -72,6 +71,22 @@ To use your own Shadertoy shader instead:
 ```console
 $ papertoy /path/to/shader.glsl
 ```
+
+PaperToy defaults to `--backend auto`: it uses Wayland when `WAYLAND_DISPLAY`
+or `WAYLAND_SOCKET` is set and nonempty, otherwise X11 when `DISPLAY` is set.
+If Wayland cannot connect, PaperToy reports the error instead of falling back.
+
+- **Wayland** uses layer-shell to place wallpaper and `wp_viewporter` to scale a
+  render buffer to the output. Its screensaver can [pause managed backgrounds on
+  the covered outputs](docs/screensaver-integration.md).
+- **X11** uses a framebuffer (FBO) to scale in the renderer and takes its default
+  frame rate from RandR. Use `--backend x11` to select it explicitly and
+  `xrandr --query` to find connector names. Wallpaper windows let clicks pass
+  through. Transparency depends on the X11 compositor and window visual.
+  `--window-id 0x123456` renders into an existing window without changing its
+  placement or ownership. `--screensaver --dismiss-on-input` opens a silent
+  fullscreen overlay that dismisses on input after a 500 ms grace period. It
+  does not pause managed backgrounds and is not a screen locker.
 
 > [!IMPORTANT]
 > Use `--channel` for [local PNG, noise and audio textures](#shadertoy-texture-channels).
@@ -115,17 +130,17 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
   For compatibility with older versions, `--output <name>` is also accepted as shorthand for `--output "id=<name>"`.
 
   **Parameters:**
-  - `id`: The name of the output (e.g., `DP-1`, `HDMI-A-1`). Run `swaymsg -t get_outputs` or similar to find yours.
-  - `resolution`: Set the shader's render size in pixels (e.g., `1920x1080`). The result is scaled to fill the output. Requires `wp_viewporter` from the compositor.
+  - `id`: The name of the output (e.g., `DP-1`, `HDMI-A-1`). Use `xrandr --query` on X11 or your Wayland compositor's output command (for example, `swaymsg -t get_outputs`).
+  - `resolution`: Set the shader's render size in pixels (e.g., `1920x1080`). The result is scaled to fill the output. Wayland requires `wp_viewporter`; X11 scales in the renderer.
   - `render-scale`: Render at a fraction of this output's native pixel dimensions, e.g. `--output "id=DP-1,render-scale=0.75,frame-rate=30"`.
-  - `frame-rate`: Limit the frame rate (e.g., `30`, `60`). Defaults to compositor frame callbacks.
-  - `layer`: Set the layer-shell level: `background`, `bottom`, `top`, or `overlay`. Defaults to `background`.
+  - `frame-rate`: Limit the frame rate (e.g., `30`, `60`). Defaults to compositor frame callbacks on Wayland or the RandR mode's refresh rate on X11 (60 FPS if unknown).
+  - `layer`: Wayland only. Set the layer-shell level: `background`, `bottom`, `top`, or `overlay`. Defaults to `background`.
 
 - `--opacity <f>`: Multiply the final shader alpha by a finite value from `0.0` (fully transparent) to `1.0` (opaque). Defaults to `1.0`.
 
 - `--frame-rate <fps>`: Set the default frame rate for selected outputs. Per-output `frame-rate` values override this.
 - `--resolution <WxH>`: Set the default render size in pixels for selected outputs.
-- `--render-scale <factor>`: Multiply each native pixel dimension by `0.25` to `1.0` (default `1.0`). Below `1.0`, dimensions round down to even pixels (minimum 2, except a 1-pixel axis stays 1) and `wp_viewporter` stretches the result to fill the output. `iResolution` reports the render size. Choose either resolution or render scale globally and at most one per output. Either per-output setting replaces the global size setting.
+- `--render-scale <factor>`: Multiply each native pixel dimension by `0.25` to `1.0` (default `1.0`). Below `1.0`, dimensions round down to even pixels (minimum 2, except a 1-pixel axis stays 1). Wayland uses `wp_viewporter` to fill the output; X11 blits from the scaled framebuffer into the full window. `iResolution` reports the render size. Choose either resolution or render scale globally and at most one per output. Either per-output setting replaces the global size setting.
   Before rounding down, Papertoy advances the product to the next larger IEEE 754 `f64` value. This keeps `1440 × 0.7` at 1008 pixels and `1600 × 0.58` at 928, but also rounds `1920 × 0.49999999999999994` to 960 rather than 958.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
@@ -156,7 +171,7 @@ Audio-reactive shader uniforms and pipeline files are documented separately:
 - [Pipeline files](pipelines/README.md)
 - [Pipeline presets](pipelines/PRESETS.md)
 
-### Export video frames without Wayland
+### Export video frames without a display server
 
 Render a shader with an Ableton WAV bounce and encode the video and original audio together:
 
@@ -164,7 +179,7 @@ Render a shader with an Ableton WAV bounce and encode the video and original aud
 papertoy --render-frames 1920x1080 --raw-rgba --audio-wav beat.wav --audio-reactive --audio-recipe radial-blur shader.glsl | ffmpeg -f rawvideo -pix_fmt rgba -s 1920x1080 -r 60 -i - -i beat.wav -c:v libx264 -pix_fmt yuv420p -c:a aac output.mp4
 ```
 
-- No Wayland or PipeWire session is needed. The renderer uses headless desktop OpenGL through EGL. Export speed depends on the shader, resolution and GPU.
+- No Wayland, X11 or PipeWire session is needed. The renderer uses headless desktop OpenGL through EGL. Export speed depends on the shader, resolution and GPU.
 - Use a standalone shader (including `--common` and `--channel`) or `--bundle FILE`. WAV input accepts RIFF/WAVE PCM16 and IEEE float32, mono or stereo. To sample the FFT/waveform from a standalone shader, bind `--channel 0=audio`.
 - `--render-frames WxH` accepts `16x16` through `7680x4320` or the corresponding portrait sizes. `--frame-rate` defaults to 60 and accepts 1–240 fps. Export lasts for the WAV duration unless `--duration SECONDS` overrides it. Without a WAV, `--duration` is required and audio is silent. A partial final frame rounds up; extending past the WAV pads with silence. Maximum duration is 2,147,483,647 frames.
 - Without `--raw-rgba`, stdout starts with `papertoy-render/1 W H FPS TOTAL_FRAMES rgba8` and a newline. The following bytes are consecutive top-down RGBA8 frames without row padding. `--opacity` scales both RGB and alpha, as it does in live playback. Use `--raw-rgba` for tools such as `ffmpeg` that expect pixels only.
@@ -294,6 +309,9 @@ the smaller default package: `nix run . -- --demo`.
 - `libglvnd`
   - Debian and variants: `libglvnd-dev`
   - Gentoo: `media-libs/glvnd`
+- `pkg-config` and X11 development headers
+  - Debian and variants: `libx11-dev libxrandr-dev libxext-dev libxrender-dev`
+  - Gentoo: `x11-libs/libX11 x11-libs/libXrandr x11-libs/libXext x11-libs/libXrender`
 
 #### Steps
 

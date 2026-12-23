@@ -1,5 +1,5 @@
 {
-  description = " Run a Shadertoy-compatible shader as an animated wallpaper on Wayland ";
+  description = "Run a Shadertoy-compatible shader as an animated wallpaper on Wayland or X11";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -34,13 +34,19 @@
         wayland-scanner
       ];
 
-      appDeps =
-        zigBuildDeps
-        ++ (with env.pkgs; [
-          wayland
-          libglvnd
-          libpng
-        ]);
+      # zig2nix's build app adds only direct pkg-config paths. X11's
+      # metadata also needs these (the dev shell gets them transitively).
+      x11PkgConfigDeps = with pkgs; [xorgproto libxcb libxau libxdmcp];
+
+      runtimeDeps = with pkgs; [
+        wayland
+        libglvnd
+        libpng
+        libx11
+        libxrandr
+        libxext
+        libxrender # Xrandr.h includes Xrender.h.
+      ];
     in
       with env.pkgs.lib; rec {
         # Produces clean binaries meant to be ship'd outside of nix
@@ -52,11 +58,7 @@
           nativeBuildInputs = zigBuildDeps;
 
           # Packages required for linking
-          buildInputs = with env.pkgs; [
-            wayland
-            libglvnd
-            libpng
-          ];
+          buildInputs = runtimeDeps;
 
           # We're linking against stuff like libwayland-client.so so we need the system
           # libc
@@ -87,11 +89,11 @@
         apps.bundle = {
           type = "app";
           program = "${packages.foreign}/bin/papertoy";
-          meta.description = "Run a Shadertoy-compatible shader as an animated wallpaper on Wayland";
+          meta.description = "Run a Shadertoy-compatible shader as an animated wallpaper on Wayland or X11";
         };
 
         # nix run .#build
-        apps.build = env.app appDeps "zig build \"$@\"";
+        apps.build = env.app (zigBuildDeps ++ runtimeDeps ++ x11PkgConfigDeps) "zig build \"$@\"";
 
         # nix run .#zig2nix
         apps.zig2nix = env.app zigBuildDeps "zig2nix \"$@\"";

@@ -1,4 +1,29 @@
-# Local Wayland integration smoke test
+# Local display integration smoke tests
+
+## Native X11
+
+```sh
+package=$(nix build --no-link --print-out-paths .#audio)
+mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
+python3 tests/x11-smoke.py --renderer "$package/bin/papertoy" --isolate-app-path \
+    --egl-vendor "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+```
+
+This runs on a private, authenticated **800×600 Xvfb** with no Wayland socket
+or use of the host audio session. It checks backend selection, RandR names
+and output loss, actual desktop pixels, EWMH properties, click-through,
+scaling, opacity, the frame-rate cap, embedding (including unmap/remap), and
+screensaver input. It forces a presentation framebuffer allocation failure
+during two managed transactions, then checks recovery. It also checks PT1/PT2
+meter replies and audio-reactive pixels with a private 120 Hz playback tone.
+The fixture needs `Xvfb`, `xrandr`, `cc`, Mesa software EGL, and the same PipeWire
+and WirePlumber tools as the managed-meter fixture below. Python uses `ctypes`
+to load `libX11.so.6`, `libXext.so.6` and `libXtst.so.6`; on NixOS, put their
+`lib` directories on the test runner's `LD_LIBRARY_PATH`. They are not test
+dependencies of the production package. Omit `--isolate-app-path` if testing a
+binary that uses PipeWire tools from the caller's `PATH`.
+
+## Wayland
 
 ```sh
 python3 tests/wayland-smoke.py ./result/bin/papertoy

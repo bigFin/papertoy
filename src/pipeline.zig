@@ -14,6 +14,27 @@ const RenderParams = @import("managed.zig").RenderParams;
 
 pub const PipelineConfig = pipeline_config.PipelineConfig;
 
+pub const Destination = struct {
+    framebuffer: gl.Framebuffer = .invalid,
+    /// A temporary framebuffer can still contain final, premultiplied pixels.
+    mode: OutputMode,
+};
+
+pub const OutputMode = enum {
+    presentation,
+    readback,
+
+    fn premultiplied(self: OutputMode, offline: bool) bool {
+        return self == .presentation or offline;
+    }
+};
+
+test "live presentation premultiplies and offline callers preserve their readback semantics" {
+    try std.testing.expect(OutputMode.presentation.premultiplied(false));
+    try std.testing.expect(!OutputMode.readback.premultiplied(false));
+    try std.testing.expect(OutputMode.readback.premultiplied(true));
+}
+
 pub const PipelineRunner = struct {
     graph: ?*Graph = null,
     base_pass: *shader.Shader,
@@ -186,11 +207,15 @@ pub const PipelineRunner = struct {
     }
 
     pub fn render(self: *PipelineRunner, snapshot: AudioSnapshot, image: *const audio.TextureSnapshot) !void {
-        try self.renderTo(try self.base_pass.beginFrame(snapshot, image), .invalid);
+        try self.renderToDestination(try self.base_pass.beginFrame(snapshot, image), .{ .mode = .presentation });
     }
 
     pub fn renderTo(self: *PipelineRunner, state: shader.FrameState, destination: gl.Framebuffer) !void {
-        errdefer bindDestination(destination, self.base_pass.resolution);
+        try self.renderToDestination(state, .{ .framebuffer = destination, .mode = if (destination == .invalid) .presentation else .readback });
+    }
+
+    pub fn renderToDestination(self: *PipelineRunner, state: shader.FrameState, destination: Destination) !void {
+        errdefer bindDestination(destination.framebuffer, self.base_pass.resolution);
         if (self.graph) |g| {
             try g.renderBuffers(self.base_pass, &state);
         }
@@ -202,13 +227,13 @@ pub const PipelineRunner = struct {
         self.base_pass.frame += 1;
     }
 
-    fn renderImage(self: *PipelineRunner, state: *const shader.FrameState, destination: gl.Framebuffer) !void {
+    fn renderImage(self: *PipelineRunner, state: *const shader.FrameState, destination: Destination) !void {
         const post_passes: []postprocess.PostProcessPass = if (self.post_passes) |passes| passes[0..self.post_pass_count] else &.{};
         const final_index = lastDrawnPass(post_passes) orelse {
-            bindDestination(destination, self.base_pass.resolution);
+            bindDestination(destination.framebuffer, self.base_pass.resolution);
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination == .invalid or state.offline_ns != null);
+            self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination.mode.premultiplied(state.offline_ns != null));
             return;
         };
 
@@ -228,7 +253,7 @@ pub const PipelineRunner = struct {
             if (!drawsPostPass(pass.effect, pass.strength)) continue;
             const is_final_pass = i == final_index;
             if (is_final_pass) {
-                bindDestination(destination, targets[input_index].resolution);
+                bindDestination(destination.framebuffer, targets[input_index].resolution);
             } else {
                 const output_index: usize = if (input_index == 0) 1 else 0;
                 bindRenderTarget(&targets[output_index]);
@@ -375,4 +400,12 @@ test "retrying the base size repairs a partially resized target pair" {
     targets[1].fail = false;
     try std.testing.expect(try resizeTargets(&targets, original, next));
     for (targets) |target| try std.testing.expectEqual(next, target.resolution);
+}
+
+pub fn renderDimension(native: u32, factor: f64) u32 {
+    if (native <= 1 or factor == 1.0) return native;
+    const raw = @as(f64, @floatFromInt(native)) * factor;
+    // A decimal factor can put an exact even boundary one ULP below it.
+    const pairs: u32 = @intFromFloat(std.math.nextAfter(f64, raw, std.math.inf(f64)) / 2);
+    return std.math.clamp(pairs * 2, 2, native);
 }

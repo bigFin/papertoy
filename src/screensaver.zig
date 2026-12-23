@@ -261,3 +261,77 @@ test "a claim allows the first frame and release forces one fresh frame" {
     try std.testing.expect(gate.step(false, false) == .refresh);
     try std.testing.expect(gate.step(false, false) == .normal);
 }
+
+pub const DismissGate = struct {
+    const grace_ns = 500 * std.time.ns_per_ms;
+    const motion_threshold = 8.0;
+    const Point = struct { x: f64, y: f64 };
+    pub const Event = union(enum) { press_or_scroll, motion: Point, release };
+
+    origin: ?Point = null,
+    grace_end_ms: ?u32 = null,
+
+    pub fn anchor(self: *DismissGate, start_ms: u32) void {
+        self.grace_end_ms = start_ms +% @as(u32, grace_ns / std.time.ns_per_ms);
+    }
+
+    pub fn handle(self: *DismissGate, elapsed_ns: u64, time_ms: u32, event: Event) bool {
+        if (elapsed_ns < grace_ns) {
+            // Wayland timestamps have an unspecified epoch. Anchor once using
+            // the first event observed before the local grace period expires.
+            if (self.grace_end_ms == null) {
+                const remaining = std.math.divCeil(u64, grace_ns - elapsed_ns, std.time.ns_per_ms) catch unreachable;
+                self.grace_end_ms = time_ms +% @as(u32, @intCast(remaining));
+            }
+            return false;
+        }
+        if (self.grace_end_ms) |end| {
+            // A signed modular difference orders timestamps across u32 wrap.
+            // Stop using it before half the timestamp range makes it ambiguous.
+            if (elapsed_ns < grace_ns + (@as(u64, 1) << 31) * std.time.ns_per_ms) {
+                if (@as(i32, @bitCast(time_ms -% end)) < 0) return false;
+            } else self.grace_end_ms = null;
+        }
+        switch (event) {
+            .press_or_scroll => return true,
+            .release => return false,
+            .motion => |point| {
+                const origin = self.origin orelse {
+                    self.origin = point;
+                    return false;
+                };
+                const dx = point.x - origin.x;
+                const dy = point.y - origin.y;
+                return dx * dx + dy * dy > motion_threshold * motion_threshold;
+            },
+        }
+    }
+};
+
+test "screensaver dismissal ignores startup input and measures cumulative logical motion" {
+    var gate: DismissGate = .{};
+    const grace = DismissGate.grace_ns;
+    try std.testing.expect(!gate.handle(grace - 1, 99, .press_or_scroll));
+    try std.testing.expect(!gate.handle(grace - 1, 99, .{ .motion = .{ .x = 1, .y = 1 } }));
+    try std.testing.expect(gate.origin == null);
+    try std.testing.expect(!gate.handle(grace, 100, .{ .motion = .{ .x = 100, .y = 40 } }));
+    try std.testing.expect(!gate.handle(grace + 1, 101, .{ .motion = .{ .x = 105, .y = 40 } }));
+    try std.testing.expect(!gate.handle(grace + 2, 102, .{ .motion = .{ .x = 108, .y = 40 } }));
+    try std.testing.expect(gate.handle(grace + 3, 103, .{ .motion = .{ .x = 108, .y = 41 } }));
+    try std.testing.expect(gate.handle(grace, 100, .press_or_scroll));
+}
+
+test "screensaver ignores queued grace events after dispatch resumes across timestamp wrap" {
+    var gate: DismissGate = .{};
+    const ms = std.time.ns_per_ms;
+    const stamp: u32 = std.math.maxInt(u32) - 49;
+    try std.testing.expect(!gate.handle(400 * ms, stamp, .release));
+    try std.testing.expectEqual(@as(?u32, 50), gate.grace_end_ms);
+    try std.testing.expect(!gate.handle(750 * ms, stamp +% 80, .press_or_scroll));
+    try std.testing.expect(!gate.handle(751 * ms, 49, .{ .motion = .{ .x = 99, .y = 99 } }));
+    try std.testing.expect(gate.origin == null);
+    try std.testing.expect(gate.handle(752 * ms, 50, .press_or_scroll));
+
+    var no_anchor: DismissGate = .{};
+    try std.testing.expect(no_anchor.handle(750 * ms, 0, .press_or_scroll));
+}
