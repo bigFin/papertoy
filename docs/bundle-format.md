@@ -168,8 +168,9 @@ new increasing transaction IDs and share the existing one-trial limit.
   configure or a replacement that fits, such as a trial without a recipe.
 
 The record uses big-endian `>6B3H`: schema `1`, brightness (0–100), flags
-(bit 0 time, bit 1 visual), style (0–4: blend, pulse, drift, strobe, heat),
-recipe (0–5: none, soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring),
+(bit 0 time, bit 1 visual), style (0–6: blend, pulse, drift, strobe, heat,
+aurora, liquid), recipe (0–8: none, soft-glow, pulse-zoom, heat-shift,
+impact-flash, shock-ring, prism-bloom, bass-ripple, kaleido-pulse),
 recipe strength (0–100), time and visual strengths (each 0–1000), then zero.
 All strengths are percentages. Without authorized capture, flags and recipe
 must be zero. This protocol cannot change capture or channel selection.

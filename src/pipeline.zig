@@ -5,6 +5,7 @@ const audio = @import("audio.zig");
 const channels = @import("channels.zig");
 const AudioSnapshot = audio.Snapshot;
 const gl = @import("zgl");
+const PostProcessEffect = @import("effects.zig").PostProcessEffect;
 const pipeline_config = @import("pipeline_config.zig");
 const postprocess = @import("postprocess.zig");
 const shader = @import("shader.zig");
@@ -118,7 +119,9 @@ pub const PipelineRunner = struct {
         if (self.graph) |g| g.setVisualModulation(params.visual);
         if (params.recipe) |effect| {
             const pass = &self.post_passes.?[0];
-            if (pass.effect != effect) pass.* = .init(self.base_pass.resolution, effect);
+            // Skipped passes no longer tick, so discard any transient from
+            // before the disable. Keep the reserved target and shared program.
+            if (pass.effect != effect or params.strength <= 0) pass.* = .init(self.base_pass.resolution, effect);
             pass.strength = params.strength;
             self.post_pass_count = 1;
         } else self.releasePost(allocator);
@@ -200,20 +203,20 @@ pub const PipelineRunner = struct {
     }
 
     fn renderImage(self: *PipelineRunner, state: *const shader.FrameState, destination: gl.Framebuffer) !void {
-        if (self.post_pass_count == 0) {
+        const post_passes: []postprocess.PostProcessPass = if (self.post_passes) |passes| passes[0..self.post_pass_count] else &.{};
+        const final_index = lastDrawnPass(post_passes) orelse {
             bindDestination(destination, self.base_pass.resolution);
             self.beginFinalDraw();
             defer self.endFinalDraw();
             self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination == .invalid);
             return;
-        }
+        };
 
-        const post_passes = self.post_passes.?[0..self.post_pass_count];
         const post_program: ?*postprocess.PostProcessProgram = if (self.post_program) |*program| program else null;
         const targets = self.render_targets.?[0..self.render_target_count];
         // Grade at full strength before fading. A custom final pass still
         // receives the configured opacity through its input texture.
-        const final_builtin = post_passes[post_passes.len - 1].effect != null;
+        const final_builtin = post_passes[final_index].effect != null;
         const opacity = self.base_pass.opacity;
 
         bindRenderTarget(&targets[0]);
@@ -221,8 +224,9 @@ pub const PipelineRunner = struct {
         const snapshot = state.audio_snapshot;
 
         var input_index: usize = 0;
-        for (post_passes, 0..) |*pass, i| {
-            const is_final_pass = i + 1 == post_passes.len;
+        for (post_passes[0 .. final_index + 1], 0..) |*pass, i| {
+            if (!drawsPostPass(pass.effect, pass.strength)) continue;
+            const is_final_pass = i == final_index;
             if (is_final_pass) {
                 bindDestination(destination, targets[input_index].resolution);
             } else {
@@ -255,6 +259,39 @@ pub const PipelineRunner = struct {
         gl.viewport(0, 0, resolution.width, resolution.height);
     }
 };
+
+fn drawsPostPass(effect: ?PostProcessEffect, strength: f32) bool {
+    // Custom GLSL defines its own behavior at zero strength.
+    return effect == null or strength > 0;
+}
+
+fn lastDrawnPass(passes: anytype) ?usize {
+    var i = passes.len;
+    while (i > 0) {
+        i -= 1;
+        if (drawsPostPass(passes[i].effect, passes[i].strength)) return i;
+    }
+    return null;
+}
+
+test "zero-strength built-ins do not determine intermediate draws or final opacity" {
+    const Pass = struct { effect: ?PostProcessEffect, strength: f32 };
+    var passes = [_]Pass{
+        .{ .effect = .prism_bloom, .strength = 0 },
+        .{ .effect = .bass_ripple, .strength = -0.25 },
+        .{ .effect = .kaleido_pulse, .strength = 0 },
+    };
+    try std.testing.expectEqual(@as(?usize, null), lastDrawnPass(&passes));
+    for (passes) |pass| try std.testing.expect(!drawsPostPass(pass.effect, pass.strength));
+
+    passes[1].strength = 0.5;
+    try std.testing.expectEqual(@as(?usize, 1), lastDrawnPass(&passes));
+    try std.testing.expect(drawsPostPass(passes[1].effect, passes[1].strength));
+    passes[0].effect = null;
+    try std.testing.expect(drawsPostPass(passes[0].effect, passes[0].strength));
+    passes[1].strength = 0;
+    try std.testing.expectEqual(@as(?usize, 0), lastDrawnPass(&passes));
+}
 
 fn resizeOutput(graph: anytype, targets: anytype, base: shader.Resolution, size: shader.Resolution) !bool {
     const feedback = graph orelse return resizeTargets(targets, base, size);

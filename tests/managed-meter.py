@@ -30,7 +30,8 @@ def wire(version, op, seq, data=b''):
 
 
 @contextlib.contextmanager
-def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None):
+def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None,
+          resolution='160x90'):
     env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
     if params:
         env['PAPERTOY_MANAGED_PARAMS'] = '1'
@@ -40,7 +41,7 @@ def child(d, label, version, path, flags, params, meter, ready, error=None, on_e
         env['PATH'] = str(d.cwd)
     log_path = d.logs / (label + '.log')
     with log_path.open('wb') as log, sp.Popen(
-            [d.args.renderer, '--output', f'id={f.TARGET},resolution=160x90,frame-rate=10',
+            [d.args.renderer, '--output', f'id={f.TARGET},resolution={resolution},frame-rate=10',
              *flags, *(['--bundle'] if version == 2 else []), path],
             cwd=d.cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, start_new_session=True) as proc:
         fd = proc.stdout.fileno()
@@ -87,6 +88,32 @@ def source(version, rgb):
     if version == 1:
         return glsl.encode()
     return encode(dict(version=1, image=dict(source=glsl, channels=[]), assets=manifest()['assets']))
+
+
+def new_render_params(d, version, path):
+    name = f'pt{version}-new-render-params'
+    resolution = '320x90' if version == 1 else '90x320'
+    candidate = source(version, '0,1,1')
+    with child(d, name, version, path, DESKTOP, True, True, 0x86,
+               resolution=resolution) as (_, _, send):
+        send(6, 1, 0x87)
+        send(4, 1, 0x97, bytes.fromhex('016402070664008700640000'))  # style 7
+        send(5, 2, 0x97, bytes.fromhex('016402060964008700640000') + candidate)  # recipe 9
+        prism = bytes.fromhex('013202050664008700640000')  # aurora, prism-bloom
+        send(4, 3, 0x85, prism)
+        f.pixels(d, name + '-prepared', f.TARGET, (255, 0, 255))
+        send(7, 3, 0x89)  # No capture server; meter still has its own ID space.
+        send(2, 3, 0x82)
+        f.pixels(d, name + '-prism', f.TARGET, (128, 0, 128))
+        bass = bytes.fromhex('016402060764008700640000')  # liquid, bass-ripple
+        send(5, 4, 0x81, bass + candidate)
+        f.pixels(d, name + '-bass', f.TARGET, f.CYAN)
+        send(3, 4, 0x83)
+        f.pixels(d, name + '-restored', f.TARGET, (128, 0, 128))
+        kaleido = bytes.fromhex('016402050864008700640000')  # aurora, kaleido-pulse
+        send(5, 5, 0x81, kaleido + candidate)
+        send(2, 5, 0x82)
+        f.pixels(d, name + '-kaleido', f.TARGET, f.CYAN)
 
 
 def tone(d):
@@ -245,6 +272,7 @@ def run(d, stack):
                 proc.stdin.write(f.HEADER.pack(b'PT', v, 7, seq, length))
                 proc.stdin.flush()
                 f.require(proc.wait(timeout=4) != 0, f'{label}: malformed meter request was not fatal')
+        new_render_params(d, v, path)
 
     conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
     conf.parent.mkdir(parents=True)
@@ -272,7 +300,7 @@ def main():
         f.start_sway(d, stack)
         run(d, stack)
     f.checkpoint()
-    print('PASS PT1/PT2 meters; private runtime removed')
+    print('PASS PT1/PT2 meters and render params; private runtime removed')
 
 
 if __name__ == '__main__':

@@ -96,8 +96,13 @@ duplicated and shuts down at EOF. It does not use the host audio session.
 package=$(nix build --no-link --print-out-paths .#audio)
 mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
 python3 tests/validator-cli.py "$package/bin/papertoy" "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+python3 tests/beat-harmony.py "$package/bin/papertoy" "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
 ```
 
 This runs the renderer directly with software Mesa, without a compositor. It
 checks valid GLSL without a final newline, compiler and linker diagnostics,
 input and diagnostic limits, and the exit status when EGL is unavailable.
+The harmony check samples eight live frames for each of 63 style/recipe
+combinations on both grayscale and Everforest sage. It also checks the three
+new recipes and two new styles individually on a textured shader, requiring
+visible motion with a synthetic beat and exact bypass at strength zero.

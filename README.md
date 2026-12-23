@@ -131,8 +131,8 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
-- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash` or `shock-ring`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
-- `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe` or `heat`. It requires `--audio-visual-reactive` and cannot be used with `--no-audio`.
+- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, or `kaleido-pulse`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
+- `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, or `liquid`. It requires `--audio-visual-reactive` and cannot be used with `--no-audio`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Draw a compact live audio analyzer overlay on the wallpaper.
 

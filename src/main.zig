@@ -1508,7 +1508,7 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         .visual = .{
             .enabled = opts.@"audio-visual-reactive",
             .strength = @floatCast(visual),
-            .style = if (opts.@"audio-visual-style") |style| parseVisualStyle(style) catch return error.InvalidStyle else .blend,
+            .style = if (opts.@"audio-visual-style") |style| VisualStyle.parse(style) orelse return error.InvalidStyle else .blend,
         },
     };
     if (opts.@"audio-recipe") |id| {
@@ -1628,10 +1628,10 @@ test "managed shader and bundle accept each recipe and visual style" {
             try std.testing.expectEqual(info.effect, recipe.effect.?);
             try std.testing.expectEqual(std.math.clamp(info.strength.default, 0, 1), recipe.strength);
         }
-        inline for (.{ "blend", "pulse", "drift", "strobe", "heat" }) |style| {
-            const result = try testCliAudio(&(.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", style } ++ input), true);
+        inline for (std.meta.tags(VisualStyle)) |style| {
+            const result = try testCliAudio(&(.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", @tagName(style) } ++ input), true);
             try std.testing.expect(result.capture and result.visual.enabled);
-            try std.testing.expectEqualStrings(style, @tagName(result.visual.style));
+            try std.testing.expectEqual(style, result.visual.style);
         }
         try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&(.{"--audio-visual-reactive"} ++ input), true));
         try std.testing.expectError(error.InvalidManagedAudio, testCliAudio(&(.{ "--audio-visual-reactive", "--audio-visual-style", "heat" } ++ input), true));
@@ -2046,8 +2046,10 @@ pub fn printUsage() !void {
         \\  --audio-visual-strength <f> Visual strength from 0 to 10 (default: 1.0)
         \\  --audio-recipe <id> Add one beat filter to a shader or bundle with --audio-reactive
         \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
+        \\                     prism-bloom, bass-ripple, kaleido-pulse
         \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
-        \\  --audio-visual-style <s> blend (default), pulse, drift, strobe, heat; requires --audio-visual-reactive
+        \\  --audio-visual-style <s> blend (default), pulse, drift, strobe, heat, aurora, liquid
+        \\                     Requires --audio-visual-reactive
         \\  --audio-debug      Print live audio analyzer values to the terminal
         \\  --audio-overlay    Draw a compact live audio analyzer overlay
         \\  --list-effects     List built-in postprocess effects and exit
@@ -2066,7 +2068,7 @@ pub fn printEffects() !void {
     );
     for (effects.postProcessEffectInfos()) |info| {
         try stdout.interface.print(
-            \\  {s}
+            \\  {s} (recipe: {s})
             \\    {s}
             \\    drivers: {s}
             \\    use: {s}
@@ -2074,6 +2076,7 @@ pub fn printEffects() !void {
             \\
         , .{
             info.effect.configName(),
+            info.effect.recipeId(),
             info.summary,
             info.drivers,
             info.good_use,
@@ -2160,15 +2163,6 @@ fn parseCaptureMode(mode: []const u8) !CaptureMode {
     if (std.mem.eql(u8, mode, "source")) return .source;
     if (std.mem.eql(u8, mode, "both")) return .both;
     return error.InvalidCaptureMode;
-}
-
-fn parseVisualStyle(style: []const u8) !VisualStyle {
-    if (std.mem.eql(u8, style, "blend")) return .blend;
-    if (std.mem.eql(u8, style, "pulse")) return .pulse;
-    if (std.mem.eql(u8, style, "drift")) return .drift;
-    if (std.mem.eql(u8, style, "strobe")) return .strobe;
-    if (std.mem.eql(u8, style, "heat")) return .heat;
-    return error.InvalidVisualStyle;
 }
 
 fn logPipelineParseError(pipeline_path: []const u8, diagnostic: *const PipelineParseDiagnostic, err: anyerror) void {
@@ -2898,7 +2892,7 @@ pub fn main() !u8 {
             error.ScreensaverAudio => "--screensaver cannot request audio capture",
             error.InvalidManagedAudio => "managed mode requires --audio-reactive for audio capture or modulation; audio target, debug and overlay are unavailable",
             error.InactiveStyle => "--audio-visual-style requires --audio-visual-reactive without --no-audio",
-            error.InvalidStyle => "audio visual style must be one of: blend, pulse, drift, strobe, heat",
+            error.InvalidStyle => "audio visual style must be one of: " ++ VisualStyle.names,
         }});
         return 1;
     };

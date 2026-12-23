@@ -67,6 +67,14 @@ pub const VisualStyle = enum(i32) {
     drift = 2,
     strobe = 3,
     heat = 4,
+    aurora = 5,
+    liquid = 6,
+
+    pub const names = "blend, pulse, drift, strobe, heat, aurora, liquid";
+
+    pub fn parse(name: []const u8) ?VisualStyle {
+        return std.meta.stringToEnum(VisualStyle, name);
+    }
 };
 
 const VERTEX_SHADER_SOURCE =
@@ -277,11 +285,25 @@ const SHADERTOY_POSTAMBLE =
     \\        vec3 strobeTint = mix(vec3(max(luma, flash)), themeLight * max(luma + 0.35, flash), 0.58);
     \\        color = mix(color, strobeTint, flash * 0.92);
     \\        color = ((color - 0.5) * (1.0 + flash * 2.20)) + 0.5;
-    \\    } else {
+    \\    } else if (style < 4.5) {
     \\        color = papertoyRotateHue(color, 0.34 * clamp(energy + pulse * 0.5, 0.0, 1.4));
     \\        color += themeWarm * (0.15 * (energy + pulse * 0.6));
     \\        color = mix(vec3(luma * 0.92), color, 1.0 + glow * 0.55 + energy * 0.40);
     \\        color = ((color - 0.5) * (1.0 + energy * 0.95)) + 0.5;
+    \\    } else if (style < 5.5) {
+    \\        // Use short-side units for the curtain's spacing in either orientation.
+    \\        centered = (fragCoord - 0.5 * iResolution.xy) / max(min(iResolution.x, iResolution.y), 1.0);
+    \\        float hueWave = sin(centered.x * 5.0 + iTime * 0.9) * 0.25 * glow;
+    \\        float veil = 0.5 + 0.5 * sin(centered.y * 5.0 + centered.x * 2.0 - iTime * 1.15);
+    \\        float ribbon = pow(0.5 + 0.5 * cos(centered.x * 8.0 + veil * 1.7 + iTime * 0.65), 2.0);
+    \\        color = papertoyRotateHue(color, hueWave);
+    \\        color += mix(themeLight, themeCool, veil) * (0.04 + 0.16 * veil * ribbon) * (glow + energy * 0.45);
+    \\    } else {
+    \\        centered = (fragCoord - 0.5 * iResolution.xy) / max(min(iResolution.x, iResolution.y), 1.0);
+    \\        float ripple = sin(centered.y * 7.0 + iTime * 1.4);
+    \\        float specular = pow(0.5 + 0.5 * cos(centered.x * 9.0 + ripple * 1.8 - iTime * 1.1), 4.0);
+    \\        color += (color - vec3(luma)) * (0.13 * glow + 0.08 * pulse);
+    \\        color += themeLight * specular * (0.10 * glow + 0.10 * pulse + 0.05 * warp);
     \\    }
     \\    // Gate every audio-induced color change, including contrast and flash offsets.
     \\    return max(mix(sampleColor.rgb, color, clamp(sampleColor.a, 0.0, 1.0)), vec3(0.0));
@@ -307,9 +329,21 @@ const SHADERTOY_POSTAMBLE =
     \\        return fragCoord + (swirl * 1.55) + (centered.yx * vec2(12.0, -12.0) * warp);
     \\    } else if (style < 3.5) {
     \\        return fragCoord + (centered * (pulse * 96.0));
-    \\    } else {
+    \\    } else if (style < 4.5) {
     \\        return fragCoord + (centered * (energy * -36.0)) + (swirl * 0.75);
     \\    }
+    \\    float shortSide = max(min(iResolution.x, iResolution.y), 1.0);
+    \\    centered = (fragCoord - 0.5 * iResolution.xy) / shortSide;
+    \\    if (style < 5.5) {
+    \\        float curtain = sin(centered.x * 5.0 + centered.y * 2.2 + iTime * 0.9);
+    \\        float billow = sin(centered.y * 4.0 - iTime * 0.7);
+    \\        vec2 drift = vec2(0.38 * curtain + 0.24 * billow, curtain + 0.35 * billow);
+    \\        return fragCoord + drift * shortSide * (0.035 * warp + 0.018 * energy + 0.014 * iAudioVisualGlow);
+    \\    }
+    \\    float sway = sin(centered.y * 7.0 + iTime * 1.4);
+    \\    float crossRipple = sin(centered.x * 8.0 + sway * (0.65 + warp * 0.75) - iTime * 1.2);
+    \\    vec2 flow = vec2(sway + 0.35 * crossRipple, crossRipple + 0.28 * sway);
+    \\    return fragCoord + flow * shortSide * (0.048 * warp + 0.025 * pulse);
     \\}
     \\
     \\uniform float uPapertoyOpacity;
@@ -444,6 +478,11 @@ test "AudioVisualUniforms derives modulation uniforms from audio payload" {
     });
     try expectVec4Approx(.{ 1.5, 0.68, 0.3, 0.78 }, enabled.fx);
     try expectVec4Approx(.{ 4, 0, 0, 0 }, enabled.style);
+    for ([_]VisualStyle{ .aurora, .liquid }, [_]f32{ 5, 6 }) |style, value| {
+        const uniforms = AudioVisualUniforms.fromPayload(payload, .{ .enabled = true, .strength = 2.0, .style = style });
+        try expectVec4Approx(enabled.fx, uniforms.fx);
+        try expectVec4Approx(.{ value, 0, 0, 0 }, uniforms.style);
+    }
 }
 
 /// A Shadertoy-based shader program that will be rendered to an output.

@@ -57,9 +57,9 @@ def wire(op, ident, payload=b''):
     return HEADER.pack(b'PT', 1, op, ident, len(payload)) + payload
 
 
-def read_exact(fd, n, label):
+def read_exact(fd, n, label, *, timeout=4):
     answer = b''
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + timeout
     while len(answer) < n:
         checkpoint()
         if not select.select([fd], [], [], max(0, deadline-time.monotonic()))[0]:

@@ -174,6 +174,7 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\uniform float uShockAge;
     \\uniform float uShockStrength;
     \\uniform int uEffect;
+    \\uniform float uStrength;
     \\uniform float uPapertoyOutputOpacity;
     \\
     \\vec4 sampleInput(vec2 uv) {
@@ -189,7 +190,18 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    float sn = sin(angle);
     \\    return max(c * cs + cross(k, c) * sn + k * dot(k, c) * (1.0 - cs), vec3(0.0));
     \\}
-    \\vec3 themeAccent(vec3 localColor) {
+    \\float chromaOf(vec3 c) {
+    \\    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    \\}
+    \\vec4 splitThemeChannels(vec4 red, vec4 green, vec4 blue) {
+    \\    // Keep spatial movement on gray textures, but never turn a luminance
+    \\    // edge into an RGB fringe just because the taps moved apart.
+    \\    float chroma = max(chromaOf(red.rgb), max(chromaOf(green.rgb), chromaOf(blue.rgb)));
+    \\    float split = smoothstep(0.004, 0.028, chroma);
+    \\    vec3 color = mix((red.rgb + green.rgb + blue.rgb) / 3.0, vec3(red.r, green.g, blue.b), split);
+    \\    return vec4(color, (red.a + green.a + blue.a) / 3.0);
+    \\}
+    \\vec4 sampleThemePalette() {
     \\    // Sample five points across the shader frame to derive a palette-consistent
     \\    // accent weighted by chroma so dark backgrounds do not wash out theme hues.
     \\    vec3 taps[5];
@@ -203,21 +215,22 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    float maxChroma = 0.0;
     \\    for (int i = 0; i < 5; i++) {
     \\        vec3 c = taps[i];
-    \\        float peak = max(c.r, max(c.g, c.b));
-    \\        float valley = min(c.r, min(c.g, c.b));
-    \\        float chroma = peak - valley;
+    \\        float chroma = chromaOf(c);
     \\        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
     \\        float w = chroma * chroma + 0.025 * luma + 1e-4;
     \\        accum += c * w;
     \\        wSum += w;
     \\        maxChroma = max(maxChroma, chroma);
     \\    }
-    \\    vec3 frameAvg = accum / max(wSum, 1e-4);
-    \\    float localChroma = max(localColor.r, max(localColor.g, localColor.b)) - min(localColor.r, min(localColor.g, localColor.b));
-    \\    vec3 blended = mix(frameAvg, localColor, 0.35);
+    \\    return vec4(accum / max(wSum, 1e-4), maxChroma);
+    \\}
+    \\vec4 framePalette;
+    \\vec3 themeAccent(vec3 localColor) {
+    \\    float localChroma = chromaOf(localColor);
+    \\    vec3 blended = mix(framePalette.rgb, localColor, 0.35);
     \\    float peak = max(blended.r, max(blended.g, blended.b));
     \\    vec3 dir = peak > 1e-4 ? (blended / peak) : vec3(1.0);
-    \\    float tint = smoothstep(0.02, 0.22, max(maxChroma, localChroma));
+    \\    float tint = smoothstep(0.02, 0.22, max(framePalette.a, localChroma));
     \\    return mix(vec3(1.0), mix(vec3(1.0), dir, 0.78), tint);
     \\}
     \\vec4 applyPulseZoom(vec2 uv) {
@@ -269,7 +282,7 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    vec4 red = sampleInput(uv + offset);
     \\    vec4 green = sampleInput(uv);
     \\    vec4 blue = sampleInput(uv - offset);
-    \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
+    \\    vec4 sampleColor = splitThemeChannels(red, green, blue);
     \\    vec3 color = sampleColor.rgb;
     \\    vec3 accent = themeAccent(color);
     \\    float shiftAngle = 0.30 * clamp(impact * 0.75 + energy * 0.35, 0.0, 1.2);
@@ -316,7 +329,7 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    vec4 red = sampleInput(uv + warp * 1.4 / aspect);
     \\    vec4 green = sampleInput(uv - warp * 0.6 / aspect);
     \\    vec4 blue = sampleInput(uv + vec2(-warp.y, warp.x) / aspect);
-    \\    vec4 sampleColor = vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
+    \\    vec4 sampleColor = splitThemeChannels(red, green, blue);
     \\    vec3 color = sampleColor.rgb;
     \\    vec3 accent = themeAccent(color);
     \\    vec3 crest = mix(vec3(1.0), accent, 0.58);
@@ -326,7 +339,88 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    return gradeWithCoverage(sampleColor, color);
     \\}
     \\
+    \\vec4 applyPrismBloom(vec2 uv) {
+    \\    const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+    \\    float treble = clamp(uAudioBands.w * uStrength, 0.0, 1.0);
+    \\    float impact = clamp(uAudioVisualizer.x * uStrength, 0.0, 1.0);
+    \\    float energy = clamp(uAudioVisualizer.y * uStrength, 0.0, 1.0);
+    \\    vec4 source = sampleInput(uv);
+    \\    float lift = 0.10 * treble + 0.15 * impact + 0.15 * energy;
+    \\    if (lift <= 0.0) return source;
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 span = (0.009 + 0.011 * energy) / aspect;
+    \\    float luma = dot(source.rgb, lumaWeights);
+    \\    float halo = 0.24 * luma + 0.13 * (
+    \\        dot(sampleInput(uv + vec2(span.x, 0.0)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv - vec2(span.x, 0.0)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv + vec2(0.0, span.y)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv - vec2(0.0, span.y)).rgb, lumaWeights));
+    \\    halo += 0.06 * (
+    \\        dot(sampleInput(uv + span).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv - span).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv + vec2(span.x, -span.y)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv + vec2(-span.x, span.y)).rgb, lumaWeights));
+    \\    // Split luminance edges, not RGB channels, so even textured grays stay gray.
+    \\    vec2 radial = (uv - 0.5) * (0.013 * treble + 0.008 * impact);
+    \\    float inner = max(dot(sampleInput(uv - radial).rgb, lumaWeights) - luma, 0.0);
+    \\    float outer = max(dot(sampleInput(uv + radial).rgb, lumaWeights) - luma, 0.0);
+    \\    float angle = 0.28 * max(treble, impact);
+    \\    vec3 prism = rotateHue(accent, angle) * inner + rotateHue(accent, -angle) * outer;
+    \\    return gradeWithCoverage(source, source.rgb + accent * lift * halo + prism * (0.22 * treble + 0.15 * impact));
+    \\}
+    \\
+    \\vec4 applyBassRipple(vec2 uv) {
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    float bass = clamp(uAudioBands.y * uStrength, 0.0, 1.0);
+    \\    float kick = clamp(uShockStrength * uStrength, 0.0, 1.0);
+    \\    float beat = clamp((0.45 * uAudioState.x + 0.55 * uAudioVisualizer.x) * uStrength, 0.0, 1.0);
+    \\    if (max(bass, max(kick, beat)) <= 0.0) return sampleInput(uv);
+    \\    float age = clamp(uShockAge / 0.42, 0.0, 1.0);
+    \\    float front = age * (length(aspect) * 0.5 + 0.18);
+    \\    float wavefront = (1.0 - smoothstep(0.025, 0.19, abs(radius - front))) * (1.0 - smoothstep(0.70, 1.0, age));
+    \\    float wave = (0.56 * bass + 0.22 * beat) * sin(radius * 28.0 - uTime * 5.8);
+    \\    wave += kick * wavefront * cos((radius - front) * 23.0);
+    \\    vec2 direction = p / max(radius, 0.055);
+    \\    vec4 source = sampleInput(uv + direction * (0.043 * wave) / aspect);
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    vec3 crest = mix(vec3(1.0), accent, 0.55);
+    \\    float crestAmount = smoothstep(0.0, 1.0, max(wave, 0.0));
+    \\    vec3 color = mix(source.rgb, crest, 0.20 * crestAmount);
+    \\    color += rotateHue(accent, 0.16 * beat) * (0.04 * kick * wavefront);
+    \\    return gradeWithCoverage(source, color);
+    \\}
+    \\
+    \\vec4 applyKaleidoPulse(vec2 uv) {
+    \\    float impact = uAudioVisualizer.x;
+    \\    float energy = uAudioVisualizer.y;
+    \\    float blend = clamp((impact * 0.65 + energy * 0.45) * uStrength, 0.0, 0.65);
+    \\    vec4 source = sampleInput(uv);
+    \\    if (blend <= 0.0) return source;
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    float angle = p.x != 0.0 ? atan(p.y, p.x) : (p.y < 0.0 ? -1.5707963 : 1.5707963);
+    \\    const float sector = 1.04719755;
+    \\    float axis = 0.21 + 0.16 * sin(uTime * 1.3);
+    \\    float fold = abs(mod(angle - axis + sector, 2.0 * sector) - sector) + axis;
+    \\    vec4 reflected = sampleInput(vec2(cos(fold), sin(fold)) * radius / aspect + 0.5);
+    \\    source = mix(source, reflected, blend);
+    \\    float luma = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+    \\    vec3 color = mix(vec3(luma), source.rgb, 1.0 + 0.28 * blend);
+    \\    vec3 accent = rotateHue(themeAccent(color), 0.12 * blend * sin(fold * 3.0));
+    \\    return gradeWithCoverage(source, color + accent * (0.09 * luma * blend));
+    \\}
+    \\
     \\void main() {
+    \\    // Share the frame taps before dispatch. Otherwise Mesa inlines and
+    \\    // compiles the same texture-sampling loop separately for every recipe.
+    \\    if (uEffect >= 0 && uEffect <= 7 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
+    \\        && (uEffect < 5 || uStrength > 0.0)) {
+    \\        framePalette = sampleThemePalette();
+    \\    }
     \\    vec4 result;
     \\    if (uEffect == 0) {
     \\        result = applyPulseZoom(vUv);
@@ -338,6 +432,12 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\        result = applyImpactFlash(vUv);
     \\    } else if (uEffect == 4) {
     \\        result = applyShockRing(vUv);
+    \\    } else if (uEffect == 5) {
+    \\        result = applyPrismBloom(vUv);
+    \\    } else if (uEffect == 6) {
+    \\        result = applyBassRipple(vUv);
+    \\    } else if (uEffect == 7) {
+    \\        result = applyKaleidoPulse(vUv);
     \\    } else {
     \\        result = sampleInput(vUv);
     \\    }
@@ -522,13 +622,17 @@ pub const PostProcessPass = struct {
         const now = try std.time.Instant.now();
         const total_time: f32 = @floatFromInt(now.since(self.first_rendered));
 
-        var audio_uniforms = AudioUniformPayload.fromSnapshot(snapshot).withEffectStrength(self.strength);
-        if (self.effect != null) {
-            // Built-ins also read raw bass, beat and drive directly.
-            audio_uniforms.bands[1] *= self.strength;
-            audio_uniforms.state[0] *= self.strength;
-            audio_uniforms.visualizer[2] *= self.strength;
-        }
+        const raw = AudioUniformPayload.fromSnapshot(snapshot);
+        var audio_uniforms = raw.withEffectStrength(self.strength);
+        if (self.effect) |effect| switch (effect) {
+            // These recipes apply uStrength to raw drivers in GLSL, once.
+            .prism_bloom, .bass_ripple, .kaleido_pulse => audio_uniforms = raw,
+            else => {
+                audio_uniforms.bands[1] *= self.strength;
+                audio_uniforms.state[0] *= self.strength;
+                audio_uniforms.visualizer[2] *= self.strength;
+            },
+        };
         const program = if (self.custom_program) |*custom_program| custom_program else shared_program orelse return error.InvalidPipelineValue;
 
         program.program.use();
@@ -538,8 +642,10 @@ pub const PostProcessPass = struct {
         setUniform4f(program.audio_state_uniform, audio_uniforms.state);
         setUniform4f(program.audio_visualizer_uniform, audio_uniforms.visualizer);
         gl.uniform1f(program.time_uniform, total_time / std.time.ns_per_s);
-        if (self.effect == .shock_ring) {
-            const pulse = self.shock.update(now.since(self.first_rendered), snapshot, self.strength);
+        if (self.effect == .shock_ring or self.effect == .bass_ripple) {
+            // Bass ripple needs the raw onset peak; its shader applies uStrength.
+            const onset_strength = if (self.effect == .bass_ripple and self.strength > 0) 1.0 else self.strength;
+            const pulse = self.shock.update(now.since(self.first_rendered), snapshot, onset_strength);
             gl.uniform1f(program.shock_age_uniform, pulse.age);
             gl.uniform1f(program.shock_strength_uniform, pulse.strength);
         }

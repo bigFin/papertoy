@@ -137,12 +137,15 @@ In managed mode only `--audio-reactive` authorizes capture. Add it when
 selecting `--audio-capture` or enabling visual or time modulation.
 It monitors playback only unless you explicitly select `source` or `both`.
 It rejects target pins, overlays and debug output. To select `blend`, `pulse`,
-`drift`, `strobe` or `heat` with `--audio-visual-style`, enable
+`drift`, `strobe`, `heat`, `aurora`, or `liquid` with `--audio-visual-style`, enable
 `--audio-visual-reactive` and omit `--no-audio`.
+`aurora` adds slow, lit curtains; `liquid` adds ripples and moving highlights.
+Both pick up the colors already in the shader.
 Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
-The five recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
-and `shock-ring`. They require `--audio-reactive` without `--no-audio`.
+The eight recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
+`shock-ring`, `prism-bloom`, `bass-ripple`, and `kaleido-pulse`.
+They require `--audio-reactive` without `--no-audio`.
 For pipelines, set strengths in the pipeline file.
 
 ### Pipeline Postprocess Effects
@@ -163,6 +166,9 @@ set is:
 - `impact_flash`: beat and impact driven flash, ring, and vignette
 - `shock_ring`: animated radial ripple and color separation for more chaotic
   moments
+- `prism_bloom`: soft bloom with a treble-driven prism shimmer at edges
+- `bass_ripple`: bass-driven liquid waves with concentric crests on kicks
+- `kaleido_pulse`: mirrored radial folds that blend in on musical peaks
 
 Custom postprocess passes use `kind = postprocess` with `path = "file.glsl"`.
 They receive the previous pass as `uInputTexture`, normalized `vUv`

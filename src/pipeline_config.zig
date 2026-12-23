@@ -349,6 +349,37 @@ test "loadFileConfig parses pass pipeline audio and modulation sections" {
     try std.testing.expectEqual(shader.VisualStyle.heat, config.visual_modulation.style);
 }
 
+test "loadFileConfig accepts every built-in effect and visual style" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testingTmpPath(allocator, &tmp, "new-effects.toml");
+    defer allocator.free(path);
+
+    for (std.meta.tags(shader.VisualStyle)) |style| {
+        for (effects.postProcessEffectInfos()) |info| {
+            const data = try std.fmt.allocPrint(allocator,
+                \\[[passes]]
+                \\kind = base
+                \\path = "shader.glsl"
+                \\[[passes]]
+                \\kind = postprocess
+                \\effect = {s}
+                \\[modulation]
+                \\visual_reactive = true
+                \\visual_style = "{s}"
+            , .{ info.effect.configName(), @tagName(style) });
+            defer allocator.free(data);
+            try tmp.dir.writeFile(.{ .sub_path = "new-effects.toml", .data = data });
+            var config = try loadFileConfig(allocator, path);
+            defer config.deinit(allocator);
+            try std.testing.expectEqual(info.effect, config.activePostprocessPasses()[0].effect.?);
+            try std.testing.expect(config.visual_modulation.enabled);
+            try std.testing.expectEqual(style, config.visual_modulation.style);
+        }
+    }
+}
+
 test "both selects default devices only and rejects unknown modes" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -772,7 +803,7 @@ test "loadFileConfigWithDiagnostic reports section key and effect errors" {
 
     try expectLoadDiagnostic(allocator, &tmp, "bad-section.toml", error.InvalidPipelineSection, 1, "unknown section [bogus]");
     try expectLoadDiagnostic(allocator, &tmp, "bad-key.toml", error.InvalidPipelineKey, 2, "unknown key \"wat\" in [audio]");
-    try expectLoadDiagnostic(allocator, &tmp, "bad-effect.toml", error.InvalidPipelineValue, 3, "unknown postprocess effect \"blurp\"; supported: pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring");
+    try expectLoadDiagnostic(allocator, &tmp, "bad-effect.toml", error.InvalidPipelineValue, 3, "unknown postprocess effect \"blurp\"; supported: " ++ comptime effects.supportedConfigNames());
     try expectLoadDiagnostic(allocator, &tmp, "missing-env.toml", error.MissingEnvironmentVariable, 2, "pipeline path references an environment variable that is not set: ${PAPERTOY_TEST_MISSING_ENV_CE6B0CB1043B4DF3}");
     try expectLoadDiagnostic(allocator, &tmp, "negative-strength.toml", error.InvalidPipelineValue, 8, "invalid pass strength: expected non-negative finite number");
     try expectLoadDiagnostic(allocator, &tmp, "nan-strength.toml", error.InvalidPipelineValue, 8, "invalid pass strength: expected non-negative finite number");
@@ -1190,7 +1221,7 @@ const PipelineFileParser = struct {
                     };
                 } else if (std.mem.eql(u8, key, "visual_style")) {
                     self.result.visual_modulation.style = parseVisualStyle(value) catch |err| {
-                        try self.setDiagnostic(self.line_number, "invalid visual style \"{s}\"; supported: blend, pulse, drift, strobe, heat", .{value});
+                        try self.setDiagnostic(self.line_number, "invalid visual style \"{s}\"; supported: {s}", .{ value, shader.VisualStyle.names });
                         return err;
                     };
                 } else {
@@ -1450,12 +1481,7 @@ fn parseCaptureMode(value: []const u8) !audio.CaptureMode {
 
 fn parseVisualStyle(value: []const u8) !shader.VisualStyle {
     const parsed = try parseIdentifierValue(value);
-    if (std.mem.eql(u8, parsed, "blend")) return .blend;
-    if (std.mem.eql(u8, parsed, "pulse")) return .pulse;
-    if (std.mem.eql(u8, parsed, "drift")) return .drift;
-    if (std.mem.eql(u8, parsed, "strobe")) return .strobe;
-    if (std.mem.eql(u8, parsed, "heat")) return .heat;
-    return error.InvalidPipelineValue;
+    return shader.VisualStyle.parse(parsed) orelse error.InvalidPipelineValue;
 }
 
 fn parsePassKind(value: []const u8) !PassKind {

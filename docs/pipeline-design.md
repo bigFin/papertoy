@@ -218,6 +218,9 @@ Implemented first built-ins:
 - `heat_shift`
 - `impact_flash`
 - `shock_ring`
+- `prism_bloom`
+- `bass_ripple`
+- `kaleido_pulse`
 
 Reasonable future built-ins:
 
@@ -398,7 +401,7 @@ Implemented in this branch:
 - ping-pong render targets for linear postprocess chaining
 - shared built-in postprocess shader program plus per-pass custom programs
 - built-in effects: `pulse_zoom`, `glow_grade`, `heat_shift`,
-  `impact_flash`, and `shock_ring`
+  `impact_flash`, `shock_ring`, `prism_bloom`, `bass_ripple`, and `kaleido_pulse`
 - per-effect metadata for CLI discovery and strength tuning guidance
 - example pipelines under `pipelines/`, including calmer and more intense
   audio-reactive presets

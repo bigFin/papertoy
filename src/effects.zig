@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn supportedConfigNames() []const u8 {
-    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring";
+    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse";
 }
 
 pub const PostProcessEffectInfo = struct {
@@ -24,24 +24,16 @@ pub const PostProcessEffect = enum(i32) {
     heat_shift = 2,
     impact_flash = 3,
     shock_ring = 4,
+    prism_bloom = 5,
+    bass_ripple = 6,
+    kaleido_pulse = 7,
 
     pub fn parseConfigName(name: []const u8) ?PostProcessEffect {
-        if (std.mem.eql(u8, name, "pulse_zoom")) return .pulse_zoom;
-        if (std.mem.eql(u8, name, "glow_grade")) return .glow_grade;
-        if (std.mem.eql(u8, name, "heat_shift")) return .heat_shift;
-        if (std.mem.eql(u8, name, "impact_flash")) return .impact_flash;
-        if (std.mem.eql(u8, name, "shock_ring")) return .shock_ring;
-        return null;
+        return std.meta.stringToEnum(PostProcessEffect, name);
     }
 
     pub fn configName(self: PostProcessEffect) []const u8 {
-        return switch (self) {
-            .pulse_zoom => "pulse_zoom",
-            .glow_grade => "glow_grade",
-            .heat_shift => "heat_shift",
-            .impact_flash => "impact_flash",
-            .shock_ring => "shock_ring",
-        };
+        return @tagName(self);
     }
 
     pub fn shaderValue(self: PostProcessEffect) i32 {
@@ -62,6 +54,9 @@ pub const PostProcessEffect = enum(i32) {
             .heat_shift => "heat-shift",
             .impact_flash => "impact-flash",
             .shock_ring => "shock-ring",
+            .prism_bloom => "prism-bloom",
+            .bass_ripple => "bass-ripple",
+            .kaleido_pulse => "kaleido-pulse",
         };
     }
 
@@ -111,6 +106,27 @@ const post_process_effect_infos = [_]PostProcessEffectInfo{
         .good_use = "deliberately trippy accent chains",
         .strength = .{ .default = 0.75, .useful_min = 0.35, .useful_max = 0.95 },
     },
+    .{
+        .effect = .prism_bloom,
+        .summary = "soft bloom with a radial prism shimmer",
+        .drivers = "treble, impact, energy",
+        .good_use = "luminous edges and soft highlights",
+        .strength = .{ .default = 0.75, .useful_min = 0.30, .useful_max = 1.00 },
+    },
+    .{
+        .effect = .bass_ripple,
+        .summary = "concentric liquid waves with soft crests",
+        .drivers = "bass, beat, impact",
+        .good_use = "making bass and kicks travel across the frame",
+        .strength = .{ .default = 0.75, .useful_min = 0.30, .useful_max = 1.00 },
+    },
+    .{
+        .effect = .kaleido_pulse,
+        .summary = "radial mirror folds that open on musical peaks",
+        .drivers = "impact, energy",
+        .good_use = "revealing symmetry in textured shaders",
+        .strength = .{ .default = 0.70, .useful_min = 0.25, .useful_max = 1.00 },
+    },
 };
 
 pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
@@ -118,7 +134,7 @@ pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
 }
 
 test "PostProcessEffect maps config names and shader values" {
-    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring", supportedConfigNames());
+    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse", supportedConfigNames());
 
     const cases = [_]struct {
         name: []const u8,
@@ -130,6 +146,9 @@ test "PostProcessEffect maps config names and shader values" {
         .{ .name = "heat_shift", .effect = .heat_shift, .shader_value = 2 },
         .{ .name = "impact_flash", .effect = .impact_flash, .shader_value = 3 },
         .{ .name = "shock_ring", .effect = .shock_ring, .shader_value = 4 },
+        .{ .name = "prism_bloom", .effect = .prism_bloom, .shader_value = 5 },
+        .{ .name = "bass_ripple", .effect = .bass_ripple, .shader_value = 6 },
+        .{ .name = "kaleido_pulse", .effect = .kaleido_pulse, .shader_value = 7 },
     };
 
     for (cases) |case| {
@@ -144,10 +163,15 @@ test "PostProcessEffect maps config names and shader values" {
 
 test "postprocess effect metadata covers every effect" {
     const infos = postProcessEffectInfos();
-    try std.testing.expectEqual(@as(usize, 5), infos.len);
+    const ids = [_][]const u8{ "pulse-zoom", "soft-glow", "heat-shift", "impact-flash", "shock-ring", "prism-bloom", "bass-ripple", "kaleido-pulse" };
+    try std.testing.expectEqual(ids.len, infos.len);
+    try std.testing.expectEqual(std.meta.fields(PostProcessEffect).len, infos.len);
 
     for (infos) |info| {
         try std.testing.expectEqual(info.effect, PostProcessEffect.parseConfigName(info.effect.configName()).?);
+        const id = ids[@intCast(info.effect.shaderValue())];
+        try std.testing.expectEqualStrings(id, info.effect.recipeId());
+        try std.testing.expectEqual(info.effect, PostProcessEffect.parseRecipeId(id).?);
         try std.testing.expect(info.summary.len > 0);
         try std.testing.expect(info.drivers.len > 0);
         try std.testing.expect(info.good_use.len > 0);
@@ -155,4 +179,5 @@ test "postprocess effect metadata covers every effect" {
         try std.testing.expect(info.strength.default >= info.strength.useful_min);
         try std.testing.expect(info.strength.default <= info.strength.useful_max);
     }
+    try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("prism_bloom"));
 }

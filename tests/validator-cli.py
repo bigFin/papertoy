@@ -15,6 +15,17 @@ env = dict(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
            MESA_SHADER_CACHE_DISABLE='true', LP_NUM_THREADS='1',
            __EGL_VENDOR_LIBRARY_FILENAMES=str(a.mesa_vendor))
 good = (Path(__file__).with_name('fixtures') / 'Cyan field.glsl').read_bytes()
+effect_names = ('glow_grade', 'pulse_zoom', 'heat_shift', 'impact_flash', 'shock_ring',
+                'prism_bloom', 'bass_ripple', 'kaleido_pulse')
+recipe_ids = ('soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
+              'prism-bloom', 'bass-ripple', 'kaleido-pulse')
+for flag in ('--list-effects', '--help'):
+    result = subprocess.run([a.renderer.resolve(), flag], capture_output=True, env=env, timeout=8)
+    text = (result.stdout + result.stderr).decode()
+    assert result.returncode == 0 and all(recipe in text for recipe in recipe_ids), (flag, text)
+    names = effect_names if flag == '--list-effects' else ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid')
+    assert all(name in text for name in names), (flag, text)
+print('help and effect listing cover eight recipes and seven visual styles')
 limit = 1024 * 1024
 line_and_texture = b'''#if __LINE__ != 49
 #error first user line must be 49
@@ -154,9 +165,11 @@ def frames(source, *flags, count=3, mode='--preview-live-glsl'):
             proc.stdin.close()
             header = b'papertoy-live/2 384 216 rgba8 meter8\n' if '--preview-meter' in flags else b'papertoy-live/1 384 216 rgba8\n'
             fd = proc.stdout.fileno()
-            assert read_exact(fd, len(header), 'live header') == header
-            return [(read_exact(fd, 8, 'meter') if '--preview-meter' in flags else None,
-                     read_exact(fd, 384 * 216 * 4, 'rgba')) for _ in range(count)]
+            # Cold llvmpipe compiles the first frame and live preview can
+            # also yield once for as long as that first render took.
+            assert read_exact(fd, len(header), 'live header', timeout=20) == header
+            return [(read_exact(fd, 8, 'meter', timeout=20 if i == 1 else 4) if '--preview-meter' in flags else None,
+                     read_exact(fd, 384 * 216 * 4, 'rgba', timeout=20 if i == 1 else 4)) for i in range(count)]
         finally:
             proc.kill()
 
@@ -183,7 +196,7 @@ tex = frames(texture_shader, *beat, '--preview-test-beat-channel0', mode='--prev
 assert tex[0][1][:3] == bytes((255, 255, 0)) and all(frame[2] > 0 for _, frame in tex[1:])
 assert tex[1][1] != tex[2][1]
 assert frames(good, '--preview-test-beat', '013200000064008700640000', count=1)[0][1][:4] == bytes((0, 128, 128, 255))
-for recipe in range(1, 6):
+for recipe in range(1, 9):
     record = params[:8] + f'{recipe:02x}' + params[10:]
     samples = frames(b'void mainImage(out vec4 c,in vec2 p){c=vec4(.6,.5,.4,1);}',
                      '--preview-test-beat', record, '--preview-meter', count=6)
@@ -194,12 +207,13 @@ if a.audio_shader:
     assert all(sum(abs(x-y) > 3 for x, y in zip(left[1], right[1])) > 1000
                for left, right in zip(live, live[1:]))
     print('changing audio frames:', a.audio_shader)
-print('meter matches all eight uniforms; live texture, gain and five recipes passed')
+print('meter matches all eight uniforms; live texture, gain and eight recipes passed')
 
 bad = [[mode, *flag] for mode in ['--validate-glsl', '--preview-glsl', '--export-still', '--screensaver', '--demo']
        for flag in [beat[:2], ['--preview-test-beat-channel0'], ['--preview-meter']]]
 bad += [['--preview-live-glsl', '--preview-test-beat', text]
-        for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1']]
+        for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1',
+                     params[:6] + '07' + params[8:], params[:8] + '09' + params[10:]]]
 bad += [['--preview-live-glsl', '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--bundle', *beat, '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--preview-meter', '--preview-meter']]
