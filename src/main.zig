@@ -1702,8 +1702,10 @@ test "managed shader and bundle accept each recipe and visual style" {
     try std.testing.expectError(error.InactiveStyle, testCliAudio(&.{ "--no-audio", "--audio-visual-reactive", "--audio-visual-style", "blend" }, true));
     for ([_]bool{ false, true }) |is_managed| {
         try std.testing.expectError(error.InactiveStyle, testCliAudio(&.{ "--audio-reactive", "--audio-visual-style", "heat" }, is_managed));
-        const heat = try testCliAudio(&.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", "heat" }, is_managed);
-        try std.testing.expect(heat.capture and heat.visual.enabled and heat.visual.style == .heat);
+        inline for (std.meta.tags(VisualStyle)) |style| {
+            const result = try testCliAudio(&.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", @tagName(style) }, is_managed);
+            try std.testing.expect(result.capture and result.visual.enabled and result.visual.style == style);
+        }
     }
     try std.testing.expectError(error.InvalidStyle, testCliAudio(&.{ "--audio-reactive", "--audio-visual-reactive", "--audio-visual-style", "invalid" }, true));
 }
@@ -2112,10 +2114,10 @@ pub fn printUsage() !void {
         \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
         \\                     prism-bloom, bass-ripple, kaleido-pulse, film-grain, radial-blur
         \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
-        \\  --audio-visual-style <s> blend (default), pulse, drift, strobe, heat, aurora, liquid
-        \\                     Requires --audio-visual-reactive
+        \\  --audio-visual-style <s> Requires --audio-visual-reactive (default: blend)
+    ++ "\n                     " ++ VisualStyle.names ++ "\n" ++
         \\  --audio-debug      Print live audio analyzer values to the terminal
-        \\  --audio-overlay    Draw a compact live audio analyzer overlay
+        \\  --audio-overlay    Show Bass, Mid, Treble, Energy and a kick dot (standalone)
         \\  --render-frames WxH  Export RGBA8 frames without Wayland or PipeWire (default: 60 fps)
         \\  --audio-wav FILE     Sync to mono/stereo PCM16 or float32 WAV
         \\  --duration SECONDS  Override WAV duration; required for silent export
@@ -2290,6 +2292,7 @@ const Paper = struct {
     spare_runner: ?PipelineRunner = null,
     /// Global shader attributes (e.g. time, resolution).
     global_attributes: GlobalAttributes,
+    audio_hud: ?overlay.Hud,
     /// Whether a new frame should be rendered. True when a frame callback is received (vsync).
     render_frame: bool = false,
     /// Frame callback plus optional frame-rate cap for this surface.
@@ -2355,6 +2358,7 @@ const Paper = struct {
         self.pipeline = try PipelineRunner.create(allocator, pipeline_configured, settings.opacity, settings.gain);
 
         errdefer self.pipeline.destroy(allocator);
+        self.audio_hud = if (settings.audio_overlay) try .init() else null;
 
         self.render_frame = false;
         self.frame_pacing = .{
@@ -2426,7 +2430,7 @@ const Paper = struct {
         return self.frame_pacing.due(now_ns, smallest_sleep, &self.render_frame, !self.presented, self.overlayClaimed());
     }
 
-    fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
+    fn drawFrame(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot) !void {
         try self.surface.makeCurrent();
         const size = self.pipeline.base_pass.resolution;
         if (try self.surface.handleConfiguration() or self.frame_pacing.resize_suspended or
@@ -2441,12 +2445,12 @@ const Paper = struct {
             };
             self.frame_pacing.resize_suspended = false;
         }
-        try self.drawConfigured(snapshot, image, show_overlay);
+        try self.drawConfigured(snapshot, image);
     }
 
     // The owning context is current and the runner fits this destination.
     // A full-runner swap must not attempt another fallible resize.
-    fn drawConfigured(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot, show_overlay: bool) !void {
+    fn drawConfigured(self: *Paper, snapshot: @import("audio.zig").Snapshot, image: *const @import("audio.zig").TextureSnapshot) !void {
         std.debug.assert(self.pipeline.base_pass.resolution.width == self.surface.width and
             self.pipeline.base_pass.resolution.height == self.surface.height);
         gl.viewport(0, 0, self.surface.width, self.surface.height);
@@ -2455,9 +2459,7 @@ const Paper = struct {
             self.pipeline.base_pass.frame_rate = self.surface.output.refresh_rate;
         self.global_attributes.bind();
         try self.pipeline.render(snapshot, image);
-        if (show_overlay) {
-            overlay.renderAudioOverlay(snapshot, .{ .width = self.surface.width, .height = self.surface.height }, self.pipeline.gain);
-        }
+        if (self.audio_hud) |*hud| hud.render(snapshot, self.pipeline.base_pass.resolution, self.pipeline.gain);
 
         // Keep a valid callback for destroy() even if allocating its successor fails.
         const callback = try self.surface.requestAnimationFrame();
@@ -2728,8 +2730,8 @@ const ManagedSet = struct {
             for (papers) |p| {
                 if (p.spare_runner != null) {
                     try p.surface.makeCurrent();
-                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image, false);
-                } else try p.drawFrame(analyzer.snapshot(), &analyzer.image, false);
+                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image);
+                } else try p.drawFrame(analyzer.snapshot(), &analyzer.image);
             }
             return .swapped;
         }
@@ -2742,7 +2744,7 @@ const ManagedSet = struct {
                     p.pipeline.cancelParams(self.allocator);
                 } else {
                     p.pipeline.installParams(self.allocator, trial.params);
-                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image, false);
+                    try p.drawConfigured(analyzer.snapshot(), &analyzer.image);
                 }
             }
             return if (req.op == .rollback) .rolled_back else .finalized;
@@ -2750,7 +2752,7 @@ const ManagedSet = struct {
         if (req.op == .finalize) return .finalized;
         for (papers) |p| p.exchange();
         for (papers) |p| {
-            p.drawFrame(analyzer.snapshot(), &analyzer.image, false) catch |err| {
+            p.drawFrame(analyzer.snapshot(), &analyzer.image) catch |err| {
                 // A full exchange restores ownership even if the parked
                 // runner no longer fits. A configure or replacement can resume it.
                 if (p.spare_runner != null and err == error.ResizeSuspended) continue;
@@ -2818,6 +2820,7 @@ const WallpaperSettings = struct {
     passes: []const PostProcessConfig,
     handoff: ?screensaver.Session,
     claim_overlay: bool,
+    audio_overlay: bool = false,
     dismiss_on_input: bool = false,
 };
 
@@ -3330,6 +3333,7 @@ pub fn main() !u8 {
         .passes = effective_postprocess_passes,
         .handoff = handoff,
         .claim_overlay = claim_overlay,
+        .audio_overlay = options.options.@"audio-overlay",
         .dismiss_on_input = dismiss_on_input,
     };
     var startup = true;
@@ -3422,8 +3426,8 @@ pub fn main() !u8 {
                 // change until the reservation has been installed or dropped.
                 const draw = if (group.paramsPending()) blk: {
                     try paper.surface.makeCurrent();
-                    break :blk paper.drawConfigured(audio_snapshot, &audio_analyzer.image, false);
-                } else paper.drawFrame(audio_snapshot, &audio_analyzer.image, options.options.@"audio-overlay");
+                    break :blk paper.drawConfigured(audio_snapshot, &audio_analyzer.image);
+                } else paper.drawFrame(audio_snapshot, &audio_analyzer.image);
                 draw catch |err| {
                     if (err == error.ResizeSuspended) {
                         i += 1;

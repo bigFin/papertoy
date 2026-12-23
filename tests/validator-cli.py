@@ -23,9 +23,11 @@ for flag in ('--list-effects', '--help'):
     result = subprocess.run([a.renderer.resolve(), flag], capture_output=True, env=env, timeout=8)
     text = (result.stdout + result.stderr).decode()
     assert result.returncode == 0 and all(recipe in text for recipe in recipe_ids), (flag, text)
-    names = effect_names if flag == '--list-effects' else ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid')
-    assert all(name in text for name in names), (flag, text)
-print('help and effect listing cover ten recipes and seven visual styles')
+    if flag == '--list-effects':
+        assert all(name in text for name in effect_names), (flag, text)
+    else:
+        assert 'blend, pulse, drift, strobe, heat, aurora, liquid, prism, vortex' in text, (flag, text)
+print('help and effect listing cover ten recipes and nine visual styles')
 limit = 1024 * 1024
 line_and_texture = b'''#if __LINE__ != 49
 #error first user line must be 49
@@ -213,7 +215,7 @@ bad = [[mode, *flag] for mode in ['--validate-glsl', '--preview-glsl', '--export
        for flag in [beat[:2], ['--preview-test-beat-channel0'], ['--preview-meter']]]
 bad += [['--preview-live-glsl', '--preview-test-beat', text]
         for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1',
-                     params[:6] + '07' + params[8:], params[:8] + '0b' + params[10:]]]
+                     params[:6] + '09' + params[8:], params[:8] + '0b' + params[10:]]]
 bad += [['--preview-live-glsl', '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--bundle', *beat, '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--preview-meter', '--preview-meter']]

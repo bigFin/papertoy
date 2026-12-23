@@ -94,10 +94,11 @@ def new_render_params(d, version, path):
     name = f'pt{version}-new-render-params'
     resolution = '320x90' if version == 1 else '90x320'
     candidate = source(version, '0,1,1')
+    # APPLY_WITH_PARAMS can JIT a new shader and recipe on the first draw.
     with child(d, name, version, path, DESKTOP, True, True, 0x86,
-               resolution=resolution) as (_, _, send):
+               resolution=resolution, reply_timeout=20) as (_, _, send):
         send(6, 1, 0x87)
-        send(4, 1, 0x97, bytes.fromhex('016402070664008700640000'))  # style 7
+        send(4, 1, 0x97, bytes.fromhex('016402090664008700640000'))  # style 9
         send(5, 2, 0x97, bytes.fromhex('016402060b64008700640000') + candidate)  # recipe 11
         prism = bytes.fromhex('013202050664008700640000')  # aurora, prism-bloom
         send(4, 3, 0x85, prism)
@@ -115,14 +116,23 @@ def new_render_params(d, version, path):
         send(2, 5, 0x82)
         f.pixels(d, name + '-kaleido', f.TARGET, f.CYAN)
 
+        send(4, 6, 0x85, bytes.fromhex('013202070664008700640000'))  # prism, prism-bloom
+        f.pixels(d, name + '-prism-style-prepared', f.TARGET, f.CYAN)
+        send(2, 6, 0x82)
+        f.pixels(d, name + '-prism-style-final', f.TARGET, (0, 128, 128))
+        send(5, 7, 0x81, bytes.fromhex('016402080864008700640000') + candidate)  # vortex, kaleido-pulse
+        f.pixels(d, name + '-vortex-style-swapped', f.TARGET, f.CYAN)
+        send(2, 7, 0x82)
+        f.pixels(d, name + '-vortex-style-final', f.TARGET, f.CYAN)
 
-def tone(d):
+
+def tone(d, seconds=10):
     path = d.root / 'tone.wav'
     period = b''.join(struct.pack('<hh', x, x) for x in
                       (int(12000 * math.sin(2 * math.pi * i / 400)) for i in range(400)))
     with wave.open(str(path), 'wb') as out:
         out.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
-        out.writeframes(period * 1200)
+        out.writeframes(period * (120 * seconds))
     return path
 
 

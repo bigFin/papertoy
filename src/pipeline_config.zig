@@ -377,31 +377,39 @@ test "loadFileConfig parses pass pipeline audio and modulation sections" {
     try std.testing.expectEqual(shader.VisualStyle.heat, config.visual_modulation.style);
 }
 
-test "loadFileConfig accepts every built-in effect and visual style" {
+test "loadFileConfig accepts all 99 combinations of visual style and optional built-in effect" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testingTmpPath(allocator, &tmp, "new-effects.toml");
     defer allocator.free(path);
 
+    const infos = effects.postProcessEffectInfos();
     for (std.meta.tags(shader.VisualStyle)) |style| {
-        for (effects.postProcessEffectInfos()) |info| {
+        for (0..infos.len + 1) |index| {
+            const effect = if (index == 0) null else infos[index - 1].effect;
+            const pass = if (effect) |e| try std.fmt.allocPrint(allocator,
+                \\[[passes]]
+                \\kind = postprocess
+                \\effect = {s}
+                \\
+            , .{e.configName()}) else null;
+            defer if (pass) |text| allocator.free(text);
             const data = try std.fmt.allocPrint(allocator,
                 \\[[passes]]
                 \\kind = base
                 \\path = "shader.glsl"
-                \\[[passes]]
-                \\kind = postprocess
-                \\effect = {s}
-                \\[modulation]
+                \\{s}[modulation]
                 \\visual_reactive = true
                 \\visual_style = "{s}"
-            , .{ info.effect.configName(), @tagName(style) });
+            , .{ pass orelse "", @tagName(style) });
             defer allocator.free(data);
             try tmp.dir.writeFile(.{ .sub_path = "new-effects.toml", .data = data });
             var config = try loadFileConfig(allocator, path);
             defer config.deinit(allocator);
-            try std.testing.expectEqual(info.effect, config.activePostprocessPasses()[0].effect.?);
+            const passes = config.activePostprocessPasses();
+            try std.testing.expectEqual(@as(usize, if (effect == null) 0 else 1), passes.len);
+            if (effect) |e| try std.testing.expectEqual(e, passes[0].effect.?);
             try std.testing.expect(config.visual_modulation.enabled);
             try std.testing.expectEqual(style, config.visual_modulation.style);
         }

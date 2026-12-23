@@ -126,6 +126,16 @@ def check(renderer, vendor, root):
         print(f'kick at {hit:.1f}s, frame {index}: {delta}/{W * H} pixels changed by >3')
 
     assert run('--raw-rgba', *args) == frames, 'repeat/raw export differs from headered export'
+    direct = ('--render-frames', '320x180', '--frame-rate', '30', '--audio-wav', wav, shader)
+    control = run(*direct)
+    for style in ('prism', 'vortex'):
+        flags = ('--audio-visual-reactive', '--audio-visual-style', style)
+        active = run(*direct, *flags)[len(HEADER):]
+        assert len(active) == len(frames) and active[:12 * STRIDE] == control[len(HEADER):len(HEADER) + 12 * STRIDE]
+        assert run(*direct, *flags, '--audio-visual-strength', '0') == control
+        deltas = [changed(active[int(t * FPS) * STRIDE:(int(t * FPS) + 1) * STRIDE]) for t in KICKS]
+        assert min(deltas) >= W * H // 20, (style, deltas)
+        print(f'{style}: kick frames changed {deltas} pixels; zero strength matches direct export')
     film_args = ('--render-frames', '64x36', '--duration', '0.7', '--audio-wav', wav, '--audio-reactive',
                  '--audio-recipe', 'film-grain', shader)
     assert run(*film_args) == run(*film_args), 'film grain depends on wall-clock time'
@@ -213,7 +223,7 @@ def check(renderer, vendor, root):
     os.mkfifo(fifo)
     base = ('--render-frames', '16x16', '--duration', '0.01', shader)
     bad = [(base + (flag,), env) for flag in ('--validate-glsl', '--preview-glsl', '--preview-live-glsl',
-                                               '--screensaver', '--all-displays', '--audio-debug')]
+                                               '--screensaver', '--all-displays', '--audio-debug', '--audio-overlay')]
     bad += [(base + ('--audio-wav', path), env) for path in (corrupt, fifo, root, shader, root / 'missing.wav')]
     bad += [(base, dict(env, PAPERTOY_MANAGED='1')),
             (('--preview-live-glsl', *base), env),

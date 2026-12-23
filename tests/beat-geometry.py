@@ -17,6 +17,7 @@ DESKTOP = fixture['DESKTOP']
 OVERBRIGHT = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(1.5, 0.2, 0.1, 1.0); }'
 RECIPES = ((6, 'prism-bloom'), (7, 'bass-ripple'), (8, 'kaleido-pulse'),
            (9, 'film-grain'), (10, 'radial-blur'))
+STYLES = ((5, 'aurora'), (6, 'liquid'), (7, 'prism'), (8, 'vortex'))
 # A first draw after FINALIZE may JIT-compile the built-in GL shader on llvmpipe.
 COLD_DRAW_TIMEOUT = 20
 
@@ -24,10 +25,10 @@ COLD_DRAW_TIMEOUT = 20
 def settings(send):
     transaction = 0
 
-    def install(*, recipe=0, strength=100, style=0):
+    def install(*, recipe=0, strength=100, style=0, visual_strength=600):
         nonlocal transaction
         transaction += 1
-        params = struct.pack('>6B3H', 1, 100, 2 if style else 0, style, recipe, strength, 135, 600, 0)
+        params = struct.pack('>6B3H', 1, 100, 2 if style else 0, style, recipe, strength, 135, visual_strength, 0)
         send(4, transaction, 0x85, params)
         send(2, transaction, 0x82)
 
@@ -110,7 +111,7 @@ def active_geometry(d, wav, width, height):
         start_audio(d, send, f'textured-{size}', wav, play)
         baseline = f.frame(d, f.TARGET)[2]
         f.require(max(baseline[::3]) < 125 and max(baseline[1::3]) > 160, f'{size}: wrong render size or missing texture')
-        for recipe, style, feature in [(r, 0, n) for r, n in RECIPES] + [(0, 5, 'aurora'), (0, 6, 'liquid')]:
+        for recipe, style, feature in [(r, 0, n) for r, n in RECIPES] + [(0, s, n) for s, n in STYLES]:
             install(recipe=recipe, style=style)
 
             def moved():
@@ -121,7 +122,7 @@ def active_geometry(d, wav, width, height):
                     return delta
 
             delta = f.until(f'{size}: active {feature} changes textured pixels', moved)
-            install(recipe=recipe, strength=0)  # Keep the recipe selected while bypassing it.
+            install(recipe=recipe, strength=0, style=style, visual_strength=0)  # Keep the same selections.
             f.until(f'{size}: {feature} exact bypass', lambda: f.frame(d, f.TARGET)[2] == baseline)
             f.receipt(d, 'textured-motion', size=size, feature=feature, changed_pixels=delta, exact_bypass=True)
 
@@ -149,21 +150,25 @@ def active_geometry(d, wav, width, height):
         initial = f.frame(d, f.TARGET)[2]
         reference = profiles(initial)
         f.require(all(max(samples) == min(samples) for samples in reference), f'{size}: unscaled reference is not radial')
-        for recipe, name in (item for item in RECIPES if item[0] in (7, 8, 10)):
-            install(recipe=recipe)
+        radial_features = [(r, 0, n) for r, n in RECIPES if r in (7, 8, 10)] + [(0, s, n) for s, n in STYLES if s >= 7]
+        for recipe, style, name in radial_features:
+            install(recipe=recipe, style=style)
 
             def radial_motion():
                 _, _, rgb, ppm = f.frame(d, f.TARGET)
                 samples = profiles(rgb)
-                if sum(a != b for a, b in zip(reference, samples)) >= 4:
-                    (d.logs / f'radial-{size}-{name}.ppm').write_bytes(ppm)
-                    return max(max(axis) - min(axis) for axis in samples)
+                changed = sum(a != b for a, b in zip(reference, samples))
+                if changed >= 4:
+                    # Zero axis error is a successful measurement, not “not ready”.
+                    return max(max(axis) - min(axis) for axis in samples), changed, ppm
 
-            error = f.until(f'{size}: active radial {name}', radial_motion)
+            error, changed, ppm = f.until(f'{size}: active radial {name}', radial_motion)
+            (d.logs / f'radial-{size}-{name}.ppm').write_bytes(ppm)
             f.require(error <= 3, f'{name} {size}: equal-radius axes differ by {error} RGB levels')
-            install(recipe=recipe, strength=0)
+            install(recipe=recipe, strength=0, style=style, visual_strength=0)
             f.until(f'{size}: {name} radial bypass', lambda: f.frame(d, f.TARGET)[2] == initial)
-            f.receipt(d, 'equal-radius-axes', size=size, feature=name, max_axis_error=error, radii=len(reference))
+            f.receipt(d, 'equal-radius-axes', size=size, feature=name, max_axis_error=error,
+                      radii=len(reference), changed_radii=changed)
 
 
 def main():
@@ -185,7 +190,8 @@ def main():
         conf.parent.mkdir(parents=True)
         conf.write_text('context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }')
         audio['private_audio'](d, stack)
-        wav = fixture['tone'](d)
+        # Keep input alive through every trial, including software cold draws.
+        wav = fixture['tone'](d, seconds=60)
         for width, height in ((320, 90), (90, 320)):
             active_geometry(d, wav, width, height)
     f.checkpoint()

@@ -137,10 +137,11 @@ In managed mode only `--audio-reactive` authorizes capture. Add it when
 selecting `--audio-capture` or enabling visual or time modulation.
 It monitors playback only unless you explicitly select `source` or `both`.
 It rejects target pins, overlays and debug output. To select `blend`, `pulse`,
-`drift`, `strobe`, `heat`, `aurora`, or `liquid` with `--audio-visual-style`, enable
+`drift`, `strobe`, `heat`, `aurora`, `liquid`, `prism`, or `vortex` with `--audio-visual-style`, enable
 `--audio-visual-reactive` and omit `--no-audio`.
-`aurora` adds slow, lit curtains; `liquid` adds ripples and moving highlights.
-Both pick up the colors already in the shader.
+`aurora` adds slow, lit curtains; `liquid` adds ripples and moving highlights;
+`prism` shimmers through small crystalline facets; `vortex` gently swirls and
+brightens the center. These styles take their highlights from the shader's colors.
 Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
 The ten recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
@@ -183,10 +184,11 @@ papertoy --audio-overlay SHADER_FILE
 papertoy --pipeline pipelines/desktop-audio-post.example.toml --audio-overlay
 ```
 
-This draws a compact bar overlay for the analyzer signals directly on the
-wallpaper. It uses the same values as `--audio-debug`: level, bass, mid, treble,
-beat, impact, energy, drive, and brightness. The overlay can enable capture
-only without an audio channel and without `--no-audio`.
+This draws a translucent pill in the bottom-left corner. The four bars show
+Bass, Mid, Treble, and Energy from left to right. The dot at the right pulses
+on kicks. The HUD is opt-in and not available in managed mode or offline
+exports. The overlay can enable capture only without an audio channel and
+without `--no-audio`.
 
 ## Current Behavior
 

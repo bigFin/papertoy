@@ -11,7 +11,7 @@ import tempfile
 from wayland_fixture import read_exact
 
 
-STYLES = ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid')
+STYLES = ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid', 'prism', 'vortex')
 RECIPES = ('none', 'soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
            'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur')
 WIDTH, HEIGHT = 384, 216
@@ -94,7 +94,12 @@ def check(args, cache):
     assert not failures, failures
 
     reference = frames(TEXTURED, None, 0)[0][1]
-    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10)] + [(style, 0) for style in (5, 6)]
+    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10)] + [(style, 0) for style in range(5, len(STYLES))]
+
+    def bypass(cell):
+        style, recipe = cell
+        assert all(frame == reference for _, frame in frames(TEXTURED, style, recipe,
+                   recipe_strength=0, visual_strength=0)), (STYLES[style], RECIPES[recipe], 'strength zero did not bypass')
 
     def modulation(feature):
         style, recipe = feature
@@ -114,6 +119,9 @@ def check(args, cache):
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for result in pool.map(modulation, features):
             print(result, flush=True)
+        cells = product(range(len(STYLES)), range(len(RECIPES)))
+        count = sum(1 for _ in pool.map(bypass, cells))
+    print(f'zero strength: {count}/{len(STYLES) * len(RECIPES)} combinations × {FRAME_COUNT} frames byte-identical to direct bypass', flush=True)
 
 
 def main():
