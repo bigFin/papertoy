@@ -131,7 +131,8 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
-- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, or `kaleido-pulse`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
+- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, or `radial-blur`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
+
 - `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, or `liquid`. It requires `--audio-visual-reactive` and cannot be used with `--no-audio`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Draw a compact live audio analyzer overlay on the wallpaper.
@@ -154,6 +155,20 @@ Audio-reactive shader uniforms and pipeline files are documented separately:
 - [Audio-reactive feature notes](docs/audio-reactive-feature.md)
 - [Pipeline files](pipelines/README.md)
 - [Pipeline presets](pipelines/PRESETS.md)
+
+### Export video frames without Wayland
+
+Render a shader with an Ableton WAV bounce and encode the video and original audio together:
+
+```sh
+papertoy --render-frames 1920x1080 --raw-rgba --audio-wav beat.wav --audio-reactive --audio-recipe radial-blur shader.glsl | ffmpeg -f rawvideo -pix_fmt rgba -s 1920x1080 -r 60 -i - -i beat.wav -c:v libx264 -pix_fmt yuv420p -c:a aac output.mp4
+```
+
+- No Wayland or PipeWire session is needed. The renderer uses headless desktop OpenGL through EGL. Export speed depends on the shader, resolution and GPU.
+- Use a standalone shader (including `--common` and `--channel`) or `--bundle FILE`. WAV input accepts RIFF/WAVE PCM16 and IEEE float32, mono or stereo. To sample the FFT/waveform from a standalone shader, bind `--channel 0=audio`.
+- `--render-frames WxH` accepts `16x16` through `7680x4320` or the corresponding portrait sizes. `--frame-rate` defaults to 60 and accepts 1–240 fps. Export lasts for the WAV duration unless `--duration SECONDS` overrides it. Without a WAV, `--duration` is required and audio is silent. A partial final frame rounds up; extending past the WAV pads with silence. Maximum duration is 2,147,483,647 frames.
+- Without `--raw-rgba`, stdout starts with `papertoy-render/1 W H FPS TOTAL_FRAMES rgba8` and a newline. The following bytes are consecutive top-down RGBA8 frames without row padding. `--opacity` scales both RGB and alpha, as it does in live playback. Use `--raw-rgba` for tools such as `ffmpeg` that expect pixels only.
+- `iTime` always equals `iFrame / fps`. Audio comes from each frame's sample window at the WAV's native sample rate, exposed as `iSampleRate`. With `--audio-time-reactive`, only `iTimeDelta` gets the audio speed multiplier so `iTime` stays locked to the soundtrack.
 
 The tracked pipeline examples include audio-reactive postprocess chains:
 
@@ -198,9 +213,10 @@ using bottom-left `gl_FragCoord` coordinates.
 
 `audio` defaults to linear filtering, clamp and no flip. Read `.r` at `y=0.25`
 for the spectrum and `y=0.75` for the waveform. `vflip=true` swaps these rows
-for that slot. All slots use the same capture, with one 512×2 texture per
-requested orientation on each output. `iSampleRate`
-is 48000 and `iChannelTime[i]` is captured seconds for live audio, zero otherwise.
+for that slot. All slots use the same source, with one 512×2 texture per
+requested orientation on each output. `iSampleRate` is 48000 for live capture
+and the native rate for WAV export. `iChannelTime[i]` counts analyzed samples
+in seconds, or is zero when no audio source is running.
 
 **An audio channel never authorizes recording.** With an audio channel configured,
 use `--audio-reactive` or set `[audio] enabled = true` in the pipeline.

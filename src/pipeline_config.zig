@@ -215,6 +215,34 @@ test "PipelineConfig rejects invalid pass counts" {
     try std.testing.expectError(error.InvalidPipelineValue, config.activePasses());
 }
 
+test "pipeline files accept the new built-in recipe config names" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\[[passes]]
+        \\kind = base
+        \\path = "shader.glsl"
+        \\[[passes]]
+        \\kind = postprocess
+        \\effect = film_grain
+        \\strength = 0
+        \\[[passes]]
+        \\kind = postprocess
+        \\effect = radial_blur
+        \\strength = 0.8
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "pipeline.toml", .data = source });
+    const path = try testingTmpPath(a, &tmp, "pipeline.toml");
+    defer a.free(path);
+    var file = try loadFileConfig(a, path);
+    defer file.deinit(a);
+    try std.testing.expectEqual(2, file.post_count);
+    try std.testing.expectEqual(.film_grain, file.postprocess_passes[0].effect.?);
+    try std.testing.expectEqual(0, file.postprocess_passes[0].strength);
+    try std.testing.expectEqual(.radial_blur, file.postprocess_passes[1].effect.?);
+}
+
 pub const FileConfig = struct {
     common_path: ?[]const u8 = null,
     buffers: Buffers = @splat(null),

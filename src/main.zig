@@ -16,6 +16,7 @@ const screensaver = @import("screensaver.zig");
 const Shader = @import("shader.zig").Shader;
 
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
+const render_frames = @import("render_frames.zig");
 const CaptureMode = @import("audio.zig").CaptureMode;
 const effects = @import("effects.zig");
 const GlobalAttributes = @import("shader.zig").GlobalAttributes;
@@ -32,7 +33,7 @@ const PipelineParseDiagnostic = pipeline_config.ParseDiagnostic;
 const PostProcessConfig = pipeline_config.PostProcessConfig;
 const loadPipelineFileConfigWithDiagnostic = pipeline_config.loadFileConfigWithDiagnostic;
 
-const max_shader_file_size = 16 * 1024 * 1024;
+const max_shader_file_size = @import("shader.zig").max_file_size;
 
 const egl = @cImport({
     @cDefine("WL_EGL_PLATFORM", "1");
@@ -1407,6 +1408,10 @@ const Options = struct {
     @"audio-recipe-strength": ?f64 = null,
     @"render-override": RenderOverrideCLI = .{},
     @"frame-rate": ?u32 = null,
+    @"render-frames": ?[]const u8 = null,
+    @"audio-wav": ?[]const u8 = null,
+    duration: ?f64 = null,
+    @"raw-rgba": bool = false,
     resolution: ?[]const u8 = null,
     @"render-scale": ?[]const u8 = null,
     opacity: ?f32 = null,
@@ -1429,6 +1434,63 @@ const Options = struct {
     @"list-effects": bool = false,
     help: bool = false,
 };
+
+fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_overrides: bool) !?render_frames.Options {
+    if (opts.@"list-effects" and
+        (opts.@"render-frames" != null or opts.@"audio-wav" != null or opts.duration != null or opts.@"raw-rgba"))
+        return error.ListEffectsWithOfflineFlags;
+    const dimensions = opts.@"render-frames" orelse {
+        if (opts.@"audio-wav" != null or opts.duration != null or opts.@"raw-rgba") return error.OfflineFlagsRequireRenderFrames;
+        return null;
+    };
+    if (is_managed or opts.@"managed-bundle" != null or opts.@"all-displays" or has_outputs or has_overrides or
+        opts.resolution != null or opts.@"render-scale" != null or opts.screensaver or opts.@"dismiss-on-input" or
+        opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or opts.pipeline != null or opts.demo or
+        opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
+    if (opts.duration == null and opts.@"audio-wav" == null) return error.MissingFrameDuration;
+    const size = parseResolution(dimensions) catch return error.InvalidFrameSize;
+    if (size.width < 16 or size.height < 16 or @max(size.width, size.height) > 7680 or @min(size.width, size.height) > 4320)
+        return error.InvalidFrameSize;
+    const fps = opts.@"frame-rate" orelse 60;
+    if (fps < 1 or fps > 240) return error.InvalidOfflineFrameRate;
+    return .{
+        .size = .{ .width = size.width, .height = size.height },
+        .fps = fps,
+        .duration_frames = if (opts.duration) |duration| try render_frames.durationFrames(duration, fps) else null,
+        .audio_wav = opts.@"audio-wav",
+        .raw = opts.@"raw-rgba",
+    };
+}
+
+test "list-effects is exclusive with all offline export flags" {
+    try std.testing.expect((try resolveFrameOptions(.{ .@"list-effects" = true }, false, false, false)) == null);
+    for ([_]Options{
+        .{ .@"list-effects" = true, .@"render-frames" = "16x16", .duration = 1 },
+        .{ .@"list-effects" = true, .@"audio-wav" = "missing.wav" },
+        .{ .@"list-effects" = true, .duration = 1 },
+        .{ .@"list-effects" = true, .@"raw-rgba" = true },
+    }) |opts| try std.testing.expectError(error.ListEffectsWithOfflineFlags, resolveFrameOptions(opts, false, false, false));
+}
+
+test "render-frames CLI enforces offline mode, source of duration and frame bounds" {
+    const base: Options = .{ .@"render-frames" = "4320x7680", .duration = 0.01 };
+    const render = (try resolveFrameOptions(base, false, false, false)).?;
+    try std.testing.expectEqual(60, render.fps);
+    try std.testing.expectEqual(1, render.duration_frames.?);
+    try std.testing.expect((try resolveFrameOptions(.{}, false, false, false)) == null);
+    try std.testing.expectError(error.OfflineFlagsRequireRenderFrames, resolveFrameOptions(.{ .@"raw-rgba" = true }, false, false, false));
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(base, true, false, false));
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(base, false, true, false));
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(base, false, false, true));
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .screensaver = true }, false, false, false));
+    try std.testing.expectError(error.MissingFrameDuration, resolveFrameOptions(.{ .@"render-frames" = "16x16" }, false, false, false));
+    for ([_][]const u8{ "15x16", "7681x4320", "4321x4321", "320", "320x180x1" }) |bad|
+        try std.testing.expectError(error.InvalidFrameSize, resolveFrameOptions(.{ .@"render-frames" = bad, .duration = 1 }, false, false, false));
+    for ([_]u32{ 0, 241 }) |bad|
+        try std.testing.expectError(error.InvalidOfflineFrameRate, resolveFrameOptions(.{ .@"render-frames" = "16x16", .duration = 1, .@"frame-rate" = bad }, false, false, false));
+    for ([_]f64{ 0, -1, std.math.inf(f64), std.math.nan(f64) }) |bad|
+        try std.testing.expectError(error.InvalidFrameDuration, resolveFrameOptions(.{ .@"render-frames" = "16x16", .duration = bad }, false, false, false));
+}
 
 // zig-args also accepts --boolean=value. This opt-in has no value spelling.
 // Skip operands just as the parser does so a filename is not mistaken for it.
@@ -2004,6 +2066,8 @@ pub fn printUsage() !void {
     try stderr.writeAll(
         \\Usage: papertoy [options] SHADER_FILE
         \\   or: papertoy --validate-glsl < SHADER_FILE (surfaceless; no playback)
+        \\   or: papertoy --render-frames WxH [--frame-rate FPS] [--raw-rgba]
+        \\                   [--audio-wav FILE] [--duration SECONDS] SHADER_FILE | --bundle FILE
         \\   or: papertoy [options] --pipeline PIPELINE_FILE
         \\   or: papertoy [options] --bundle FILE.ptbundle
         \\   or: papertoy [options] --demo
@@ -2046,12 +2110,16 @@ pub fn printUsage() !void {
         \\  --audio-visual-strength <f> Visual strength from 0 to 10 (default: 1.0)
         \\  --audio-recipe <id> Add one beat filter to a shader or bundle with --audio-reactive
         \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
-        \\                     prism-bloom, bass-ripple, kaleido-pulse
+        \\                     prism-bloom, bass-ripple, kaleido-pulse, film-grain, radial-blur
         \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
         \\  --audio-visual-style <s> blend (default), pulse, drift, strobe, heat, aurora, liquid
         \\                     Requires --audio-visual-reactive
         \\  --audio-debug      Print live audio analyzer values to the terminal
         \\  --audio-overlay    Draw a compact live audio analyzer overlay
+        \\  --render-frames WxH  Export RGBA8 frames without Wayland or PipeWire (default: 60 fps)
+        \\  --audio-wav FILE     Sync to mono/stereo PCM16 or float32 WAV
+        \\  --duration SECONDS  Override WAV duration; required for silent export
+        \\  --raw-rgba          Omit the frame stream's header (e.g. for ffmpeg)
         \\  --list-effects     List built-in postprocess effects and exit
         \\  --help             Show this help message
         \\
@@ -2832,6 +2900,19 @@ pub fn main() !u8 {
     }
     var dismiss_input: ?DismissInput = if (dismiss_on_input) .{ .timer = try std.time.Timer.start() } else null;
 
+    const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    const frame_options = resolveFrameOptions(options.options, is_managed, global_output_configs.items.len != 0, render_overrides.items.len != 0) catch |err| {
+        std.log.err("{s}", .{switch (err) {
+            error.ListEffectsWithOfflineFlags => "--list-effects cannot be combined with --render-frames, --audio-wav, --duration or --raw-rgba",
+            error.OfflineFlagsRequireRenderFrames => "--audio-wav, --duration and --raw-rgba require --render-frames",
+            error.LiveFlagsWithRenderFrames => "--render-frames requires a shader or bundle and cannot be used with live or managed options",
+            error.MissingFrameDuration => "--render-frames needs --audio-wav or --duration",
+            error.InvalidFrameSize => "--render-frames needs WxH between 16x16 and 7680x4320 (or 4320x7680 in portrait)",
+            error.InvalidOfflineFrameRate => "--frame-rate must be between 1 and 240 for --render-frames",
+            error.InvalidFrameDuration => "--duration must be finite, positive and fit in 2147483647 frames",
+        }});
+        return 1;
+    };
     if (options.options.help) {
         try printUsage();
         return 0;
@@ -2840,8 +2921,6 @@ pub fn main() !u8 {
         try printEffects();
         return 0;
     }
-
-    const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
     const private_path = options.options.@"managed-bundle";
     const bundle_path = options.options.bundle orelse private_path;
     const input: RenderInput = if (bundle_path) |path| blk: {
@@ -2956,6 +3035,28 @@ pub fn main() !u8 {
     if (!isValidOpacity(opacity)) {
         std.log.err("opacity must be a finite value between 0 and 1, got {d}", .{opacity});
         return 1;
+    }
+
+    if (frame_options) |frame_opts| {
+        const frame_input: render_frames.Input = switch (input) {
+            .shader => |path| .{ .standalone = .{ .path = path, .common = options.options.common, .slots = cli_channels } },
+            .bundle => |path| .{ .bundle = path },
+            else => unreachable, // Rejected by resolveFrameOptions.
+        };
+        render_frames.run(frame_opts, frame_input, .{
+            .brightness = brightness,
+            .time = audio.time,
+            .visual = audio.visual,
+            .recipe = if (audio.recipe) |pass| pass.effect else null,
+            .strength = if (audio.recipe) |pass| pass.strength else 1,
+        }, opacity, options.options.@"no-audio") catch |err| switch (err) {
+            error.BrokenPipe => return 0,
+            else => {
+                std.log.err("frame export failed: {s}", .{@errorName(err)});
+                return 1;
+            },
+        };
+        return 0;
     }
 
     // TODO: Investigate all try uses below and make them return a user-friendly error.

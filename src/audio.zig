@@ -383,6 +383,9 @@ test "audio diagnostics drop lines on a saturated blocking pipe and resume after
 }
 
 const AnalyzerState = struct {
+    const audible_rms = 0.0005; // Below roughly -66 dBFS, never turn up noise.
+
+    sample_rate: u32 = 48000,
     fft: texture.Analyzer = .{},
     previous: texture.Spectrum = @splat(0),
     hop_power: f32 = 0,
@@ -398,7 +401,7 @@ const AnalyzerState = struct {
             self.hop_power += mono * mono;
             const at_hop = self.fft.push(mono);
             const rms = if (at_hop) @sqrt(self.hop_power / texture.hop_size) else 0;
-            const audible = rms > 0.0005; // Below roughly -66 dBFS, never turn up noise.
+            const audible = rms > audible_rms;
             const amplitudes = if (audible) self.fft.spectrum() else null;
             if (at_hop) {
                 analyzed = true;
@@ -434,13 +437,19 @@ const AnalyzerState = struct {
         const gain = 0.48 / reference;
         self.reference_rms = smooth(self.reference_rms, rms, 0.035, 0.008);
 
+        // Preserve the live crossover frequencies when analyzing native-rate WAVs.
+        const low_peak = self.binAt48k(4);
+        const low_end = self.binAt48k(9);
+        const bass_end = self.binAt48k(5);
+        const mid_end = self.binAt48k(64);
+        const treble_end = self.binAt48k(341);
         var low_flux: f32 = 0;
         var full_flux: f32 = 0;
         for (bins[1..], self.previous[1..], 1..) |amplitude, *previous, bin| {
             const rise = @max(0, amplitude - previous.*);
             previous.* = amplitude;
             full_flux += rise * rise;
-            if (bin <= 9) low_flux += rise * rise * (if (bin <= 4) @as(f32, 1) else 0.35);
+            if (bin <= low_end) low_flux += rise * rise * (if (bin <= low_peak) @as(f32, 1) else 0.35);
         }
         const flux = (1.8 * @sqrt(low_flux) + 0.55 * @sqrt(full_flux)) / reference;
         const onset = @max(0, flux - (0.09 + 2 * self.flux_floor));
@@ -450,15 +459,19 @@ const AnalyzerState = struct {
         s.active = 1;
         s.level = smooth(s.level, compress(rms * gain), 0.55, 0.12);
         // 46.875 Hz/bin. Adjacent bands share their crossover bins (5 and 64).
-        s.bass = smooth(s.bass, band(bins[1..6], gain), 0.55, 0.18);
-        s.mid = smooth(s.mid, band(bins[5..65], gain), 0.55, 0.18);
-        s.treble = smooth(s.treble, band(bins[64..342], gain), 0.55, 0.18);
+        s.bass = smooth(s.bass, band(bins[1..@min(512, bass_end + 1)], gain), 0.55, 0.18);
+        s.mid = smooth(s.mid, band(bins[@min(512, bass_end)..@min(512, mid_end + 1)], gain), 0.55, 0.18);
+        s.treble = smooth(s.treble, band(bins[@min(512, mid_end)..@min(512, treble_end + 1)], gain), 0.55, 0.18);
         s.beat = @max(s.beat * 0.78, compress(onset * 1.3));
 
         s.impact = smooth(s.impact, @min(1, s.bass * 0.33 + s.beat * 0.9), 0.8, 0.24);
         s.energy = smooth(s.energy, s.level * 0.65 + (s.bass + s.mid + s.treble) * (0.35 / 3.0), 0.23, 0.07);
         s.drive = smooth(s.drive, s.level * 0.35 + s.bass * 0.35 + s.mid * 0.30, 0.10, 0.03);
         s.brightness = smooth(s.brightness, s.treble * 0.75 + s.mid * 0.25, 0.22, 0.09);
+    }
+
+    fn binAt48k(self: *const AnalyzerState, bin: usize) usize {
+        return std.math.clamp((bin * 48000 + self.sample_rate / 2) / self.sample_rate, 1, 512);
     }
 
     fn band(bins: []const f32, gain: f32) f32 {
@@ -767,6 +780,63 @@ test "UniformPayload derives visual and postprocess effect channels" {
 /// Render-thread cache. The supervisor has a stable address even when this
 /// value moves on return from init. Disabled audio needs no allocation.
 pub const AudioAnalyzer = struct {
+    /// The same PCM/FFT state as live capture, driven synchronously without
+    /// opening a capture device or starting any threads or child processes.
+    pub const Offline = struct {
+        analyzer: AnalyzerState,
+        pending: usize = 0,
+        peak: Snapshot = .{},
+
+        pub fn init(sample_rate: u32) Offline {
+            return .{ .analyzer = .{ .sample_rate = sample_rate } };
+        }
+
+        pub fn push(self: *Offline, samples: []const f32) void {
+            for (samples) |mono| {
+                _ = self.analyzer.fft.push(mono);
+                self.analyzer.hop_power += mono * mono;
+                self.pending += 1;
+                if (self.pending == texture.hop_size) self.flushHop();
+            }
+        }
+
+        /// Consume only samples not yet analyzed, keeping the rolling FFT
+        /// history for the next hop. Called at PCM EOF and video boundaries.
+        pub fn flushHop(self: *Offline) void {
+            if (self.pending == 0) return;
+            const rms = @sqrt(self.analyzer.hop_power / @as(f32, @floatFromInt(self.pending)));
+            self.pending = 0;
+            self.analyzer.hop_power = 0;
+            if (rms > AnalyzerState.audible_rms) {
+                // Place the newest PCM away from the Hann taper, where very
+                // short arrivals could have level but no spectral onset. Pad
+                // only the analysis copy; the real ring/texture clock never
+                // sees these samples. Use the same offset for full hops.
+                var window = self.analyzer.fft;
+                for (0..texture.hop_size / 2) |_| _ = window.push(0);
+                self.analyzer.analyze(rms, &window.spectrum());
+            } else self.analyzer.silence();
+
+            inline for (@typeInfo(Snapshot).@"struct".fields) |field| {
+                @field(self.peak, field.name) = @max(@field(self.peak, field.name), @field(self.analyzer.current, field.name));
+            }
+        }
+
+        pub fn finishFrame(self: *Offline) Snapshot {
+            self.flushHop();
+            const result = self.peak;
+            self.peak = .{};
+            return result;
+        }
+
+        pub fn audioTexture(self: *const Offline) TextureSnapshot {
+            var image = self.analyzer.fft.analyze();
+            image.generation = image.capture_frames;
+            image.sample_rate = self.analyzer.sample_rate;
+            return image;
+        }
+    };
+
     supervisor: ?*Supervisor = null,
     source: ?*Supervisor = null,
     capture_mode: CaptureMode = .sink,
@@ -885,6 +955,49 @@ pub const AudioAnalyzer = struct {
         return modeLabel(self.capture_mode);
     }
 };
+
+test "offline FFT holds 400-sample hits through all hops at 30, 60, 120 and 240 fps" {
+    const hit_len = 400;
+    for ([_]usize{ 30, 60, 120, 240 }) |fps| {
+        var analyzer = AudioAnalyzer.Offline.init(48000);
+        const per_frame = 48000 / fps;
+        const hit_frames = (hit_len + per_frame - 1) / per_frame;
+        var buffer: [1600]f32 = undefined;
+        for (0..hit_frames + 1) |frame| {
+            const pcm = buffer[0..per_frame];
+            for (pcm, 0..) |*sample, offset| {
+                const i = frame * per_frame + offset;
+                sample.* = if (i < hit_len) 0.9 * tone(90, i) else 0;
+            }
+            // Splitting PCM reads differently must not change hop boundaries.
+            analyzer.push(pcm[0..123]);
+            analyzer.push(pcm[123..]);
+            const snapshot = analyzer.finishFrame();
+            try std.testing.expectEqual((frame + 1) * per_frame, analyzer.audioTexture().capture_frames);
+            if (frame < hit_frames) {
+                try std.testing.expect(snapshot.active > 0 and snapshot.level > 0 and snapshot.beat > 0);
+            } else try std.testing.expectEqualDeep(Snapshot{}, snapshot);
+            try std.testing.expectEqualDeep(Snapshot{}, analyzer.finishFrame());
+        }
+    }
+}
+
+test "offline FFT consumes a partial EOF hop once without advancing the texture clock" {
+    var analyzer = AudioAnalyzer.Offline.init(48000);
+    var pcm: [137]f32 = undefined;
+    for (&pcm, 0..) |*sample, i| sample.* = 0.8 * tone(440, i);
+    analyzer.push(&pcm);
+    analyzer.flushHop();
+    const before_padding = analyzer.audioTexture();
+    try std.testing.expectEqual(pcm.len, before_padding.capture_frames);
+    analyzer.flushHop();
+    try std.testing.expectEqualDeep(before_padding, analyzer.audioTexture());
+    analyzer.push(&(@as([800]f32, @splat(0))));
+    const snapshot = analyzer.finishFrame();
+    try std.testing.expect(snapshot.active > 0 and snapshot.level > 0 and snapshot.beat > 0);
+    try std.testing.expectEqual(pcm.len + 800, analyzer.audioTexture().capture_frames);
+    try std.testing.expectEqualDeep(Snapshot{}, analyzer.finishFrame());
+}
 
 fn modeLabel(mode: CaptureMode) []const u8 {
     return switch (mode) {

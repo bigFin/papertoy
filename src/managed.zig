@@ -17,7 +17,7 @@ pub const RenderParams = struct {
 
     pub const size = 12;
     const styles = [_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid };
-    const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse };
+    const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur };
 
     pub fn gain(self: RenderParams) f32 {
         return percent(self.brightness);
@@ -60,7 +60,7 @@ pub const RenderParams = struct {
 };
 
 test "render parameter wire order is independent of shader enums" {
-    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse }, 0..) |recipe, r| {
+    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur }, 0..) |recipe, r| {
         for ([_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid }, 0..) |style, s| {
             const record = [_]u8{ 1, 78, 3, @intCast(s), @intCast(r), 33, 0, 135, 3, 232, 0, 0 };
             const params = try RenderParams.decode(&record, true);
@@ -78,7 +78,7 @@ test "reject malformed params and audio requests without capture" {
     const valid = [_]u8{ 1, 100, 0, 4, 0, 100, 3, 232, 3, 232, 0, 0 };
     _ = try RenderParams.decode(&valid, false);
     try std.testing.expectError(error.InvalidParams, RenderParams.decode(valid[0..11], true));
-    for ([_]u8{ 2, 101, 4, 7, 9, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
+    for ([_]u8{ 2, 101, 4, 7, 11, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
         var bytes = valid;
         bytes[i] = bad;
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));

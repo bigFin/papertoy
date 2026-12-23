@@ -5,6 +5,7 @@ pub const TextureSnapshot = struct {
     pixels: [1024]u8 = @splat(0),
     generation: u64 = 0,
     capture_frames: u64 = 0,
+    sample_rate: u32 = 48000,
     available: bool = false,
 
     pub fn clear(self: *TextureSnapshot) void {

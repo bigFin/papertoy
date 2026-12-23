@@ -257,7 +257,7 @@ pub const ChannelResources = struct {
             gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 2, gl.RED, gl.UNSIGNED_BYTE, if (orientation == 1) &flipped else &image.pixels);
             if (texture.mipmap) gl.generateMipmap(gl.TEXTURE_2D);
         }
-        const seconds = if (image.available) @as(f32, @floatFromInt(image.capture_frames)) / 48000 else 0;
+        const seconds = if (image.available) @as(f32, @floatFromInt(image.capture_frames)) / @as(f32, @floatFromInt(image.sample_rate)) else 0;
         for (self.audio_slots, times) |slot, *time| {
             if (slot != null) time.* = .{ seconds, 0, 0, 0 };
         }

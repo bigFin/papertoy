@@ -143,8 +143,8 @@ It rejects target pins, overlays and debug output. To select `blend`, `pulse`,
 Both pick up the colors already in the shader.
 Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
-The eight recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
-`shock-ring`, `prism-bloom`, `bass-ripple`, and `kaleido-pulse`.
+The ten recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
+`shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, and `radial-blur`.
 They require `--audio-reactive` without `--no-audio`.
 For pipelines, set strengths in the pipeline file.
 
@@ -169,6 +169,8 @@ set is:
 - `prism_bloom`: soft bloom with a treble-driven prism shimmer at edges
 - `bass_ripple`: bass-driven liquid waves with concentric crests on kicks
 - `kaleido_pulse`: mirrored radial folds that blend in on musical peaks
+- `film_grain`: monochrome grain and palette-aware edge lift driven by energy and treble
+- `radial_blur`: outward zoom trails and a palette-aware glow on kicks
 
 Custom postprocess passes use `kind = postprocess` with `path = "file.glsl"`.
 They receive the previous pass as `uInputTexture`, normalized `vUv`

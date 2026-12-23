@@ -31,7 +31,7 @@ def wire(version, op, seq, data=b''):
 
 @contextlib.contextmanager
 def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None,
-          resolution='160x90'):
+          resolution='160x90', reply_timeout=4):
     env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
     if params:
         env['PAPERTOY_MANAGED_PARAMS'] = '1'
@@ -47,7 +47,7 @@ def child(d, label, version, path, flags, params, meter, ready, error=None, on_e
         fd = proc.stdout.fileno()
 
         def read(seq, *statuses):
-            header = f.read_exact(fd, f.HEADER.size, f'{label} {seq}')
+            header = f.read_exact(fd, f.HEADER.size, f'{label} {seq}', timeout=reply_timeout)
             magic, ver, status, got_seq, size = f.HEADER.unpack(header)
             f.require((magic, ver, got_seq) == (b'PT', version, seq) and status in statuses
                       and size == (8 if status == 0x88 else 0), f'{label}: unexpected {header.hex()}')
@@ -98,7 +98,7 @@ def new_render_params(d, version, path):
                resolution=resolution) as (_, _, send):
         send(6, 1, 0x87)
         send(4, 1, 0x97, bytes.fromhex('016402070664008700640000'))  # style 7
-        send(5, 2, 0x97, bytes.fromhex('016402060964008700640000') + candidate)  # recipe 9
+        send(5, 2, 0x97, bytes.fromhex('016402060b64008700640000') + candidate)  # recipe 11
         prism = bytes.fromhex('013202050664008700640000')  # aurora, prism-bloom
         send(4, 3, 0x85, prism)
         f.pixels(d, name + '-prepared', f.TARGET, (255, 0, 255))

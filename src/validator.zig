@@ -8,14 +8,7 @@ const audio = @import("audio.zig");
 const RenderParams = @import("managed.zig").RenderParams;
 const pipeline = @import("pipeline.zig");
 const RenderTarget = @import("postprocess.zig").RenderTarget;
-const egl = @cImport({
-    @cInclude("EGL/egl.h");
-    @cInclude("EGL/eglext.h");
-});
-
-fn proc(_: void, name: [:0]const u8) ?gl.binding.FunctionPointer {
-    return egl.eglGetProcAddress(name);
-}
+const Context = @import("headless_egl.zig").Context;
 
 const Mode = enum { validate, preview, live, live_gpu, export_still };
 const preview_size: shader.Resolution = .{ .width = 384, .height = 216 };
@@ -81,18 +74,8 @@ fn validateGraph(b: *const bundle.Bundle) !void {
 }
 
 fn check(source: []const u8, graph: ?*const bundle.Bundle, mode: Mode, size: shader.Resolution, options: LiveOptions) !void {
-    const display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, null, null) orelse return error.NoSurfacelessDisplay;
-    if (egl.eglInitialize(display, null, null) == egl.EGL_FALSE) return error.EglInitialize;
-    defer _ = egl.eglTerminate(display);
-    if (egl.eglBindAPI(egl.EGL_OPENGL_API) == egl.EGL_FALSE) return error.DesktopGLUnavailable;
-    var config: egl.EGLConfig = null;
-    var count: egl.EGLint = 0;
-    if (egl.eglChooseConfig(display, &[_]egl.EGLint{ egl.EGL_SURFACE_TYPE, egl.EGL_PBUFFER_BIT, egl.EGL_RENDERABLE_TYPE, egl.EGL_OPENGL_BIT, egl.EGL_NONE }, &config, 1, &count) == egl.EGL_FALSE or count != 1) return error.NoCoreConfig;
-    const context = egl.eglCreateContext(display, config, null, &[_]egl.EGLint{ egl.EGL_CONTEXT_MAJOR_VERSION, 3, egl.EGL_CONTEXT_MINOR_VERSION, 3, egl.EGL_CONTEXT_OPENGL_PROFILE_MASK, egl.EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, egl.EGL_NONE }) orelse return error.NoCoreContext;
-    defer _ = egl.eglDestroyContext(display, context);
-    if (egl.eglMakeCurrent(display, null, null, context) == egl.EGL_FALSE) return error.NoSurfacelessContext;
-    defer _ = egl.eglMakeCurrent(display, null, null, null);
-    try gl.loadExtensions({}, proc);
+    const context = try Context.surfaceless();
+    defer context.deinit();
     const renderer = gl.getString(.renderer) orelse return error.MissingGLRenderer;
     if (mode != .validate) {
         const label = if (mode == .export_still) "papertoy-still/1" else "papertoy-preview/1";

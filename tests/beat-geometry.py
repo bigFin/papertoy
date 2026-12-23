@@ -15,7 +15,10 @@ fixture = runpy.run_path(str(Path(__file__).with_name('managed-meter.py')))
 audio = fixture['audio']
 DESKTOP = fixture['DESKTOP']
 OVERBRIGHT = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(1.5, 0.2, 0.1, 1.0); }'
-RECIPES = ((6, 'prism-bloom'), (7, 'bass-ripple'), (8, 'kaleido-pulse'))
+RECIPES = ((6, 'prism-bloom'), (7, 'bass-ripple'), (8, 'kaleido-pulse'),
+           (9, 'film-grain'), (10, 'radial-blur'))
+# A first draw after FINALIZE may JIT-compile the built-in GL shader on llvmpipe.
+COLD_DRAW_TIMEOUT = 20
 
 
 def settings(send):
@@ -35,7 +38,7 @@ def zero_strength(d):
     path = d.root / 'overbright.glsl'
     path.write_bytes(OVERBRIGHT)
     with fixture['child'](d, 'overbright', 1, path, [*DESKTOP, '--opacity', '0.5'], True, True,
-                          0x86) as (_, _, send):
+                          0x86, reply_timeout=COLD_DRAW_TIMEOUT) as (_, _, send):
         install = settings(send)
         f.pixels(d, 'no-recipe', f.TARGET, (191, 26, 13))
         baseline = f.frame(d, f.TARGET)[2]
@@ -63,15 +66,16 @@ void main() { color = texture(uInputTexture, vUv).bgra; }
     pipeline = d.root / 'chain.toml'
     captures = []
     for name, content in (('custom-only', base + swap),
-                          ('mixed-chain', base + recipe_passes[0] + swap + ''.join(recipe_passes[1:]))):
+                          ('mixed-chain', base + recipe_passes[0] + swap + ''.join(recipe_passes[1:3])),
+                          ('new-mixed-chain', base + recipe_passes[3] + swap + recipe_passes[4])):
         pipeline.write_text(content)
         f.until('bare output before next pipeline', lambda: f.center(d, f.TARGET) == (0, 0, 0))
         with d.process(name, d.args.renderer, '--output', f'id={f.TARGET}', '--no-audio',
                        '--pipeline', pipeline, '--opacity', '0.5', extra=f.renderer_env(d)):
             f.pixels(d, name, f.TARGET, (13, 26, 191))
             captures.append(f.frame(d, f.TARGET)[2])
-    f.require(captures[0] == captures[1], 'disabled built-ins changed the zero-strength custom pass')
-    f.receipt(d, 'mixed-chain-bypass', rgb=[13, 26, 191], exact=True)
+    f.require(all(frame == captures[0] for frame in captures[1:]), 'disabled built-ins changed the zero-strength custom pass')
+    f.receipt(d, 'mixed-chain-bypass', rgb=[13, 26, 191], exact=True, chains=len(captures) - 1)
 
 
 def differs(left, right):
@@ -101,7 +105,7 @@ def active_geometry(d, wav, width, height):
 }}
 ''')
     with fixture['child'](d, f'textured-{size}', 1, shader, DESKTOP, True, True, 0x86,
-                          resolution=size) as (_, _, send), contextlib.ExitStack() as play:
+                          resolution=size, reply_timeout=COLD_DRAW_TIMEOUT) as (_, _, send), contextlib.ExitStack() as play:
         install = settings(send)
         start_audio(d, send, f'textured-{size}', wav, play)
         baseline = f.frame(d, f.TARGET)[2]
@@ -139,13 +143,13 @@ def active_geometry(d, wav, width, height):
                 for r in range(1, int(min(width, height) * 0.40))]
 
     with fixture['child'](d, f'radial-{size}', 1, probe, DESKTOP, True, True, 0x86,
-                          resolution=size) as (_, _, send), contextlib.ExitStack() as play:
+                          resolution=size, reply_timeout=COLD_DRAW_TIMEOUT) as (_, _, send), contextlib.ExitStack() as play:
         install = settings(send)
         start_audio(d, send, f'radial-{size}', wav, play)
         initial = f.frame(d, f.TARGET)[2]
         reference = profiles(initial)
         f.require(all(max(samples) == min(samples) for samples in reference), f'{size}: unscaled reference is not radial')
-        for recipe, name in RECIPES[1:]:
+        for recipe, name in (item for item in RECIPES if item[0] in (7, 8, 10)):
             install(recipe=recipe)
 
             def radial_motion():
@@ -174,6 +178,7 @@ def main():
     print(f'Package: {args.renderer}\nEvidence: {args.evidence}', flush=True)
     with tempfile.TemporaryDirectory(prefix='pt-') as tmp, contextlib.ExitStack() as stack:
         d = f.Desktop(Path(tmp), args.evidence, args)
+        d.env['LP_NUM_THREADS'] = '2'
         f.start_sway(d, stack)
         zero_strength(d)
         conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'

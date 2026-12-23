@@ -414,10 +414,46 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    return gradeWithCoverage(source, color + accent * (0.09 * luma * blend));
     \\}
     \\
+    \\vec4 applyFilmGrain(vec2 uv) {
+    \\    vec4 source = sampleInput(uv);
+    \\    float breath = clamp((0.72 * uAudioVisualizer.y + 0.55 * uAudioBands.w) * uStrength, 0.0, 1.0);
+    \\    if (breath <= 0.0) return source;
+    \\    // A single zero-mean scalar adds luminance texture, never RGB speckle.
+    \\    uvec2 pixel = uvec2(gl_FragCoord.xy);
+    \\    uint hash = pixel.x * 1597334677u ^ pixel.y * 3812015801u ^ uint(mod(floor(uTime * 24.0), 65536.0)) * 2798796415u;
+    \\    hash = (hash ^ (hash >> 16u)) * 2246822519u;
+    \\    hash = (hash ^ (hash >> 13u)) * 3266489917u;
+    \\    float noise = float((hash ^ (hash >> 16u)) & 65535u) / 65535.0 - 0.5;
+    \\    float luma = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+    \\    float midtone = 4.0 * luma * (1.0 - luma);
+    \\    float tone = midtone * (noise * 0.22 + 0.022 + (luma - 0.5) * 0.10);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    float edge = smoothstep(0.24, 0.70, length((uv - 0.5) * aspect));
+    \\    vec3 accent = rotateHue(themeAccent(source.rgb), 0.16 * sin(uTime * 2.0));
+    \\    return gradeWithCoverage(source, source.rgb + breath * (vec3(tone) + accent * (0.045 * edge)));
+    \\}
+    \\
+    \\vec4 applyRadialBlur(vec2 uv) {
+    \\    float hit = clamp((0.78 * uAudioVisualizer.x + 0.48 * uAudioState.x) * uStrength, 0.0, 1.0);
+    \\    if (hit <= 0.0) return sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    float burst = smoothstep(0.0, 0.85, hit);
+    \\    // Read inward so features trail outward; measure the span in pixels.
+    \\    vec2 span = p / max(radius, 0.20) / aspect * (0.15 * burst);
+    \\    vec4 source = vec4(0.0);
+    \\    for (int tap = 0; tap < 8; tap++) {
+    \\        source += sampleInput(uv - span * (float(tap) / 7.0)) * (float(8 - tap) / 36.0);
+    \\    }
+    \\    float glow = 0.11 * hit * (1.0 - smoothstep(0.06, 0.75, radius));
+    \\    return gradeWithCoverage(source, source.rgb + themeAccent(source.rgb) * glow);
+    \\}
+    \\
     \\void main() {
     \\    // Share the frame taps before dispatch. Otherwise Mesa inlines and
     \\    // compiles the same texture-sampling loop separately for every recipe.
-    \\    if (uEffect >= 0 && uEffect <= 7 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
+    \\    if (uEffect >= 0 && uEffect <= 9 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
     \\        && (uEffect < 5 || uStrength > 0.0)) {
     \\        framePalette = sampleThemePalette();
     \\    }
@@ -438,6 +474,10 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\        result = applyBassRipple(vUv);
     \\    } else if (uEffect == 7) {
     \\        result = applyKaleidoPulse(vUv);
+    \\    } else if (uEffect == 8) {
+    \\        result = applyFilmGrain(vUv);
+    \\    } else if (uEffect == 9) {
+    \\        result = applyRadialBlur(vUv);
     \\    } else {
     \\        result = sampleInput(vUv);
     \\    }
@@ -614,19 +654,21 @@ pub const PostProcessPass = struct {
         }
     }
 
-    pub fn render(self: *PostProcessPass, shared_program: ?*PostProcessProgram, input_texture: gl.Texture, snapshot: AudioSnapshot, opacity: f32) !void {
-        if (!self.started) {
-            self.first_rendered = try std.time.Instant.now();
-            self.started = true;
-        }
-        const now = try std.time.Instant.now();
-        const total_time: f32 = @floatFromInt(now.since(self.first_rendered));
+    pub fn render(self: *PostProcessPass, shared_program: ?*PostProcessProgram, input_texture: gl.Texture, snapshot: AudioSnapshot, opacity: f32, offline_ns: ?u64) !void {
+        const elapsed_ns = offline_ns orelse blk: {
+            if (!self.started) {
+                self.first_rendered = try std.time.Instant.now();
+                self.started = true;
+            }
+            break :blk (try std.time.Instant.now()).since(self.first_rendered);
+        };
+        const total_time: f32 = @floatFromInt(elapsed_ns);
 
         const raw = AudioUniformPayload.fromSnapshot(snapshot);
         var audio_uniforms = raw.withEffectStrength(self.strength);
         if (self.effect) |effect| switch (effect) {
             // These recipes apply uStrength to raw drivers in GLSL, once.
-            .prism_bloom, .bass_ripple, .kaleido_pulse => audio_uniforms = raw,
+            .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur => audio_uniforms = raw,
             else => {
                 audio_uniforms.bands[1] *= self.strength;
                 audio_uniforms.state[0] *= self.strength;
@@ -645,7 +687,7 @@ pub const PostProcessPass = struct {
         if (self.effect == .shock_ring or self.effect == .bass_ripple) {
             // Bass ripple needs the raw onset peak; its shader applies uStrength.
             const onset_strength = if (self.effect == .bass_ripple and self.strength > 0) 1.0 else self.strength;
-            const pulse = self.shock.update(now.since(self.first_rendered), snapshot, onset_strength);
+            const pulse = self.shock.update(elapsed_ns, snapshot, onset_strength);
             gl.uniform1f(program.shock_age_uniform, pulse.age);
             gl.uniform1f(program.shock_strength_uniform, pulse.strength);
         }

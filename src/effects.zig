@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn supportedConfigNames() []const u8 {
-    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse";
+    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur";
 }
 
 pub const PostProcessEffectInfo = struct {
@@ -27,6 +27,8 @@ pub const PostProcessEffect = enum(i32) {
     prism_bloom = 5,
     bass_ripple = 6,
     kaleido_pulse = 7,
+    film_grain = 8,
+    radial_blur = 9,
 
     pub fn parseConfigName(name: []const u8) ?PostProcessEffect {
         return std.meta.stringToEnum(PostProcessEffect, name);
@@ -57,6 +59,8 @@ pub const PostProcessEffect = enum(i32) {
             .prism_bloom => "prism-bloom",
             .bass_ripple => "bass-ripple",
             .kaleido_pulse => "kaleido-pulse",
+            .film_grain => "film-grain",
+            .radial_blur => "radial-blur",
         };
     }
 
@@ -127,6 +131,20 @@ const post_process_effect_infos = [_]PostProcessEffectInfo{
         .good_use = "revealing symmetry in textured shaders",
         .strength = .{ .default = 0.70, .useful_min = 0.25, .useful_max = 1.00 },
     },
+    .{
+        .effect = .film_grain,
+        .summary = "monochrome grain, micro-contrast, and a palette-aware edge breath",
+        .drivers = "energy, treble",
+        .good_use = "adding subtle texture to smooth tones",
+        .strength = .{ .default = 0.65, .useful_min = 0.25, .useful_max = 1.00 },
+    },
+    .{
+        .effect = .radial_blur,
+        .summary = "eight-tap outward zoom trails with a palette-aware glow",
+        .drivers = "beat, impact",
+        .good_use = "accenting kicks in high-contrast shaders",
+        .strength = .{ .default = 0.80, .useful_min = 0.30, .useful_max = 1.00 },
+    },
 };
 
 pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
@@ -134,7 +152,7 @@ pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
 }
 
 test "PostProcessEffect maps config names and shader values" {
-    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse", supportedConfigNames());
+    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur", supportedConfigNames());
 
     const cases = [_]struct {
         name: []const u8,
@@ -149,6 +167,8 @@ test "PostProcessEffect maps config names and shader values" {
         .{ .name = "prism_bloom", .effect = .prism_bloom, .shader_value = 5 },
         .{ .name = "bass_ripple", .effect = .bass_ripple, .shader_value = 6 },
         .{ .name = "kaleido_pulse", .effect = .kaleido_pulse, .shader_value = 7 },
+        .{ .name = "film_grain", .effect = .film_grain, .shader_value = 8 },
+        .{ .name = "radial_blur", .effect = .radial_blur, .shader_value = 9 },
     };
 
     for (cases) |case| {
@@ -163,7 +183,7 @@ test "PostProcessEffect maps config names and shader values" {
 
 test "postprocess effect metadata covers every effect" {
     const infos = postProcessEffectInfos();
-    const ids = [_][]const u8{ "pulse-zoom", "soft-glow", "heat-shift", "impact-flash", "shock-ring", "prism-bloom", "bass-ripple", "kaleido-pulse" };
+    const ids = [_][]const u8{ "pulse-zoom", "soft-glow", "heat-shift", "impact-flash", "shock-ring", "prism-bloom", "bass-ripple", "kaleido-pulse", "film-grain", "radial-blur" };
     try std.testing.expectEqual(ids.len, infos.len);
     try std.testing.expectEqual(std.meta.fields(PostProcessEffect).len, infos.len);
 

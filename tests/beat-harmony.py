@@ -13,7 +13,7 @@ from wayland_fixture import read_exact
 
 STYLES = ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid')
 RECIPES = ('none', 'soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
-           'prism-bloom', 'bass-ripple', 'kaleido-pulse')
+           'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur')
 WIDTH, HEIGHT = 384, 216
 FRAME_COUNT = 8
 GRAY = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(0.35, 0.35, 0.35, 1); }'
@@ -94,7 +94,7 @@ def check(args, cache):
     assert not failures, failures
 
     reference = frames(TEXTURED, None, 0)[0][1]
-    features = [(None, recipe) for recipe in (6, 7, 8)] + [(style, 0) for style in (5, 6)]
+    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10)] + [(style, 0) for style in (5, 6)]
 
     def modulation(feature):
         style, recipe = feature

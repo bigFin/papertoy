@@ -208,7 +208,7 @@ pub const PipelineRunner = struct {
             bindDestination(destination, self.base_pass.resolution);
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination == .invalid);
+            self.base_pass.renderFrameWithOutput(state, self.base_pass.opacity, destination == .invalid or state.offline_ns != null);
             return;
         };
 
@@ -232,14 +232,14 @@ pub const PipelineRunner = struct {
             } else {
                 const output_index: usize = if (input_index == 0) 1 else 0;
                 bindRenderTarget(&targets[output_index]);
-                try pass.render(post_program, targets[input_index].texture, snapshot, 1);
+                try pass.render(post_program, targets[input_index].texture, snapshot, 1, state.offline_ns);
                 input_index = output_index;
                 continue;
             }
 
             self.beginFinalDraw();
             defer self.endFinalDraw();
-            try pass.render(post_program, targets[input_index].texture, snapshot, if (final_builtin) opacity else 1);
+            try pass.render(post_program, targets[input_index].texture, snapshot, if (final_builtin) opacity else 1, state.offline_ns);
         }
     }
 

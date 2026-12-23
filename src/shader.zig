@@ -12,6 +12,8 @@ const audio = @import("audio.zig");
 const AudioSnapshot = audio.Snapshot;
 const AudioUniformPayload = audio.UniformPayload;
 
+pub const max_file_size = 16 * 1024 * 1024;
+
 pub const TimeModulation = struct {
     enabled: bool = false,
     strength: f32 = 1.0,
@@ -142,6 +144,8 @@ pub const FrameState = struct {
     audio_snapshot: AudioSnapshot,
     audio_uniforms: AudioUniformPayload,
     audio_texture: ?*const audio.TextureSnapshot,
+    offline_ns: ?u64 = null,
+    sample_rate: f32 = 48000,
 };
 
 const BUFFER_POSTAMBLE =
@@ -655,6 +659,28 @@ pub const Shader = struct {
         };
     }
 
+    pub fn offlineFrame(self: *const Shader, snapshot: AudioSnapshot, texture: ?*const audio.TextureSnapshot, sample_rate: u32) FrameState {
+        const payload = AudioUniformPayload.fromSnapshot(snapshot);
+        const rate: f64 = @floatFromInt(self.frame_rate);
+        const delta: f32 = @floatCast(1 / rate);
+        return .{
+            .time = @floatCast(@as(f64, @floatFromInt(self.frame)) / rate),
+            // Keep the export clock on the WAV timeline. The opt-in rate
+            // multiplier is still available to shaders that integrate delta.
+            .time_delta = if (self.frame == 0) 0 else if (self.time_modulation.enabled)
+                delta * payload.timeMultiplier(self.time_modulation.strength)
+            else
+                delta,
+            .frame_rate = @floatCast(rate),
+            .frame = self.frame,
+            .audio_snapshot = snapshot,
+            .audio_uniforms = payload,
+            .audio_texture = texture,
+            .offline_ns = @as(u64, self.frame) * std.time.ns_per_s / self.frame_rate,
+            .sample_rate = @floatFromInt(sample_rate),
+        };
+    }
+
     pub fn renderFrame(self: *Shader, state: *const FrameState) void {
         self.renderFrameWithOutput(state, self.opacity, false);
     }
@@ -664,6 +690,7 @@ pub const Shader = struct {
         const data = &self.uniforms.data;
         data.resolution = .{ @floatFromInt(self.resolution.width), @floatFromInt(self.resolution.height), 1 };
         data.frame_rate = state.frame_rate;
+        data.sample_rate = state.sample_rate;
         data.frame = @intCast(state.frame);
         data.time = state.time;
         data.time_delta = state.time_delta;
