@@ -144,11 +144,12 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
   Before rounding down, Papertoy advances the product to the next larger IEEE 754 `f64` value. This keeps `1440 × 0.7` at 1008 pixels and `1600 × 0.58` at 928, but also rounds `1920 × 0.49999999999999994` to 960 rather than 958.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
+- `--beat-clock [PORT]`: Sync shader beats to a local transport without opening audio capture. Add `--audio-reactive` for live bands and FFT alongside the transport pulses.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
 - `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, or `radial-blur`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
 
-- `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, `liquid`, `prism`, or `vortex`. It requires `--audio-visual-reactive` and cannot be used with `--no-audio`.
+- `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, `liquid`, `prism`, or `vortex`. It requires `--audio-visual-reactive`; with `--no-audio`, it also requires `--beat-clock`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
 - `--audio-overlay`: Show Bass, Mid, Treble, Energy, and a kick indicator in a translucent bottom-left HUD. Standalone rendering only.
 
@@ -170,6 +171,62 @@ Audio-reactive shader uniforms and pipeline files are documented separately:
 - [Audio-reactive feature notes](docs/audio-reactive-feature.md)
 - [Pipeline files](pipelines/README.md)
 - [Pipeline presets](pipelines/PRESETS.md)
+
+### Sync to Artery or Ableton Live (`paper-beat-clock/1`)
+
+```sh
+papertoy --beat-clock --demo                           # Clock only; no PipeWire
+papertoy --beat-clock 41921 --audio-reactive shader.glsl # Clock + live audio
+python3 tools/ableton-beat-bridge.py --demo-bpm 124      # Test sender (port 41920)
+```
+
+Papertoy binds IPv4 loopback only (`127.0.0.1`, default UDP port `41920`).
+Use `--beat-clock PORT` or `--beat-clock=PORT` to select a decimal port from
+`1024` to `65535`. `--no-audio` still disables all capture without disabling the
+clock. The clock cannot be used with `--render-frames`. One transport sender per
+port is recommended; any local process can send to the port.
+With `--pipeline`, adding `--audio-reactive` leaves the pipeline's existing
+capture policy in control; it does not enable a disabled source.
+
+- **Artery (Blood audio suite):** Send Artery's transport BPM, continuous beat
+  position, beats per bar, and play state as UDP datagrams to the same loopback
+  port. Send periodic updates (e.g. 10 Hz), plus immediate updates on stop,
+  resume, tempo changes, and seeks. Use `artery` as the optional source name.
+- **Ableton Live:** Enable the `Ableton_MCP` control surface from `ableton-mcp`
+  in Live's MIDI settings. Run `python3 tools/ableton-beat-bridge.py` on the same
+  machine. It polls the control surface's read-only `read_set` endpoint on
+  `127.0.0.1:3360`; use `--mcp-port` (or `ABLETON_MCP_PORT`) if needed, and
+  `--port` to match Papertoy's UDP port. Live's control-surface update rate and
+  the display refresh still apply; no audio onset detector is involved.
+
+Send one single-line UTF-8 message per datagram, with no newline, up to 256 bytes:
+
+```text
+PAPERBEAT/1 124.000 64.000 4.000 1 18492038412000 artery
+```
+
+Fields: `bpm beat_pos quantum playing source_ts_ns [source_name]`. BPM must be
+finite and in `20..300`; the continuous beat position must be finite and
+nonnegative; `quantum` is the finite number of beats per bar (`1..16`). Use `1`
+for playback or `0` for stopped, then an unsigned 64-bit source timestamp in
+nanoseconds. The source name is an optional single token. The timestamp is
+metadata: Papertoy maps kernel receive timestamps onto its own monotonic
+clock and discards expired packets left in the receive queue. The equivalent JSON
+has the same bounds, a boolean `playing`, and an optional `source` string:
+
+```json
+{"v":1,"bpm":124.0,"beat":64.0,"quantum":4.0,"playing":true,"ts_ns":18492038412000,"source":"artery"}
+```
+
+The receiver advances phase between updates, slews small timing errors, and
+snaps to seeks larger than half a beat. Set beat zero on a downbeat; bars repeat
+at multiples of `quantum`. Shaders get `iAudioBeat`, `iAudioImpact`,
+`iAudioBarAccent`, `iAudioDrive`, `iAudioEnergy`, and `iAudioActive`. Clock-only
+mode leaves spectral bands and FFT silent. Hybrid mode keeps the live spectral
+data and uses the clock for beat/impact and an added downbeat pulse. After two
+seconds without a valid packet, clock values fade over 250 ms to silence or,
+in hybrid mode, back to live audio. A stopped transport silences the clock
+pulses immediately.
 
 ### Export video frames without a display server
 

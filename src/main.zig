@@ -17,6 +17,7 @@ const x11 = @import("x11.zig");
 const Shader = @import("shader.zig").Shader;
 
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
+const beat_clock = @import("beat_clock.zig");
 const render_frames = @import("render_frames.zig");
 const CaptureMode = @import("audio.zig").CaptureMode;
 const effects = @import("effects.zig");
@@ -1347,6 +1348,7 @@ const Options = struct {
     opacity: ?f32 = null,
     brightness: ?[]const u8 = null,
     @"audio-reactive": bool = false,
+    @"beat-clock": ?BeatClockPort = null,
     @"no-audio": bool = false,
     screensaver: bool = false,
     @"dismiss-on-input": bool = false,
@@ -1366,6 +1368,54 @@ const Options = struct {
 };
 
 const Backend = enum { auto, wayland, x11 };
+
+const BeatClockPort = struct {
+    value: u16,
+
+    pub fn parse(text: []const u8) !BeatClockPort {
+        for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidBeatClockPort;
+        const port = std.fmt.parseInt(u16, text, 10) catch return error.InvalidBeatClockPort;
+        if (port < 1024) return error.InvalidBeatClockPort;
+        return .{ .value = port };
+    }
+};
+
+// zig-args options have either zero or one required value. Supply an inline
+// default for the bare --beat-clock form without consuming a shader path.
+fn CliIterator(comptime Item: type) type {
+    return struct {
+        remaining: []const Item,
+        raw: bool = false,
+        required_value: bool = false,
+
+        fn asSlice(item: Item) [:0]const u8 {
+            return if (Item == [:0]const u8) item else std.mem.span(item);
+        }
+
+        pub fn next(self: *@This()) ?[:0]const u8 {
+            if (self.remaining.len == 0) return null;
+            const item = asSlice(self.remaining[0]);
+            self.remaining = self.remaining[1..];
+            if (self.raw) return item;
+            if (self.required_value) {
+                self.required_value = false;
+                return item;
+            }
+            if (std.mem.eql(u8, item, "--")) self.raw = true;
+            if (!std.mem.startsWith(u8, item, "--") or std.mem.indexOfScalar(u8, item, '=') != null) return item;
+            if (std.mem.eql(u8, item, "--beat-clock")) {
+                const candidate = if (self.remaining.len > 0) asSlice(self.remaining[0]) else "";
+                const digits = if (std.mem.startsWith(u8, candidate, "-") or std.mem.startsWith(u8, candidate, "+")) candidate[1..] else candidate;
+                if (digits.len == 0 or std.mem.indexOfNone(u8, digits, "0123456789") != null)
+                    return std.fmt.comptimePrint("--beat-clock={d}", .{beat_clock.default_port});
+            }
+            inline for (std.meta.fields(Options)) |field| {
+                if (field.type != bool and std.mem.eql(u8, item[2..], field.name)) self.required_value = true;
+            }
+            return item;
+        }
+    };
+}
 
 fn parseWindowId(text: []const u8) !u32 {
     const hex = std.ascii.startsWithIgnoreCase(text, "0x");
@@ -1417,7 +1467,7 @@ fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_o
     if (is_managed or opts.backend != null or opts.@"window-id" != null or opts.@"managed-bundle" != null or opts.@"all-displays" or has_outputs or has_overrides or
         opts.resolution != null or opts.@"render-scale" != null or opts.screensaver or opts.@"dismiss-on-input" or
         opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or opts.pipeline != null or opts.demo or
-        opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
+        opts.@"beat-clock" != null or opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
     if (opts.duration == null and opts.@"audio-wav" == null) return error.MissingFrameDuration;
     const size = parseResolution(dimensions) catch return error.InvalidFrameSize;
     if (size.width < 16 or size.height < 16 or @max(size.width, size.height) > 7680 or @min(size.width, size.height) > 4320)
@@ -1524,6 +1574,7 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
         if (opts.@"audio-recipe" == null) return error.MissingRecipe;
     }
     const modulation = opts.@"audio-time-reactive" or opts.@"audio-visual-reactive";
+    const use_clock = opts.@"beat-clock" != null;
     const mode = try parseCaptureMode(opts.@"audio-capture" orelse "sink");
     if (mode == .both and opts.@"audio-target" != null) return error.AmbiguousAudioTarget;
     if (opts.screensaver and (opts.@"audio-capture" != null or opts.@"audio-reactive" or opts.@"audio-target" != null))
@@ -1531,14 +1582,14 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
     if (is_managed and (opts.@"audio-overlay" or opts.@"audio-target" != null or
         (opts.@"audio-capture" != null and !opts.@"audio-reactive") or
         opts.@"audio-debug" or
-        (modulation and !opts.@"audio-reactive" and !opts.@"no-audio"))) return error.InvalidManagedAudio;
+        (modulation and !opts.@"audio-reactive" and !opts.@"no-audio" and !use_clock))) return error.InvalidManagedAudio;
     if (opts.@"audio-visual-style" != null and
-        (opts.@"no-audio" or !opts.@"audio-visual-reactive")) return error.InactiveStyle;
+        ((opts.@"no-audio" and !use_clock) or !opts.@"audio-visual-reactive")) return error.InactiveStyle;
 
     var result = CliAudio{
         .mode = mode,
         .capture = !opts.@"no-audio" and !opts.screensaver and (opts.@"audio-reactive" or
-            (!is_managed and input != .bundle and !channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
+            (!use_clock and !is_managed and input != .bundle and !channels.hasAudio(cli_channels) and (input == .demo or modulation or opts.@"audio-overlay"))),
         .time = .{ .enabled = opts.@"audio-time-reactive", .strength = @floatCast(time) },
         .visual = .{
             .enabled = opts.@"audio-visual-reactive",
@@ -1548,7 +1599,7 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
     };
     if (opts.@"audio-recipe") |id| {
         if ((input != .shader and input != .bundle) or
-            !opts.@"audio-reactive" or opts.@"no-audio") return error.InvalidRecipe;
+            (!use_clock and (!opts.@"audio-reactive" or opts.@"no-audio"))) return error.InvalidRecipe;
         const effect = effects.PostProcessEffect.parseRecipeId(id) orelse return error.InvalidRecipe;
         result.recipe = .{
             .effect = effect,
@@ -1559,21 +1610,46 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
 }
 
 fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
-    const Iterator = struct {
-        remaining: []const [:0]const u8,
-
-        pub fn next(self: *@This()) ?[:0]const u8 {
-            if (self.remaining.len == 0) return null;
-            defer self.remaining = self.remaining[1..];
-            return self.remaining[0];
-        }
-    };
-    var iter = Iterator{ .remaining = args };
+    var iter = CliIterator([:0]const u8){ .remaining = args };
     const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
     defer parsed.deinit();
     try validateChannels(parsed.options, managed_mode);
     const input: RenderInput = if (parsed.options.bundle) |path| .{ .bundle = path } else .{ .shader = "test.glsl" };
     return resolveCliAudio(parsed.options, input, managed_mode);
+}
+
+test "beat-clock CLI preserves shader positionals and validates optional ports" {
+    for ([_]struct { args: []const [:0]const u8, port: ?u16, shader: []const u8 }{
+        .{ .args = &.{ "--beat-clock", "shader.glsl" }, .port = 41920, .shader = "shader.glsl" },
+        .{ .args = &.{ "shader.glsl", "--beat-clock" }, .port = 41920, .shader = "shader.glsl" },
+        .{ .args = &.{ "shader.glsl", "--beat-clock", "1024" }, .port = 1024, .shader = "shader.glsl" },
+        .{ .args = &.{ "--beat-clock=65535", "123.glsl" }, .port = 65535, .shader = "123.glsl" },
+        .{ .args = &.{ "--", "--beat-clock" }, .port = null, .shader = "--beat-clock" },
+        .{ .args = &.{ "--common", "--beat-clock", "shader.glsl" }, .port = null, .shader = "shader.glsl" },
+    }) |case| {
+        var iter = CliIterator([:0]const u8){ .remaining = case.args };
+        const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.port, if (parsed.options.@"beat-clock") |p| p.value else null);
+        try std.testing.expectEqual(@as(usize, 1), parsed.positionals.len);
+        try std.testing.expectEqualStrings(case.shader, parsed.positionals[0]);
+    }
+    for ([_][]const [:0]const u8{ &.{ "--beat-clock", "0" }, &.{ "--beat-clock", "-124" }, &.{ "--beat-clock", "65536" }, &.{"--beat-clock=abc"}, &.{"--beat-clock="} }) |bad| {
+        var iter = CliIterator([:0]const u8){ .remaining = bad };
+        try std.testing.expectError(error.InvalidBeatClockPort, zig_args.parse(Options, &iter, std.testing.allocator, .silent));
+    }
+}
+
+test "beat-clock is live only and never implicitly enables capture" {
+    const opts: Options = .{ .@"beat-clock" = .{ .value = 41920 }, .@"render-frames" = "16x16", .duration = 1 };
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(opts, false, false, false));
+    for ([_]RenderInput{ .demo, .{ .shader = "s.glsl" }, .{ .pipeline = "p.toml" }, .{ .bundle = "b.ptbundle" } }) |input| {
+        try std.testing.expect(!(try resolveCliAudio(.{ .@"beat-clock" = .{ .value = 41920 }, .@"audio-time-reactive" = true }, input, false)).capture);
+    }
+    try std.testing.expect((try testCliAudio(&.{ "--beat-clock", "--audio-reactive" }, false)).capture);
+    try std.testing.expect(!(try testCliAudio(&.{ "--beat-clock", "--audio-reactive", "--no-audio" }, false)).capture);
+    try std.testing.expect(!(try testCliAudio(&.{ "--beat-clock", "--audio-time-reactive" }, true)).capture);
+    try std.testing.expect((try testCliAudio(&.{ "--beat-clock", "--no-audio", "--audio-recipe", "soft-glow" }, false)).recipe != null);
 }
 
 test "audio channels require explicit capture permission" {
@@ -2075,6 +2151,8 @@ pub fn printUsage() !void {
         \\  --render-scale <factor> Render at 0.25 to 1.0 of native dimensions instead of --resolution
         \\  --audio-reactive   Enable audio-reactive shader inputs from PipeWire
         \\  --no-audio         Never open audio capture (overrides demo, pipeline and audio flags)
+        \\  --beat-clock [PORT]  Sync shader pulses via UDP on 127.0.0.1 (default port 41920)
+        \\                      Add --audio-reactive to also capture live spectral bands
         \\  --screensaver      Run a silent standalone fullscreen overlay. Wayland requires
         \\                     --no-audio and explicit layer=overlay outputs.
         \\  --dismiss-on-input Exit a screensaver on input after a 500 ms grace period
@@ -2134,6 +2212,10 @@ pub fn printEffects() !void {
 }
 
 fn handleArgsError(err: zig_args.Error) !void {
+    if (std.mem.eql(u8, err.option, "--beat-clock")) {
+        std.log.err("--beat-clock requires a decimal port from 1024 to 65535 (or omit the port for 41920)", .{});
+        return;
+    }
     if (std.mem.eql(u8, err.option, "--channel")) {
         switch (err.kind) {
             .invalid_value => |value| {
@@ -2676,7 +2758,8 @@ pub fn main() !u8 {
         return 1;
     }
 
-    const options = zig_args.parseForCurrentProcess(Options, allocator, .{ .forward = handleArgsError }) catch |err| switch (err) {
+    var cli = CliIterator([*:0]const u8){ .remaining = std.os.argv[1..] };
+    const options = zig_args.parse(Options, &cli, allocator, .{ .forward = handleArgsError }) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM"),
         error.WriteFailed => return 1, // Nothing we can do about this.
         error.InvalidArguments => return 1, // `handleArgsError` will have handled this.
@@ -2766,12 +2849,12 @@ pub fn main() !u8 {
             error.InvalidVisualStrength => "--audio-visual-strength must be a finite number from 0 to 10",
             error.InvalidRecipeStrength => "--audio-recipe-strength must be a finite number from 0 to 1",
             error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe",
-            error.InvalidRecipe => "--audio-recipe requires a built-in recipe ID, a shader or bundle and --audio-reactive without --no-audio",
+            error.InvalidRecipe => "--audio-recipe requires a built-in recipe ID, a shader or bundle, and either --beat-clock or enabled --audio-reactive",
             error.InvalidCaptureMode => "--audio-capture requires sink, source or both",
             error.AmbiguousAudioTarget => "--audio-target selects one device and cannot be used with --audio-capture both",
             error.ScreensaverAudio => "--screensaver cannot request audio capture",
-            error.InvalidManagedAudio => "managed mode requires --audio-reactive for audio capture or modulation; audio target, debug and overlay are unavailable",
-            error.InactiveStyle => "--audio-visual-style requires --audio-visual-reactive without --no-audio",
+            error.InvalidManagedAudio => "managed mode requires --audio-reactive for capture and --audio-reactive or --beat-clock for modulation; audio target, debug and overlay are unavailable",
+            error.InactiveStyle => "--audio-visual-style requires --audio-visual-reactive and audio capture not disabled unless --beat-clock is used",
             error.InvalidStyle => "audio visual style must be one of: " ++ VisualStyle.names,
         }});
         return 1;
@@ -2802,7 +2885,7 @@ pub fn main() !u8 {
     }
 
     if (input == .pipeline) {
-        if (options.options.@"audio-reactive" or
+        if ((options.options.@"audio-reactive" and options.options.@"beat-clock" == null) or
             options.options.@"audio-target" != null or
             options.options.@"audio-capture" != null or
             options.options.@"audio-time-reactive" or
@@ -3067,8 +3150,17 @@ pub fn main() !u8 {
     };
     defer prepared.deinit(allocator);
     const slots = prepared.slots;
+    var clock_receiver = if (options.options.@"beat-clock") |port| beat_clock.Receiver.init(port.value) catch |err| {
+        std.log.err("cannot bind beat clock to 127.0.0.1:{d}: {s}", .{ port.value, @errorName(err) });
+        return 1;
+    } else null;
+    defer if (clock_receiver) |receiver| receiver.deinit();
+    const clock = if (clock_receiver) |*receiver| receiver else null;
+    // The clock must never grant access to a pipeline's configured source.
+    // In clock mode, --audio-reactive opts in to the usual pipeline policy.
     const capture_enabled = if (pipeline_file_config) |config|
-        config.captureEnabled(options.options.@"no-audio" or claim_overlay, options.options.@"audio-overlay")
+        config.captureEnabled(options.options.@"no-audio" or claim_overlay or
+            (clock != null and !options.options.@"audio-reactive"), options.options.@"audio-overlay")
     else
         audio.capture;
     const capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode;
@@ -3079,7 +3171,7 @@ pub fn main() !u8 {
     var meter: managed.Meter = .{};
     // Let the render loop unwind and reap recorder children even when only
     // the renderer receives SIGTERM. Bound its poll when no output is active.
-    if (capture_enabled or backend == .x11) std.posix.sigaction(std.posix.SIG.TERM, &.{
+    if (capture_enabled or clock != null or backend == .x11) std.posix.sigaction(std.posix.SIG.TERM, &.{
         .handler = .{ .handler = requestTermination },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
@@ -3122,7 +3214,7 @@ pub fn main() !u8 {
         .audio_overlay = options.options.@"audio-overlay",
         .dismiss_on_input = dismiss_on_input,
     };
-    if (x_display) |*connection| return x11.run(connection, policy, settings, &group, &reader, &meter, version, &audio_analyzer, is_managed, quiet, &terminating, if (options.options.@"audio-debug") &logAudioDebug else null) catch |err| {
+    if (x_display) |*connection| return x11.run(connection, policy, settings, &group, &reader, &meter, version, &audio_analyzer, clock, is_managed, quiet, &terminating, if (options.options.@"audio-debug") &logAudioDebug else null) catch |err| {
         std.log.err("X11 rendering failed: {s}", .{@errorName(err)});
         return 1;
     };
@@ -3228,8 +3320,7 @@ pub fn main() !u8 {
         const now = try std.time.Instant.now();
         const now_ns = now.since(std.mem.zeroes(std.time.Instant));
 
-        audio_analyzer.update();
-        const audio_snapshot = audio_analyzer.snapshot();
+        const audio_snapshot = try beat_clock.updateAudio(clock, &audio_analyzer);
         if (options.options.@"audio-debug" and now_ns >= next_audio_debug_ns) {
             logAudioDebug(&audio_analyzer, audio_snapshot);
             next_audio_debug_ns = now_ns + std.time.ns_per_s;
@@ -3286,7 +3377,7 @@ pub fn main() !u8 {
         }
 
         const watch_overlay = quiet != null or (claim_overlay and handoff != null);
-        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled);
+        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled or clock != null);
         if (is_managed) {
             if (!group.ready and WaylandTargets.allStarted(&group, named, &registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, named, &registry_listener, papers.items)) return managed.lostOutput(version);

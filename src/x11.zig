@@ -3,6 +3,7 @@
 const std = @import("std");
 const gl = @import("zgl");
 const audio = @import("audio.zig");
+const beat_clock = @import("beat_clock.zig");
 const managed = @import("managed.zig");
 const ManagedSet = @import("managed_set.zig").ManagedSet;
 const Targets = @import("managed_set.zig").Targets;
@@ -793,7 +794,7 @@ fn Session(comptime Policy: type) type {
     };
 }
 
-pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *ManagedSet, reader: *managed.Reader, meter: *managed.Meter, version: managed.Version, analyzer: *audio.AudioAnalyzer, is_managed: bool, quiet: anytype, terminating: *const std.atomic.Value(bool), audio_debug: ?*const fn (*const audio.AudioAnalyzer, audio.Snapshot) void) !u8 {
+pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *ManagedSet, reader: *managed.Reader, meter: *managed.Meter, version: managed.Version, analyzer: *audio.AudioAnalyzer, clock_receiver: ?*beat_clock.Receiver, is_managed: bool, quiet: anytype, terminating: *const std.atomic.Value(bool), audio_debug: ?*const fn (*const audio.AudioAnalyzer, audio.Snapshot) void) !u8 {
     var session = Session(@TypeOf(policy)){ .connection = conn, .group = group, .policy = policy };
     defer session.deinit();
     var settings = initial;
@@ -879,8 +880,7 @@ pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *Managed
         }
         if (settings.dismiss_on_input) try session.grab();
 
-        analyzer.update();
-        const snapshot = analyzer.snapshot();
+        const snapshot = try beat_clock.updateAudio(clock_receiver, analyzer);
         if (audio_debug) |log| if (now >= next_debug) {
             log(analyzer, snapshot);
             next_debug = now + std.time.ns_per_s;

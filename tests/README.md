@@ -16,6 +16,11 @@ scaling, opacity, the frame-rate cap, embedding (including unmap/remap), and
 screensaver input. It forces a presentation framebuffer allocation failure
 during two managed transactions, then checks recovery. It also checks PT1/PT2
 meter replies and audio-reactive pixels with a private 120 Hz playback tone.
+The beat-clock scenarios send real loopback UDP packets and read the resulting
+shader pixels, including a downbeat alongside PipeWire bass and FFT. Use
+`--beat-clock-only` for the standalone clock lock, fade, recovery, and pipeline
+capture-policy checks without starting PipeWire or WirePlumber. The pipeline
+checks intercept recorder attempts with a fake microphone, not a host device.
 The fixture needs `Xvfb`, `xrandr`, `cc`, Mesa software EGL, and the same PipeWire
 and WirePlumber tools as the managed-meter fixture below. Python uses `ctypes`
 to load `libX11.so.6`, `libXext.so.6` and `libXtst.so.6`; on NixOS, put their

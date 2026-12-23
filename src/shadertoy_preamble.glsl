@@ -25,8 +25,7 @@ PT_CORE(texture,papertoySample)
 #undef PT_BIAS
 #undef PT_TEX
 // Keep the equirectangular overloads on separate lines for the directional fallback.
-vec2 papertoyDirToEquirect(vec3 dir) { vec3 d = normalize(dir);
-    return vec2(atan(d.z, d.x) / 6.28318530718 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265359 + 0.5);
+vec2 papertoyDirToEquirect(vec3 dir) { vec3 d = normalize(dir); return vec2(atan(d.z, d.x) / 6.28318530718 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265359 + 0.5);
 }
 vec4 texture(sampler2D s, vec3 dir) { return papertoySample(s, papertoyDirToEquirect(dir)); }
 vec4 texture(sampler2D s, vec3 dir, float bias) { return papertoySample(s, papertoyDirToEquirect(dir), bias); }
@@ -37,6 +36,7 @@ vec4 texture(sampler2D s, vec3 dir, float bias) { return papertoySample(s, paper
 #define iAudioTreble iAudioBands.w
 #define iAudioBeat iAudioState.x
 #define iAudioActive iAudioState.y
+#define iAudioBarAccent iAudioState.z
 #define iAudioImpact iAudioVisualizer.x
 #define iAudioEnergy iAudioVisualizer.y
 #define iAudioDrive iAudioVisualizer.z

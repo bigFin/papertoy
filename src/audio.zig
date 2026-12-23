@@ -15,6 +15,7 @@ pub const Snapshot = struct {
     energy: f32 = 0,
     drive: f32 = 0,
     brightness: f32 = 0,
+    bar_accent: f32 = 0,
 
     pub fn meter(self: Snapshot) [8]u8 {
         var bytes: [8]u8 = undefined;
@@ -132,7 +133,7 @@ pub const UniformPayload = struct {
     pub fn fromSnapshot(snapshot: Snapshot) UniformPayload {
         return .{
             .bands = .{ snapshot.level, snapshot.bass, snapshot.mid, snapshot.treble },
-            .state = .{ snapshot.beat, snapshot.active, 0, 0 },
+            .state = .{ snapshot.beat, snapshot.active, snapshot.bar_accent, 0 },
             .visualizer = .{ snapshot.impact, snapshot.energy, snapshot.drive, snapshot.brightness },
         };
     }

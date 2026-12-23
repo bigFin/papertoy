@@ -10,6 +10,7 @@ import re
 import runpy
 import select
 import signal
+import socket
 import struct
 import subprocess as sp
 import tempfile
@@ -624,6 +625,7 @@ def managed_tests(connector, stack):
 
     tone = meter['tone'](d)
     audio_pixels(tone)
+    beat_clock_hybrid(tone)
     for version, shader in paths.items():
         label = f'pt{version}-transactions'
         flags = ['--bundle', shader] if version == 2 else [shader]
@@ -722,12 +724,131 @@ def output_loss(connector, shader):
                 mode('800x600')
 
 
+def ephemeral_clock_address():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        return reserved.getsockname()
+
+
+def wait_clock_color(proc, label, predicate, timeout):
+    deadline = time.monotonic() + timeout
+    color = None
+    while time.monotonic() < deadline:
+        f.checkpoint()
+        f.require(proc.poll() is None, f'clock renderer exited: {proc.returncode}')
+        color = x11.pixel(x11.root, NATIVE[0] // 2, NATIVE[1] // 2)
+        if predicate(*color):
+            return color
+        time.sleep(0.003)
+    raise f.Failure(f'{label}: timed out, last pixel was {color}')
+
+
+def beat_clock():
+    shader = paint(desktop, 'beat-clock', '''
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(iAudioBeat, iAudioBarAccent, 0.2 + 0.8 * iAudioActive, 1.0);
+}
+''')
+    marker = desktop.root / 'capture-attempted'
+    for name in ('wpctl', 'pw-dump', 'pw-record'):
+        tool = desktop.cwd / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "${{0##*/}} $*" >> "{marker}"\n')
+        if name == 'pw-dump':
+            with tool.open('a') as report:
+                print('''printf '%s\\n' '[{"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fake-mic","media.class":"Audio/Source"}}}]' ''', file=report)
+        tool.chmod(0o700)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        address = ephemeral_clock_address()
+        with app('beat-clock', '--beat-clock', str(address[1]), '--audio-time-reactive',
+                 '--frame-rate', '120', '--resolution', '32x32', shader,
+                 extra={'PATH': str(desktop.cwd)}) as proc:
+            f.until('clock shader window', x11.paper)
+            idle = lambda r, g, b: r == g == 0 and 50 <= b <= 52
+            wait_clock_color(proc, 'shader rendered before first packet', idle, 6)
+            udp.sendto(b'PAPERBEAT/1 60 64.5 4 1 1000 artery', address)
+            wait_clock_color(proc, 'initial lock between beats', lambda r, g, b: r < 3 and g < 3 and b == 255, 0.4)
+            beat = wait_clock_color(proc, 'interpolated next beat', lambda r, g, b: r > 55 and g < 3 and b == 255, 0.7)
+            faded = wait_clock_color(proc, 'stale tail', lambda r, g, b: 60 < b < 245, 2.0)
+            wait_clock_color(proc, 'expired clock', idle, 0.5)
+            udp.sendto(b'{"v":1,"bpm":60,"beat":67.75,"quantum":4,"playing":true,"ts_ns":2000}', address)
+            downbeat = wait_clock_color(proc, 'downbeat after JSON relock', lambda r, g, b: r > 55 and g > 55 and b == 255, 0.6)
+            udp.sendto(b'PAPERBEAT/1 60 68 4 0 3000 artery', address)
+            wait_clock_color(proc, 'stopped clock', idle, 0.4)
+            f.require(not marker.exists(), 'clock-only mode started a PipeWire tool')
+            proc.terminate()
+            exited(proc, 0)
+            passed('beat-clock text lock, stale fade, JSON relock, stop and no capture',
+                   pulse=beat, fade=faded, bar=downbeat)
+
+        pipeline = desktop.root / 'beat-clock-source.toml'
+        config = f'''[[passes]]
+kind = base
+path = "{shader.name}"
+channels = ["0=audio"]
+
+[audio]
+enabled = {{}}
+capture = source
+target = "fake-mic"
+'''
+        for label, enabled, flags, expect_capture in (
+                ('disabled-source', 'false', ['--audio-reactive'], False),
+                ('clock-only-source', 'true', [], False),
+                ('no-audio-source', 'true', ['--audio-reactive', '--no-audio'], False),
+                ('enabled-source', 'true', ['--audio-reactive'], True)):
+            pipeline.write_text(config.format(enabled))
+            address = ephemeral_clock_address()
+            with app(label, '--beat-clock', str(address[1]), '--pipeline', pipeline, *flags,
+                     '--resolution', '32x32', extra={'PATH': str(desktop.cwd)}) as proc:
+                wait_clock_color(proc, f'{label}: pipeline renders', idle, 6)
+                udp.sendto(b'PAPERBEAT/1 60 64.5 4 1 0', address)
+                wait_clock_color(proc, f'{label}: pipeline locks', lambda r, g, b: b == 255, 1)
+                if expect_capture:
+                    f.until('fake microphone recorder attempt', lambda: marker.exists()
+                            and 'pw-record --target fake-mic' in marker.read_text())
+                proc.terminate()
+                exited(proc, 0)
+                f.require(marker.exists() == expect_capture, f'{label}: unexpected recorder policy: '
+                          f'{marker.read_text() if marker.exists() else "no attempt"}')
+                passed(f'beat-clock pipeline {label}', recorder_attempt=expect_capture)
+    for name in ('wpctl', 'pw-dump', 'pw-record'):
+        (desktop.cwd / name).unlink()
+
+
+def beat_clock_hybrid(tone):
+    d = desktop
+    shader = paint(d, 'beat-clock-hybrid', '''
+void mainImage(out vec4 c, in vec2 p) {
+    float fft = texelFetch(iChannel0, ivec2(3, 0), 0).r;
+    c = vec4(iAudioBarAccent, iAudioBass > 0.2 ? 1.0 : 0.0, 0.2 + 0.8 * fft, 1.0);
+}
+''')
+    endpoint = audio['A'] + ':monitor'
+    edges = [(f'pw-play:output_{ch}', f"{audio['A']}:playback_{ch}") for ch in ('FL', 'FR')]
+    address = ephemeral_clock_address()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, \
+            audio['watch'](d, 'beat-clock-hybrid', [endpoint], playback_edges=edges), \
+            app('beat-clock-hybrid', '--beat-clock', str(address[1]), *meter['DESKTOP'],
+                '--channel', '0=audio', '--frame-rate', '120', '--resolution', '32x32', shader) as proc:
+        audio['linked'](d, endpoint)
+        uniform(proc, x11.root, NATIVE, (0, 0, 51))
+        with d.process('beat-clock-tone', 'pw-play', '--target', audio['A'], tone, service=False):
+            spectral = wait_clock_color(proc, 'hybrid bass and FFT before clock', lambda r, g, b: r == 0 and g == 255 and b > 200, 3)
+            udp.sendto(b'PAPERBEAT/1 60 67.75 4 1 1000 artery', address)
+            combined = wait_clock_color(proc, 'hybrid downbeat, bass and FFT', lambda r, g, b: r > 55 and g == 255 and b > 200, 0.6)
+        proc.terminate()
+        exited(proc, 0)
+        passed('beat-clock hybrid keeps PipeWire bass and FFT during a downbeat', spectral=spectral, combined=combined)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--renderer', required=True, type=Path)
     parser.add_argument('--egl-vendor', type=Path)
     parser.add_argument('--evidence', type=Path)
     parser.add_argument('--isolate-app-path', action='store_true')
+    parser.add_argument('--beat-clock-only', action='store_true', help='run only the loopback clock scenario, without PipeWire')
     args = parser.parse_args()
     args.renderer = args.renderer.resolve(strict=True)
     if args.egl_vendor:
@@ -742,16 +863,18 @@ def main():
         connector = start_xvfb(desktop, stack)
         x11 = X11(desktop.env['DISPLAY'])
         stack.callback(x11.XCloseDisplay, x11.d)
-        base = paint(desktop, 'base', meter['source'](1, '1,0,1'))
-        backend_and_pixels(connector, base)
-        desktop_style(base)
-        scaling(base)
-        embed()
-        embed_visibility()
-        dismiss(base)
-        presentation_fault(connector)
-        managed_tests(connector, stack)
-        output_loss(connector, base)
+        beat_clock()
+        if not args.beat_clock_only:
+            base = paint(desktop, 'base', meter['source'](1, '1,0,1'))
+            backend_and_pixels(connector, base)
+            desktop_style(base)
+            scaling(base)
+            embed()
+            embed_visibility()
+            dismiss(base)
+            presentation_fault(connector)
+            managed_tests(connector, stack)
+            output_loss(connector, base)
     f.checkpoint()
     print(f'PASS {CHECKS} X11 scenarios, {PACKETS} managed packets; private runtime removed', flush=True)
 
