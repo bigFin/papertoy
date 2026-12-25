@@ -1501,7 +1501,7 @@ fn resolveListMode(opts: Options, positionals: []const []const u8, has_outputs: 
         } };
     }
     const has_other_options = positionals.len != 0 or has_outputs or has_overrides or has_channels or
-        opts.backend != null or opts.@"window-id" != null or opts.demo or opts.pipeline != null or
+        opts.backend != null or opts.@"feed-dir" != null or opts.@"window-id" != null or opts.demo or opts.pipeline != null or
         opts.bundle != null or opts.@"managed-bundle" != null or opts.common != null or opts.@"all-displays" or
         opts.@"audio-recipe" != null or opts.@"audio-recipe-strength" != null or opts.@"frame-rate" != null or
         opts.resolution != null or opts.@"render-scale" != null or opts.opacity != null or opts.brightness != null or
@@ -1563,6 +1563,7 @@ test "list-effects, list-recipes, and list-styles reject conflicts and name the 
         .{ .opts = .{ .@"list-effects" = true, .@"list-recipes" = true }, .needles = &.{ "--list-effects", "--list-recipes" } },
         .{ .opts = .{ .@"list-effects" = true, .@"list-recipes" = true, .@"list-styles" = true }, .needles = &.{ "--list-effects", "--list-recipes", "--list-styles" } },
         .{ .opts = .{ .@"list-recipes" = true, .demo = true }, .needles = &.{"--list-recipes"} },
+        .{ .opts = .{ .@"list-recipes" = true, .@"feed-dir" = "feed" }, .needles = &.{"--list-recipes"} },
         .{ .opts = .{ .@"list-styles" = true, .@"raw-rgba" = true }, .needles = &.{ "--list-styles", "--raw-rgba" } },
         .{ .opts = .{ .@"list-recipes" = true, .@"render-frames" = "16x16", .duration = 1 }, .needles = &.{ "--list-recipes", "--render-frames" } },
         .{ .opts = .{ .@"list-effects" = true, .@"audio-wav" = "missing.wav" }, .needles = &.{ "--list-effects", "--audio-wav" } },
@@ -2549,8 +2550,9 @@ const Paper = struct {
     presented: bool = false,
     overlay_observer: ?screensaver.File = null,
     overlay_claim: ?screensaver.File = null,
-    // Set only until the first draw tries to initialize the optional feed.
+    // Kept during a make-before-break handoff, until we acquire the feed.
     pending_feed_dir: ?[]const u8,
+    feed_retry: ?std.time.Timer = null,
     feed: ?feed_capture.Capture = null,
 
     fn startIfSelected(papers: *std.ArrayListUnmanaged(*Paper), allocator: Allocator, gl_display: *GLDisplay, registry: *const RegistryListener, output: *Output, policy: OutputPolicy, settings: WallpaperSettings) !void {
@@ -2577,6 +2579,7 @@ const Paper = struct {
         self.overlay_observer = null;
         self.overlay_claim = null;
         self.pending_feed_dir = settings.feed_dir;
+        self.feed_retry = null;
         self.feed = null;
         self.surface = try WlrSurface.createEgl(
             allocator,
@@ -2722,21 +2725,35 @@ const Paper = struct {
         self.frame_pacing.callback.destroy();
         self.frame_pacing.callback = callback;
         callback.setListener(*bool, setRenderFrame, &self.render_frame);
-        if (self.pending_feed_dir) |path| {
-            self.pending_feed_dir = null;
-            self.feed = feed_capture.Capture.init(self.allocator, path, self.surface.output.name.?) catch |err| blk: {
-                self.disableFeed(err);
-                break :blk null;
-            };
-        }
+        self.tryStartFeed();
         if (self.feed) |*capture| capture.readBack(self.surface.width, self.surface.height) catch |err| self.disableFeed(err);
         try self.surface.swapBuffers();
         self.presented = true;
         if (self.feed) |*capture| capture.publishAfterSwap() catch |err| self.disableFeed(err);
     }
 
+    fn tryStartFeed(self: *Paper) void {
+        const path = self.pending_feed_dir orelse return;
+        if (self.feed_retry) |*retry| if (retry.read() < 200 * std.time.ns_per_ms) return;
+        self.feed = feed_capture.Capture.init(self.allocator, path, self.surface.output.name.?) catch |err| {
+            if (err != error.WouldBlock) return self.disableFeed(err);
+            // The previous renderer may still own the feed when this one
+            // sends READY. Retry on draws, without blocking wallpaper swaps.
+            if (self.feed_retry) |*retry| {
+                retry.reset();
+            } else {
+                self.feed_retry = std.time.Timer.start() catch |timer_err| return self.disableFeed(timer_err);
+            }
+            return;
+        };
+        self.pending_feed_dir = null;
+        self.feed_retry = null;
+    }
+
     fn disableFeed(self: *Paper, err: anyerror) void {
         std.log.warn("disabling Sitka wallpaper feed on {s}: {s}", .{ self.surface.output.name.?, @errorName(err) });
+        self.pending_feed_dir = null;
+        self.feed_retry = null;
         if (self.feed) |*capture| capture.deinitCurrent();
         self.feed = null;
     }

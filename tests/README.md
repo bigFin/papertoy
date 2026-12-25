@@ -87,7 +87,9 @@ check orientation, straight alpha, lock ownership, and counters through managed
 apply and rollback. It gates the first EGL swap to check that no arena appears
 before success, and verifies clean `SIGTERM` and `SIGINT` shutdown. Forced feed
 init, GL capture, and rename failures must still leave the wallpaper and managed
-`READY` working. The fixture does not run the Sitka/Qt consumer.
+`READY` working. It also starts a replacement renderer before the old producer
+exits and checks that the new renderer takes over after the locks are released.
+The fixture does not run the Sitka/Qt consumer.
 
 ## Screensaver and wallpaper handoff
 

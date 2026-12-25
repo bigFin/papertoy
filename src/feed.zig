@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Sitka's native-endian SITKFEED v1 shared-memory writer.
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 
 pub const default_width = 640;
@@ -19,9 +20,9 @@ const Control = extern struct {
     height: u32,
     stride: u32,
     seq: u64 align(8),
-    content_gen: u64,
-    frame_index: u64,
-    stamp_ns: u64,
+    content_gen: u64 align(8),
+    frame_index: u64 align(8),
+    stamp_ns: u64 align(8),
     published_side: u32,
     producer_alive: u32,
     producer_pid: i32,
@@ -106,6 +107,41 @@ fn lockWriter(fd: posix.fd_t) !void {
     _ = try posix.fcntl(fd, posix.F.SETLK, @intFromPtr(&request));
 }
 
+fn checkLockFile(info: posix.Stat) !void {
+    if (!posix.S.ISREG(info.mode) or info.uid != posix.geteuid() or info.nlink != 1) return error.UnsafeFeedLock;
+}
+
+fn openOwnerLock(dir: posix.fd_t) !posix.fd_t {
+    var flags: posix.O = .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+    if (posix.fstatatZ(dir, lock_name, posix.AT.SYMLINK_NOFOLLOW)) |info| {
+        // Even opening a hard link and closing it after fstat would release
+        // this process's POSIX locks on that inode, possibly on another output.
+        try checkLockFile(info);
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+        flags.CREAT = true;
+        flags.EXCL = true;
+    }
+    const fd = try posix.openatZ(dir, lock_name, flags, 0o600);
+    errdefer posix.close(fd);
+    const info = try posix.fstat(fd);
+    try checkLockFile(info);
+    lockWriter(fd) catch |err| return if (err == error.Locked) error.WouldBlock else err;
+    if (info.mode & 0o7777 != 0o600) try posix.fchmod(fd, 0o600);
+    return fd;
+}
+
+fn beginWrite(ctrl: *Control) u64 {
+    const prev = @atomicRmw(u64, &ctrl.seq, .Add, 1, .acq_rel);
+    // Publish the odd sequence before making any header or payload stores
+    // visible. In particular, use an explicit store barrier on AArch64.
+    switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+    return prev;
+}
+
 fn removeStaging(dir: posix.fd_t) !void {
     posix.unlinkatZ(dir, staging_name, 0) catch |err| if (err != error.FileNotFound) return err;
 }
@@ -142,18 +178,8 @@ pub const Writer = struct {
         // release the first writer's lock. Guard the directory before opening
         // that file, including if a compositor announces a duplicate name.
         try posix.flock(dir, posix.LOCK.EX | posix.LOCK.NB);
-        const owner_fd = try posix.openatZ(dir, lock_name, .{
-            .ACCMODE = .RDWR,
-            .CREAT = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-            .NONBLOCK = true,
-        }, 0o600);
+        const owner_fd = try openOwnerLock(dir);
         errdefer posix.close(owner_fd);
-        const info = try posix.fstat(owner_fd);
-        if (!posix.S.ISREG(info.mode) or info.uid != posix.geteuid() or info.nlink != 1) return error.UnsafeFeedLock;
-        try lockWriter(owner_fd);
-        if (info.mode & 0o7777 != 0o600) try posix.fchmod(owner_fd, 0o600);
 
         // Only the owner may reap a staging file abandoned by a crash. Never
         // remove the stable lock or truncate the previously published inode.
@@ -212,23 +238,24 @@ pub const Writer = struct {
     pub fn publish(self: *Writer, top_down_straight_rgba: []const u8) !void {
         std.debug.assert(top_down_straight_rgba.len == self.payload_bytes);
         const ctrl = self.control();
-        const frame_index = try std.math.add(u64, ctrl.frame_index, 1);
-        const content_gen = if (self.content_changed and ctrl.frame_index != 0)
-            try std.math.add(u64, ctrl.content_gen, 1)
+        const frame_index = try std.math.add(u64, @atomicLoad(u64, &ctrl.frame_index, .monotonic), 1);
+        const prev_gen = @atomicLoad(u64, &ctrl.content_gen, .monotonic);
+        const content_gen = if (self.content_changed and frame_index != 1)
+            try std.math.add(u64, prev_gen, 1)
         else
-            ctrl.content_gen;
-        const side = if (frame_index == 1) 0 else ctrl.published_side ^ 1;
+            prev_gen;
+        const side = if (frame_index == 1) 0 else @atomicLoad(u32, &ctrl.published_side, .monotonic) ^ 1;
         const ts = try posix.clock_gettime(posix.CLOCK.MONOTONIC);
         const stamp_ns = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 
         // Mark odd before touching even the inactive side: a slow reader may
         // still be copying that side from two publications ago.
-        const prev = @atomicRmw(u64, &ctrl.seq, .Add, 1, .acq_rel);
+        const prev = beginWrite(ctrl);
         @memcpy(self.sideBytes(side), top_down_straight_rgba);
-        ctrl.content_gen = content_gen;
-        ctrl.frame_index = frame_index;
-        ctrl.stamp_ns = stamp_ns;
-        ctrl.published_side = side;
+        @atomicStore(u64, &ctrl.content_gen, content_gen, .monotonic);
+        @atomicStore(u64, &ctrl.frame_index, frame_index, .monotonic);
+        @atomicStore(u64, &ctrl.stamp_ns, stamp_ns, .monotonic);
+        @atomicStore(u32, &ctrl.published_side, side, .monotonic);
         @atomicStore(u64, &ctrl.seq, prev +% 2, .release);
         self.content_changed = false;
 
@@ -240,8 +267,8 @@ pub const Writer = struct {
 
     pub fn deinit(self: *Writer) void {
         const ctrl = self.control();
-        const prev = @atomicRmw(u64, &ctrl.seq, .Add, 1, .acq_rel);
-        ctrl.producer_alive = 0;
+        const prev = beginWrite(ctrl);
+        @atomicStore(u32, &ctrl.producer_alive, 0, .monotonic);
         @atomicStore(u64, &ctrl.seq, prev +% 2, .release);
         if (!self.installed) removeStaging(self.dir) catch {};
         posix.munmap(self.mapping);
@@ -396,6 +423,20 @@ test "SITKFEED publishes a ready inode atomically and replaces it without changi
     try std.testing.expectEqual(stopped, try readControl(old));
 }
 
+test "SITKFEED rejects a hard-linked ownership file without dropping another output's lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    var writer = try Writer.init(path, "DP-1", 16, 16);
+    defer writer.deinit();
+    try tmp.dir.makeDir("DP-2");
+    try posix.linkatZ(writer.dir, lock_name, tmp.dir.fd, "DP-2/feed.lock", 0);
+    try std.testing.expectError(error.UnsafeFeedLock, Writer.init(path, "DP-2", 16, 16));
+    try expectChildLock(writer.dir, lock_name, std.c.getpid());
+}
+
 test "SITKFEED rejects path redirects and cleans up after failed rename" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -424,7 +465,7 @@ test "SITKFEED rejects path redirects and cleans up after failed rename" {
     try tmp.dir.deleteFile("base/DP-1");
     try tmp.dir.makeDir("base/DP-1");
     try tmp.dir.symLink("../../victim/file", "base/DP-1/feed.lock", .{});
-    try std.testing.expectError(error.SymLinkLoop, Writer.init(base, "DP-1", 16, 16));
+    try std.testing.expectError(error.UnsafeFeedLock, Writer.init(base, "DP-1", 16, 16));
     try std.testing.expectError(error.FileNotFound, victim.access("file", .{}));
     try tmp.dir.deleteFile("base/DP-1/feed.lock");
 

@@ -218,8 +218,66 @@ def feed_failure(d, shim, opaque, name, expected_error):
             fixture.require(proc.wait(timeout=3) == 0, 'managed EOF did not exit cleanly')
         fixture.require(not path.is_file() and not list(path.parent.glob('.feed*')), 'failed feed left a published/staging arena')
         text = (d.logs / f'{name}.log').read_text()
-        fixture.require(f'disabling Sitka wallpaper feed on {fixture.TARGET}: {expected_error}' in text, text)
+        warning = f'disabling Sitka wallpaper feed on {fixture.TARGET}: {expected_error}'
+        fixture.require(text.count(warning) == 1, text)
         fixture.receipt(d, name, ready=True, wallpaper='cyan', published=False)
+
+
+def handoff(d, initial, replacement):
+    base = d.root / 'handoff'
+    path = base / fixture.TARGET / 'feed.shm'
+    lock = path.with_name('feed.lock')
+    with contextlib.ExitStack() as stack:
+        old = stack.enter_context(renderer(d, 'handoff-old', initial, base))
+        reply(old, 0x80)
+        old_fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        stack.callback(os.close, old_fd)
+        old_inode = os.fstat(old_fd).st_ino
+        lock_inode = lock.stat().st_ino
+
+        new = stack.enter_context(renderer(d, 'handoff-new', replacement, base))
+        reply(new, 0x80)  # RunePaper waits for this before stopping the old producer.
+        fixture.require(path.stat().st_ino == old_inode, 'replacement published while old producer was alive')
+        snapshot(old_fd, old, generation=1)
+        old.stdin.close()
+        fixture.require(old.wait(timeout=3) == 0, 'old producer did not exit cleanly')
+        stopped, _ = snapshot(old_fd, old, generation=1, live=0)
+
+        fixture.until('replacement feed inode', lambda: path.stat().st_ino != old_inode, timeout=4)
+        fixture.require(lock.stat().st_ino == lock_inode, 'handoff replaced the stable ownership lock')
+        new_fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        stack.callback(os.close, new_fd)
+        current, payload = snapshot(new_fd, new, generation=1)
+        fixture.require(pixel(payload, WIDTH // 2, HEIGHT // 2) == (0, 255, 255, 255), 'replacement pixels missing')
+        fixture.require(snapshot(old_fd, old, generation=1, live=0)[0] == stopped, 'old inode changed after handoff')
+        new.stdin.close()
+        fixture.require(new.wait(timeout=3) == 0, 'replacement producer did not exit cleanly')
+        snapshot(new_fd, new, generation=1, live=0)
+        fixture.receipt(d, 'handoff', old_pid=old.pid, new_pid=new.pid, new_frame=current[7], lock_inode=lock_inode)
+
+
+def posix_lock_handoff(d, shader):
+    # Isolate the traditional ownership lock: no producer owns the directory
+    # flock here, so F_SETLK contention must also remain retryable.
+    base = d.root / 'posix-handoff'
+    path = base / fixture.TARGET / 'feed.shm'
+    path.parent.mkdir(parents=True)
+    with path.with_name('feed.lock').open('wb') as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with renderer(d, 'posix-handoff', shader, base) as proc:
+            reply(proc, 0x80)
+            fixture.require(not path.exists(), 'published despite POSIX lock contention')
+            fcntl.lockf(lock, fcntl.LOCK_UN)
+            fixture.until('feed after POSIX lock release', path.is_file, timeout=4)
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                snapshot(fd, proc, generation=1)
+                proc.stdin.close()
+                fixture.require(proc.wait(timeout=3) == 0, 'producer did not exit cleanly')
+                snapshot(fd, proc, generation=1, live=0)
+            finally:
+                os.close(fd)
+            fixture.receipt(d, 'posix-handoff', pid=proc.pid, ready_before_release=True)
 
 
 def main():
@@ -247,8 +305,10 @@ def main():
         swap_gated(d, shim, shader, opaque.read_bytes(), fail=True)
         for name, err in [('init-failure', 'NotDir'), ('capture-failure', 'FeedOpenGlFailed'), ('publish-failure', 'IsDir')]:
             feed_failure(d, shim, opaque, name, err)
+        handoff(d, shader, opaque)
+        posix_lock_handoff(d, opaque)
     fixture.checkpoint()
-    print('PASS SITKFEED: 5 scenarios; private compositor removed', flush=True)
+    print('PASS SITKFEED: 7 scenarios; private compositor removed', flush=True)
 
 
 if __name__ == '__main__':
