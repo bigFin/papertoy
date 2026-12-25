@@ -918,7 +918,7 @@ pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *Managed
             const generation = session.topology_generation;
             if (try session.lost()) return managed.lostOutput(version);
             if (generation != session.topology_generation) continue;
-            try managed.reply(version, 0, reader.readyStatus());
+            try reader.sendReady();
             group.ready = true;
             group.targets.clearRetainingCapacity();
             // A fence can consume RandR events and discover a new drawable.
@@ -928,7 +928,7 @@ pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *Managed
 
         const accept = !group.ready or group.trial != null or all_started;
         const timeout: i32 = @intCast(std.math.divCeil(u64, next -| clock.read(), std.time.ns_per_ms) catch unreachable);
-        if (try waitForEvents(conn, timeout, if (is_managed) accept else null)) switch (try group.readControl(reader, meter, version, session.papers.items, analyzer, accept, &session)) {
+        if (try waitForEvents(conn, timeout, if (is_managed) accept else null)) switch (try group.readControl(reader, meter, version, session.papers.items, analyzer, clock_receiver, accept, &session)) {
             .eof => return 0,
             .lost => return managed.lostOutput(version),
             .keep => {},

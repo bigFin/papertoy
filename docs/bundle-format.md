@@ -152,8 +152,9 @@ channel clock. A later graph starts silent until fresh samples arrive.
 ## Live render parameters (PT1 and PT2)
 
 Set `PAPERTOY_MANAGED_PARAMS=1` on the managed child. Wait for `84`
-READY_PARAMS (or `86` READY_PARAMS_METER, below) instead of `80` before
-using either new operation. Both take
+READY_PARAMS (or `86` READY_PARAMS_METER, below, or `8a` READY_CAPS with
+capability bit 0 set when `PAPERTOY_MANAGED_BEAT_CLOCK=1` is also enabled)
+instead of `80` before using either new operation. Both take
 new increasing transaction IDs and share the existing one-trial limit.
 
 - `04` SET_PARAMS takes exactly one record. `85` PARAMS_PREPARED means all
@@ -169,9 +170,9 @@ new increasing transaction IDs and share the existing one-trial limit.
 
 The record uses big-endian `>6B3H`: schema `1`, brightness (0–100), flags
 (bit 0 time, bit 1 visual), style (0–8: blend, pulse, drift, strobe, heat,
-aurora, liquid, prism, vortex), recipe (0–14: none, soft-glow, pulse-zoom, heat-shift,
+aurora, liquid, prism, vortex), recipe (0–16: none, soft-glow, pulse-zoom, heat-shift,
 impact-flash, shock-ring, prism-bloom, bass-ripple, kaleido-pulse, film-grain, radial-blur,
-vignette-pulse, scanline-sync, chroma-split, zoom-twist),
+vignette-pulse, scanline-sync, chroma-split, zoom-twist, velvet-pulse, horizon-sway),
 recipe strength (0–100), time and visual strengths (each 0–1000), then zero.
 All strengths are percentages. Without authorized capture, flags and recipe
 must be zero. This protocol cannot change capture or channel selection.
@@ -182,10 +183,13 @@ the last finalized settings.
 ## Pull-based desktop audio meter (PT1 and PT2)
 
 With `PAPERTOY_MANAGED_PARAMS=1` and `PAPERTOY_MANAGED_METER=1`, PaperToy
-replies `86` READY_PARAMS_METER (ID zero, empty body) only if desktop-only
+replies `86` READY_PARAMS_METER (ID zero, empty body), or `8a` READY_CAPS
+(ID zero, 4-byte little-endian capability bitmask with bit 1 set) when
+`PAPERTOY_MANAGED_BEAT_CLOCK=1` is also enabled, only if desktop-only
 capture is configured (`--audio-reactive --audio-capture sink`, with no
 `--no-audio`). Silent, microphone and mixed capture keep the ordinary
-handshake. Negotiation does not mean an audio stream is already live.
+handshake (or omit bit 1 in `8a` READY_CAPS). Negotiation does not mean an
+audio stream is already live.
 
 | Request | Reply |
 |---|---|
@@ -198,3 +202,25 @@ no body and must use a nonzero ID in a separate namespace from trials. Each
 reply echoes its request ID. A meter request without negotiation, a zero ID,
 or a nonzero length terminates the stream. Requests neither change capture
 nor alter render parameters, trial state or feedback.
+
+## Pull-based beat-clock status telemetry (PT1 and PT2)
+
+Set `PAPERTOY_MANAGED_BEAT_CLOCK=1` on the managed child to opt into beat-clock
+status queries. When this opt-in is absent, PaperToy keeps the exact legacy
+empty-body READY reply (`80`, `84`, or `86`) and rejects opcode `09` as an
+invalid control operation.
+
+When `PAPERTOY_MANAGED_BEAT_CLOCK=1` is set, PaperToy sends `8a` READY_CAPS
+(ID zero) with a 4-byte little-endian `u32` capability bitmask:
+
+- Bit 0 (`0x01`): live render parameters (`PAPERTOY_MANAGED_PARAMS=1`)
+- Bit 1 (`0x02`): desktop audio meter (params + `PAPERTOY_MANAGED_METER=1` + sink capture)
+- Bit 2 (`0x04`): beat-clock status queries
+
+| Request | Reply |
+|---|---|
+| `09` BEAT_CLOCK_STATUS (empty body, nonzero ID) | `8b` BEAT_CLOCK_STATUS with a 17-byte little-endian payload (`<BIIIHH`): `flags` (`u8`: bit 0 configured/enabled, bit 1 locked within the 2 s `CLOCK_BOOTTIME` window, bit 2 playing), `bpm_centi` (`u32`: BPM * 100, or 0 when unlocked), `bar` (`u32`: 1-based bar number, or 0 when unlocked), `beat` (`u32`: 1-based beat in bar, or 0 when unlocked), `phase_milli` (`u16`: beat phase 0 to 999), and `port` (`u16`: bound loopback UDP port, or 0 when disabled). |
+
+Queries read directly from the existing beat-clock receiver without opening a
+second UDP socket, and use their own nonzero request IDs independent of trial
+and meter sequences.

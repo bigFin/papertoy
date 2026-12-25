@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn supportedConfigNames() []const u8 {
-    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur, vignette_pulse, scanline_sync, chroma_split, zoom_twist";
+    return "pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur, vignette_pulse, scanline_sync, chroma_split, zoom_twist, velvet_pulse, horizon_sway";
 }
 
 pub const PostProcessEffectInfo = struct {
@@ -33,6 +33,8 @@ pub const PostProcessEffect = enum(i32) {
     scanline_sync = 11,
     chroma_split = 12,
     zoom_twist = 13,
+    velvet_pulse = 14,
+    horizon_sway = 15,
 
     pub fn parseConfigName(name: []const u8) ?PostProcessEffect {
         return std.meta.stringToEnum(PostProcessEffect, name);
@@ -69,7 +71,16 @@ pub const PostProcessEffect = enum(i32) {
             .scanline_sync => "scanline-sync",
             .chroma_split => "chroma-split",
             .zoom_twist => "zoom-twist",
+            .velvet_pulse => "velvet-pulse",
+            .horizon_sway => "horizon-sway",
         };
+    }
+
+    pub fn summary(self: PostProcessEffect) []const u8 {
+        for (post_process_effect_infos) |info| {
+            if (info.effect == self) return info.summary;
+        }
+        unreachable;
     }
 
     pub fn defaultStrength(self: PostProcessEffect) f32 {
@@ -181,6 +192,20 @@ const post_process_effect_infos = [_]PostProcessEffectInfo{
         .good_use = "organic kinetic sway with smooth edge clamping",
         .strength = .{ .default = 0.70, .useful_min = 0.25, .useful_max = 1.00 },
     },
+    .{
+        .effect = .velvet_pulse,
+        .summary = "deep sub-bass breathing radial vignette with highlight-safe palette bloom",
+        .drivers = "bass, beat, impact, energy",
+        .good_use = "lush sub-bass breathing that hugs the shader's own hue without washing highlights",
+        .strength = .{ .default = 0.70, .useful_min = 0.25, .useful_max = 1.00 },
+    },
+    .{
+        .effect = .horizon_sway,
+        .summary = "gentle beat-locked horizon parallax micro-drift with subtle edge refraction halo",
+        .drivers = "mid, beat, impact, drive, energy",
+        .good_use = "subtle horizontal parallax sway and glassy palette-matched edge shimmer",
+        .strength = .{ .default = 0.70, .useful_min = 0.25, .useful_max = 1.00 },
+    },
 };
 
 pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
@@ -188,7 +213,7 @@ pub fn postProcessEffectInfos() []const PostProcessEffectInfo {
 }
 
 test "PostProcessEffect maps config names and shader values" {
-    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur, vignette_pulse, scanline_sync, chroma_split, zoom_twist", supportedConfigNames());
+    try std.testing.expectEqualStrings("pulse_zoom, glow_grade, heat_shift, impact_flash, shock_ring, prism_bloom, bass_ripple, kaleido_pulse, film_grain, radial_blur, vignette_pulse, scanline_sync, chroma_split, zoom_twist, velvet_pulse, horizon_sway", supportedConfigNames());
 
     const cases = [_]struct {
         name: []const u8,
@@ -209,6 +234,8 @@ test "PostProcessEffect maps config names and shader values" {
         .{ .name = "scanline_sync", .effect = .scanline_sync, .shader_value = 11 },
         .{ .name = "chroma_split", .effect = .chroma_split, .shader_value = 12 },
         .{ .name = "zoom_twist", .effect = .zoom_twist, .shader_value = 13 },
+        .{ .name = "velvet_pulse", .effect = .velvet_pulse, .shader_value = 14 },
+        .{ .name = "horizon_sway", .effect = .horizon_sway, .shader_value = 15 },
     };
 
     for (cases) |case| {
@@ -238,6 +265,8 @@ test "postprocess effect metadata covers every effect" {
         "scanline-sync",
         "chroma-split",
         "zoom-twist",
+        "velvet-pulse",
+        "horizon-sway",
     };
     try std.testing.expectEqual(ids.len, infos.len);
     try std.testing.expectEqual(std.meta.fields(PostProcessEffect).len, infos.len);
@@ -259,4 +288,6 @@ test "postprocess effect metadata covers every effect" {
     try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("scanline_sync"));
     try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("chroma_split"));
     try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("zoom_twist"));
+    try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("velvet_pulse"));
+    try std.testing.expectEqual(@as(?PostProcessEffect, null), PostProcessEffect.parseRecipeId("horizon_sway"));
 }

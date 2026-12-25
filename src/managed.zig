@@ -3,6 +3,7 @@ const std = @import("std");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const audio = @import("audio.zig");
+const beat_clock = @import("beat_clock.zig");
 const shader = @import("shader.zig");
 const Effect = @import("effects.zig").PostProcessEffect;
 
@@ -16,8 +17,8 @@ pub const RenderParams = struct {
     strength: f32 = 1,
 
     pub const size = 12;
-    const styles = [_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid, .prism, .vortex };
-    const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist };
+    pub const styles = [_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid, .prism, .vortex };
+    pub const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist, .velvet_pulse, .horizon_sway };
 
     pub fn gain(self: RenderParams) f32 {
         return percent(self.brightness);
@@ -59,8 +60,8 @@ pub const RenderParams = struct {
     }
 };
 
-test "all 135 style and recipe pairs keep their 12-byte wire order" {
-    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist }, 0..) |recipe, r| {
+test "all 153 style and recipe pairs keep their 12-byte wire order" {
+    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist, .velvet_pulse, .horizon_sway }, 0..) |recipe, r| {
         for ([_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid, .prism, .vortex }, 0..) |style, s| {
             const record = [_]u8{ 1, 78, 3, @intCast(s), @intCast(r), 33, 0, 135, 3, 232, 0, 0 };
             const params = try RenderParams.decode(&record, true);
@@ -78,7 +79,7 @@ test "reject malformed params and audio requests without capture" {
     const valid = [_]u8{ 1, 100, 0, 4, 0, 100, 3, 232, 3, 232, 0, 0 };
     _ = try RenderParams.decode(&valid, false);
     try std.testing.expectError(error.InvalidParams, RenderParams.decode(valid[0..11], true));
-    for ([_]u8{ 2, 101, 4, 9, 15, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
+    for ([_]u8{ 2, 101, 4, 9, 17, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
         var bytes = valid;
         bytes[i] = bad;
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
@@ -88,7 +89,7 @@ test "reject malformed params and audio requests without capture" {
         bytes[3] = @intCast(bad_style);
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
     }
-    for (15..256) |bad_recipe| {
+    for (17..256) |bad_recipe| {
         var bytes = valid;
         bytes[4] = @intCast(bad_recipe);
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
@@ -103,6 +104,12 @@ test "reject malformed params and audio requests without capture" {
 pub const max_source = 1024 * 1024;
 pub const Operation = enum(u8) { apply = 1, finalize = 2, rollback = 3, set_params = 4, apply_with_params = 5 };
 pub const MeterOperation = enum(u8) { enable = 6, sample = 7, disable = 8 };
+pub const BeatClockOperation = enum(u8) { status = 9 };
+pub const Capability = struct {
+    pub const params: u32 = 1 << 0;
+    pub const meter: u32 = 1 << 1;
+    pub const beat_clock: u32 = 1 << 2;
+};
 pub const Status = enum(u8) {
     ready = 0x80,
     swapped,
@@ -114,6 +121,8 @@ pub const Status = enum(u8) {
     meter_ack = 0x87,
     meter_data = 0x88,
     meter_unavailable = 0x89,
+    ready_caps = 0x8a,
+    beat_clock_status = 0x8b,
     compile_error = 0x90,
     link_error,
     busy,
@@ -213,30 +222,76 @@ pub const Meter = struct {
     }
 };
 
+pub const BeatClockReply = struct {
+    pub fn packet(version: Version, id: u64, telemetry: beat_clock.Telemetry) [16 + beat_clock.Telemetry.wire_size]u8 {
+        return header(version, @intFromEnum(Status.beat_clock_status), id, beat_clock.Telemetry.wire_size) ++ telemetry.encode();
+    }
+
+    pub fn send(version: Version, id: u64, telemetry: beat_clock.Telemetry) !void {
+        try writePacket(&packet(version, id, telemetry));
+    }
+
+    pub fn handle(version: Version, req: BeatClockRequest, clock: ?*beat_clock.Receiver) !void {
+        const telemetry = try beat_clock.telemetryFor(clock);
+        try send(version, req.id, telemetry);
+    }
+};
+
 pub const Request = struct { op: Operation, id: u64, source: []const u8 };
 pub const MeterRequest = struct { op: MeterOperation, id: u64 };
-pub const Input = union(enum) { partial, eof, request: Request, meter: MeterRequest };
+pub const BeatClockRequest = struct { op: BeatClockOperation, id: u64 };
+pub const Input = union(enum) { partial, eof, request: Request, meter: MeterRequest, beat_clock: BeatClockRequest };
 
 pub const Reader = struct {
     version: Version = .glsl,
     params: bool = false,
     meter: bool = false,
+    beat_clock: bool = false,
     header: [16]u8 = undefined,
     used: usize = 0,
     payload: []u8 = &.{},
     payload_used: usize = 0,
 
-    pub fn negotiate(version: Version, params: bool, want_meter: bool, capture_enabled: bool, mode: audio.CaptureMode) Reader {
-        return .{ .version = version, .params = params, .meter = params and want_meter and capture_enabled and mode == .sink };
+    pub fn negotiate(version: Version, params: bool, want_meter: bool, want_beat_clock: bool, capture_enabled: bool, mode: audio.CaptureMode) Reader {
+        return .{
+            .version = version,
+            .params = params,
+            .meter = params and want_meter and capture_enabled and mode == .sink,
+            .beat_clock = want_beat_clock,
+        };
+    }
+
+    pub fn capabilities(self: Reader) u32 {
+        var mask: u32 = 0;
+        if (self.params) mask |= Capability.params;
+        if (self.meter) mask |= Capability.meter;
+        if (self.beat_clock) mask |= Capability.beat_clock;
+        return mask;
     }
 
     pub fn readyStatus(self: Reader) Status {
+        if (self.beat_clock) return .ready_caps;
         return if (self.meter) .ready_params_meter else if (self.params) .ready_params else .ready;
+    }
+
+    pub fn readyPacket(self: Reader, buf: *[20]u8) []const u8 {
+        if (self.beat_clock) {
+            buf[0..16].* = header(self.version, @intFromEnum(Status.ready_caps), 0, 4);
+            std.mem.writeInt(u32, buf[16..20], self.capabilities(), .little);
+            return buf[0..20];
+        }
+        buf[0..16].* = header(self.version, @intFromEnum(self.readyStatus()), 0, 0);
+        return buf[0..16];
+    }
+
+    pub fn sendReady(self: Reader) !void {
+        var buf: [20]u8 = undefined;
+        try writePacket(self.readyPacket(&buf));
     }
 
     pub fn reset(self: *Reader, allocator: Allocator) void {
         allocator.free(self.payload);
-        self.* = .{ .version = self.version, .params = self.params, .meter = self.meter };
+        self.* = .{ .version = self.version, .params = self.params, .meter = self.meter, .beat_clock = self.beat_clock };
     }
 
     fn length(self: *const Reader) !usize {
@@ -245,6 +300,12 @@ pub const Reader = struct {
         const len = std.mem.readInt(u32, self.header[12..16], .big);
         if (std.enums.fromInt(MeterOperation, opcode) != null) {
             if (!self.meter) return error.InvalidControlOperation;
+            if (self.id() == 0) return error.InvalidTransactionId;
+            if (len != 0) return error.InvalidControlLength;
+            return 0;
+        }
+        if (std.enums.fromInt(BeatClockOperation, opcode) != null) {
+            if (!self.beat_clock) return error.InvalidControlOperation;
             if (self.id() == 0) return error.InvalidTransactionId;
             if (len != 0) return error.InvalidControlLength;
             return 0;
@@ -283,6 +344,8 @@ pub const Reader = struct {
             const len = try self.length();
             if (std.enums.fromInt(MeterOperation, self.header[3])) |op|
                 return .{ .meter = .{ .op = op, .id = self.id() } };
+            if (std.enums.fromInt(BeatClockOperation, self.header[3])) |op|
+                return .{ .beat_clock = .{ .op = op, .id = self.id() } };
             self.payload = try allocator.alloc(u8, len);
         } else self.payload_used += n;
         if (self.payload_used < self.payload.len) return .partial;
@@ -325,7 +388,7 @@ test "meter negotiation and exact PT1 and PT2 headers" {
             for ([_]bool{ false, true }) |want_meter| {
                 for ([_]bool{ false, true }) |capture| {
                     for ([_]audio.CaptureMode{ .sink, .source, .both }) |mode| {
-                        const r = Reader.negotiate(version, params, want_meter, capture, mode);
+                        const r = Reader.negotiate(version, params, want_meter, false, capture, mode);
                         const want: u8 = if (!params) 0x80 else if (want_meter and capture and mode == .sink) 0x86 else 0x84;
                         try std.testing.expectEqual([_]u8{ 'P', 'T', v, want, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, header(version, @intFromEnum(r.readyStatus()), 0, 0));
                     }
@@ -355,7 +418,7 @@ test "meter negotiation and exact PT1 and PT2 headers" {
 test "meter commands require negotiation, an id, and an empty payload" {
     for ([_]Version{ .glsl, .bundle }) |version| {
         for ([_]u8{ 6, 7, 8 }) |op| {
-            var r = Reader.negotiate(version, true, false, true, .sink);
+            var r = Reader.negotiate(version, true, false, false, true, .sink);
             r.header = header(version, op, 1, 0);
             try std.testing.expectError(error.InvalidControlOperation, r.length());
             r.meter = true;
@@ -406,7 +469,7 @@ test "interleaved meter records never become trial requests and reset keeps nego
         const pipe = try posix.pipe();
         defer posix.close(pipe[0]);
         defer posix.close(pipe[1]);
-        var r = Reader.negotiate(version, true, true, true, .sink);
+        var r = Reader.negotiate(version, true, true, false, true, .sink);
         defer r.reset(std.testing.allocator);
         var wire: std.ArrayList(u8) = .empty;
         defer wire.deinit(std.testing.allocator);
@@ -437,5 +500,78 @@ test "interleaved meter records never become trial requests and reset keeps nego
             r.reset(std.testing.allocator);
             try std.testing.expectEqual(Status.ready_params_meter, r.readyStatus());
         }
+    }
+}
+
+test "beat-clock status capability negotiation preserves legacy READY and gates opcode 0x09" {
+    for ([_]Version{ .glsl, .bundle }) |version| {
+        const v = @intFromEnum(version);
+        // Without beat_clock opt-in, READY packets stay 100% byte-identical (16 bytes, empty body).
+        for ([_]bool{ false, true }) |params| {
+            for ([_]bool{ false, true }) |want_meter| {
+                for ([_]bool{ false, true }) |capture| {
+                    for ([_]audio.CaptureMode{ .sink, .source, .both }) |mode| {
+                        var buf: [20]u8 = undefined;
+                        const legacy = Reader.negotiate(version, params, want_meter, false, capture, mode);
+                        const expected_status: u8 = if (!params) 0x80 else if (want_meter and capture and mode == .sink) 0x86 else 0x84;
+                        try std.testing.expectEqualSlices(u8, &[_]u8{ 'P', 'T', v, expected_status, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, legacy.readyPacket(&buf));
+
+                        // With beat_clock opt-in, READY uses 0x8a + 4-byte LE capability bitmask.
+                        const modern = Reader.negotiate(version, params, want_meter, true, capture, mode);
+                        var expected_caps: u32 = Capability.beat_clock;
+                        if (params) expected_caps |= Capability.params;
+                        if (params and want_meter and capture and mode == .sink) expected_caps |= Capability.meter;
+                        var expected_packet: [20]u8 = undefined;
+                        expected_packet[0..16].* = .{ 'P', 'T', v, 0x8a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4 };
+                        std.mem.writeInt(u32, expected_packet[16..20], expected_caps, .little);
+                        try std.testing.expectEqualSlices(u8, &expected_packet, modern.readyPacket(&buf));
+                    }
+                }
+            }
+        }
+
+        // Unnegotiated peer sending opcode 0x09 is rejected; negotiated peer enforces nonzero ID and zero length.
+        var r = Reader.negotiate(version, true, false, false, true, .sink);
+        r.header = header(version, @intFromEnum(BeatClockOperation.status), 1, 0);
+        try std.testing.expectError(error.InvalidControlOperation, r.length());
+        r.beat_clock = true;
+        r.header = header(version, @intFromEnum(BeatClockOperation.status), 0, 0);
+        try std.testing.expectError(error.InvalidTransactionId, r.length());
+        for ([_]u32{ 1, 17, std.math.maxInt(u32) }) |len| {
+            r.header = header(version, @intFromEnum(BeatClockOperation.status), 1, len);
+            try std.testing.expectError(error.InvalidControlLength, r.length());
+        }
+        r.header = header(version, @intFromEnum(BeatClockOperation.status), 77, 0);
+        try std.testing.expectEqual(@as(usize, 0), try r.length());
+
+        // Verify exact 33-byte reply packet framing (16-byte header + 17-byte LE telemetry).
+        const id: u64 = 0x0123456789ABCDEF;
+        const telemetry: beat_clock.Telemetry = .{
+            .flags = beat_clock.Telemetry.flag_enabled | beat_clock.Telemetry.flag_locked | beat_clock.Telemetry.flag_playing,
+            .bpm_centi = 12450,
+            .bar = 17,
+            .beat = 3,
+            .phase_milli = 625,
+            .port = 41920,
+        };
+        const reply_bytes = BeatClockReply.packet(version, id, telemetry);
+        try std.testing.expectEqual(@as(usize, 33), reply_bytes.len);
+        try std.testing.expectEqualSlices(u8, &[_]u8{ 'P', 'T', v, 0x8b, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0, 0, 0, 17 }, reply_bytes[0..16]);
+        try std.testing.expectEqual(telemetry, try beat_clock.Telemetry.decode(reply_bytes[16..33]));
+
+        // Pipe read test: beat_clock status request interleaves cleanly and reset keeps negotiation.
+        const pipe = try posix.pipe();
+        defer posix.close(pipe[0]);
+        defer posix.close(pipe[1]);
+        var pipe_reader = Reader.negotiate(version, true, true, true, true, .sink);
+        defer pipe_reader.reset(std.testing.allocator);
+        const query = header(version, @intFromEnum(BeatClockOperation.status), id, 0);
+        try std.testing.expectEqual(@as(usize, 16), try posix.write(pipe[1], &query));
+        const parsed = try pipe_reader.readFrom(std.testing.allocator, pipe[0]);
+        try std.testing.expect(parsed == .beat_clock);
+        try std.testing.expectEqual(BeatClockRequest{ .op = .status, .id = id }, parsed.beat_clock);
+        pipe_reader.reset(std.testing.allocator);
+        try std.testing.expect(pipe_reader.beat_clock and pipe_reader.meter and pipe_reader.params);
+        try std.testing.expectEqual(Status.ready_caps, pipe_reader.readyStatus());
     }
 }

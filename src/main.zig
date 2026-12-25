@@ -1364,6 +1364,8 @@ const Options = struct {
     @"audio-debug": bool = false,
     @"audio-overlay": bool = false,
     @"list-effects": bool = false,
+    @"list-recipes": bool = false,
+    @"list-styles": bool = false,
     help: bool = false,
 };
 
@@ -1456,8 +1458,67 @@ test "window ID accepts only positive decimal or hexadecimal uint32" {
         try std.testing.expectError(error.InvalidWindowId, parseWindowId(bad));
 }
 
+const ListMode = enum {
+    effects,
+    recipes,
+    styles,
+
+    fn flag(self: ListMode) []const u8 {
+        return switch (self) {
+            .effects => "--list-effects",
+            .recipes => "--list-recipes",
+            .styles => "--list-styles",
+        };
+    }
+};
+
+const ListResolution = union(enum) {
+    none,
+    mode: ListMode,
+    conflict: []const u8,
+};
+
+fn resolveListMode(opts: Options, positionals: []const []const u8, has_outputs: bool, has_overrides: bool, has_channels: bool) ListResolution {
+    const count: usize = @as(usize, @intFromBool(opts.@"list-effects")) +
+        @as(usize, @intFromBool(opts.@"list-recipes")) +
+        @as(usize, @intFromBool(opts.@"list-styles"));
+    if (count == 0) return .none;
+    if (count == 3) return .{ .conflict = "cannot combine --list-effects, --list-recipes, and --list-styles" };
+    if (count == 2) {
+        if (opts.@"list-effects" and opts.@"list-recipes") return .{ .conflict = "cannot combine --list-effects with --list-recipes" };
+        if (opts.@"list-effects" and opts.@"list-styles") return .{ .conflict = "cannot combine --list-effects with --list-styles" };
+        return .{ .conflict = "cannot combine --list-recipes with --list-styles" };
+    }
+    const mode: ListMode = if (opts.@"list-effects") .effects else if (opts.@"list-recipes") .recipes else .styles;
+    if (opts.@"render-frames" != null or opts.@"audio-wav" != null or opts.duration != null or opts.@"raw-rgba") {
+        return .{ .conflict = switch (mode) {
+            .effects => "--list-effects cannot be combined with --render-frames, --audio-wav, --duration or --raw-rgba",
+            .recipes => "--list-recipes cannot be combined with --render-frames, --audio-wav, --duration or --raw-rgba",
+            .styles => "--list-styles cannot be combined with --render-frames, --audio-wav, --duration or --raw-rgba",
+        } };
+    }
+    const has_other_options = positionals.len != 0 or has_outputs or has_overrides or has_channels or
+        opts.backend != null or opts.@"window-id" != null or opts.demo or opts.pipeline != null or
+        opts.bundle != null or opts.@"managed-bundle" != null or opts.common != null or opts.@"all-displays" or
+        opts.@"audio-recipe" != null or opts.@"audio-recipe-strength" != null or opts.@"frame-rate" != null or
+        opts.resolution != null or opts.@"render-scale" != null or opts.opacity != null or opts.brightness != null or
+        opts.@"audio-reactive" or opts.@"beat-clock" != null or opts.@"no-audio" or opts.screensaver or
+        opts.@"dismiss-on-input" or opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or
+        opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-time-reactive" or
+        opts.@"audio-time-strength" != null or opts.@"audio-visual-reactive" or opts.@"audio-visual-strength" != null or
+        opts.@"audio-visual-style" != null or opts.@"audio-debug" or opts.@"audio-overlay";
+    if (has_other_options) {
+        return .{ .conflict = switch (mode) {
+            .effects => "--list-effects cannot be combined with other options or shader inputs",
+            .recipes => "--list-recipes cannot be combined with other options or shader inputs",
+            .styles => "--list-styles cannot be combined with other options or shader inputs",
+        } };
+    }
+    return .{ .mode = mode };
+}
+
 fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_overrides: bool) !?render_frames.Options {
-    if (opts.@"list-effects" and
+    if ((opts.@"list-effects" or opts.@"list-recipes" or opts.@"list-styles") and
         (opts.@"render-frames" != null or opts.@"audio-wav" != null or opts.duration != null or opts.@"raw-rgba"))
         return error.ListEffectsWithOfflineFlags;
     const dimensions = opts.@"render-frames" orelse {
@@ -1483,13 +1544,49 @@ fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_o
     };
 }
 
-test "list-effects is exclusive with all offline export flags" {
+test "list-effects, list-recipes, and list-styles reject conflicts and name the actual flag" {
+    try std.testing.expectEqual(ListResolution{ .mode = .effects }, resolveListMode(.{ .@"list-effects" = true }, &.{}, false, false, false));
+    try std.testing.expectEqual(ListResolution{ .mode = .recipes }, resolveListMode(.{ .@"list-recipes" = true }, &.{}, false, false, false));
+    try std.testing.expectEqual(ListResolution{ .mode = .styles }, resolveListMode(.{ .@"list-styles" = true }, &.{}, false, false, false));
+    try std.testing.expectEqual(ListResolution.none, resolveListMode(.{}, &.{}, false, false, false));
+
+    const conflict_cases = [_]struct {
+        opts: Options,
+        pos: []const []const u8 = &.{},
+        needles: []const []const u8,
+    }{
+        .{ .opts = .{ .@"list-recipes" = true, .@"list-styles" = true }, .needles = &.{ "--list-recipes", "--list-styles" } },
+        .{ .opts = .{ .@"list-styles" = true, .@"list-effects" = true }, .needles = &.{ "--list-effects", "--list-styles" } },
+        .{ .opts = .{ .@"list-effects" = true, .@"list-recipes" = true }, .needles = &.{ "--list-effects", "--list-recipes" } },
+        .{ .opts = .{ .@"list-effects" = true, .@"list-recipes" = true, .@"list-styles" = true }, .needles = &.{ "--list-effects", "--list-recipes", "--list-styles" } },
+        .{ .opts = .{ .@"list-recipes" = true, .demo = true }, .needles = &.{"--list-recipes"} },
+        .{ .opts = .{ .@"list-styles" = true, .@"raw-rgba" = true }, .needles = &.{ "--list-styles", "--raw-rgba" } },
+        .{ .opts = .{ .@"list-recipes" = true, .@"render-frames" = "16x16", .duration = 1 }, .needles = &.{ "--list-recipes", "--render-frames" } },
+        .{ .opts = .{ .@"list-effects" = true, .@"audio-wav" = "missing.wav" }, .needles = &.{ "--list-effects", "--audio-wav" } },
+        .{ .opts = .{ .@"list-recipes" = true }, .pos = &.{"shader.glsl"}, .needles = &.{"--list-recipes"} },
+        .{ .opts = .{ .@"list-styles" = true, .@"audio-reactive" = true }, .needles = &.{"--list-styles"} },
+    };
+    for (conflict_cases) |case| {
+        const res = resolveListMode(case.opts, case.pos, false, false, false);
+        try std.testing.expect(res == .conflict);
+        for (case.needles) |needle| {
+            try std.testing.expect(std.mem.indexOf(u8, res.conflict, needle) != null);
+        }
+    }
+    try std.testing.expect(resolveListMode(.{ .@"list-recipes" = true }, &.{}, true, false, false) == .conflict);
+    try std.testing.expect(resolveListMode(.{ .@"list-styles" = true }, &.{}, false, true, false) == .conflict);
+    try std.testing.expect(resolveListMode(.{ .@"list-effects" = true }, &.{}, false, false, true) == .conflict);
+
     try std.testing.expect((try resolveFrameOptions(.{ .@"list-effects" = true }, false, false, false)) == null);
+    try std.testing.expect((try resolveFrameOptions(.{ .@"list-recipes" = true }, false, false, false)) == null);
+    try std.testing.expect((try resolveFrameOptions(.{ .@"list-styles" = true }, false, false, false)) == null);
     for ([_]Options{
         .{ .@"list-effects" = true, .@"render-frames" = "16x16", .duration = 1 },
         .{ .@"list-effects" = true, .@"audio-wav" = "missing.wav" },
         .{ .@"list-effects" = true, .duration = 1 },
         .{ .@"list-effects" = true, .@"raw-rgba" = true },
+        .{ .@"list-recipes" = true, .@"render-frames" = "16x16", .duration = 1 },
+        .{ .@"list-styles" = true, .@"raw-rgba" = true },
     }) |opts| try std.testing.expectError(error.ListEffectsWithOfflineFlags, resolveFrameOptions(opts, false, false, false));
 }
 
@@ -2167,6 +2264,7 @@ pub fn printUsage() !void {
         \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
         \\                     prism-bloom, bass-ripple, kaleido-pulse, film-grain, radial-blur
         \\                     vignette-pulse, scanline-sync, chroma-split, zoom-twist
+        \\                     velvet-pulse, horizon-sway
         \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
         \\  --audio-visual-style <s> Requires --audio-visual-reactive (default: blend)
     ++ "\n                     " ++ VisualStyle.names ++ "\n" ++
@@ -2177,9 +2275,96 @@ pub fn printUsage() !void {
         \\  --duration SECONDS  Override WAV duration; required for silent export
         \\  --raw-rgba          Omit the frame stream's header (e.g. for ffmpeg)
         \\  --list-effects     List built-in postprocess effects and exit
+        \\  --list-recipes     List beat recipes as tab-separated id, name, description and exit
+        \\  --list-styles      List visual styles as tab-separated id, name, description and exit
         \\  --help             Show this help message
         \\
     );
+}
+
+pub fn writeRecipes(writer: anytype) !void {
+    for (RenderParams.recipes, 0..) |maybe_effect, id| {
+        const name = if (maybe_effect) |effect| effect.recipeId() else "shader-only";
+        const desc = if (maybe_effect) |effect| effect.summary() else "no beat post-process filter; render base shader only";
+        try writer.print("{d}\t{s}\t{s}\n", .{ id, name, desc });
+    }
+}
+
+pub fn writeStyles(writer: anytype) !void {
+    for (RenderParams.styles, 0..) |style, id| {
+        try writer.print("{d}\t{s}\t{s}\n", .{ id, @tagName(style), style.description() });
+    }
+}
+
+pub fn printRecipes() !void {
+    var writer_buf: [512]u8 = undefined;
+    var stdout = std.fs.File.stdout().writer(&writer_buf);
+    try writeRecipes(&stdout.interface);
+    try stdout.interface.flush();
+}
+
+pub fn printStyles() !void {
+    var writer_buf: [512]u8 = undefined;
+    var stdout = std.fs.File.stdout().writer(&writer_buf);
+    try writeStyles(&stdout.interface);
+    try stdout.interface.flush();
+}
+
+test "list-recipes and list-styles emit sorted tab-separated id, name, and description lines" {
+    var recipe_buf: std.ArrayList(u8) = .empty;
+    defer recipe_buf.deinit(std.testing.allocator);
+    try writeRecipes(recipe_buf.writer(std.testing.allocator));
+    var recipe_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, recipe_buf.items, "\n"), '\n');
+    var expected_recipe_id: usize = 0;
+    while (recipe_lines.next()) |line| : (expected_recipe_id += 1) {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const id_str = cols.next() orelse return error.TestUnexpectedResult;
+        const name = cols.next() orelse return error.TestUnexpectedResult;
+        const desc = cols.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?[]const u8, null), cols.next());
+        try std.testing.expectEqual(expected_recipe_id, try std.fmt.parseInt(usize, id_str, 10));
+        try std.testing.expect(desc.len > 0);
+        if (RenderParams.recipes[expected_recipe_id]) |effect| {
+            try std.testing.expectEqualStrings(effect.recipeId(), name);
+        } else {
+            try std.testing.expectEqualStrings("shader-only", name);
+        }
+    }
+    try std.testing.expectEqual(RenderParams.recipes.len, expected_recipe_id);
+    try std.testing.expectEqual(@as(usize, 17), expected_recipe_id);
+    try std.testing.expect(std.mem.indexOf(u8, recipe_buf.items, "15\tvelvet-pulse\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recipe_buf.items, "16\thorizon-sway\t") != null);
+
+    var style_buf: std.ArrayList(u8) = .empty;
+    defer style_buf.deinit(std.testing.allocator);
+    try writeStyles(style_buf.writer(std.testing.allocator));
+    var style_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, style_buf.items, "\n"), '\n');
+    var expected_style_id: usize = 0;
+    while (style_lines.next()) |line| : (expected_style_id += 1) {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const id_str = cols.next() orelse return error.TestUnexpectedResult;
+        const name = cols.next() orelse return error.TestUnexpectedResult;
+        const desc = cols.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?[]const u8, null), cols.next());
+        try std.testing.expectEqual(expected_style_id, try std.fmt.parseInt(usize, id_str, 10));
+        try std.testing.expectEqualStrings(@tagName(RenderParams.styles[expected_style_id]), name);
+        try std.testing.expect(desc.len > 0);
+    }
+    try std.testing.expectEqual(RenderParams.styles.len, expected_style_id);
+    try std.testing.expectEqual(@as(usize, 9), expected_style_id);
+
+    // Verify CLI flag parsing sets the boolean flags cleanly without positionals.
+    for ([_]struct { flag: [:0]const u8, recipes: bool, styles: bool }{
+        .{ .flag = "--list-recipes", .recipes = true, .styles = false },
+        .{ .flag = "--list-styles", .recipes = false, .styles = true },
+    }) |case| {
+        var iter = CliIterator([:0]const u8){ .remaining = &.{case.flag} };
+        const parsed = try zig_args.parse(Options, &iter, std.testing.allocator, .silent);
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.recipes, parsed.options.@"list-recipes");
+        try std.testing.expectEqual(case.styles, parsed.options.@"list-styles");
+        try std.testing.expectEqual(@as(usize, 0), parsed.positionals.len);
+    }
 }
 
 pub fn printEffects() !void {
@@ -2780,6 +2965,30 @@ pub fn main() !u8 {
         return 1;
     }
     const is_managed = std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED") orelse "", "1");
+    if (options.options.help) {
+        if (resolveListMode(options.options, &.{}, false, false, false) != .none) {
+            const flag = if (options.options.@"list-effects") "--list-effects" else if (options.options.@"list-recipes") "--list-recipes" else "--list-styles";
+            std.log.err("{s} cannot be combined with --help", .{flag});
+            return 1;
+        }
+        try printUsage();
+        return 0;
+    }
+    switch (resolveListMode(options.options, options.positionals, global_output_configs.items.len != 0, render_overrides.items.len != 0, channels.hasAny(cli_channels))) {
+        .none => {},
+        .conflict => |msg| {
+            std.log.err("{s}", .{msg});
+            return 1;
+        },
+        .mode => |mode| {
+            switch (mode) {
+                .effects => try printEffects(),
+                .recipes => try printRecipes(),
+                .styles => try printStyles(),
+            }
+            return 0;
+        },
+    }
     const frame_options = resolveFrameOptions(options.options, is_managed, global_output_configs.items.len != 0, render_overrides.items.len != 0) catch |err| {
         std.log.err("{s}", .{switch (err) {
             error.ListEffectsWithOfflineFlags => "--list-effects cannot be combined with --render-frames, --audio-wav, --duration or --raw-rgba",
@@ -2792,14 +3001,6 @@ pub fn main() !u8 {
         }});
         return 1;
     };
-    if (options.options.help) {
-        try printUsage();
-        return 0;
-    }
-    if (options.options.@"list-effects") {
-        try printEffects();
-        return 0;
-    }
     const private_path = options.options.@"managed-bundle";
     const bundle_path = options.options.bundle orelse private_path;
     const input: RenderInput = if (bundle_path) |path| blk: {
@@ -3168,8 +3369,14 @@ pub fn main() !u8 {
         audio.capture;
     const capture_mode = if (pipeline_file_config) |config| config.audio_capture_mode else audio.mode;
     group.slots = cli_channels;
-    var reader = managed.Reader.negotiate(version, group.params_enabled, is_managed and
-        std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED_METER") orelse "", "1"), capture_enabled, capture_mode);
+    var reader = managed.Reader.negotiate(
+        version,
+        group.params_enabled,
+        is_managed and std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED_METER") orelse "", "1"),
+        is_managed and std.mem.eql(u8, std.posix.getenv("PAPERTOY_MANAGED_BEAT_CLOCK") orelse "", "1"),
+        capture_enabled,
+        capture_mode,
+    );
     defer reader.reset(allocator);
     var meter: managed.Meter = .{};
     // Let the render loop unwind and reap recorder children even when only
@@ -3386,13 +3593,13 @@ pub fn main() !u8 {
         if (is_managed) {
             if (!group.ready and WaylandTargets.allStarted(&group, named, &registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, named, &registry_listener, papers.items)) return managed.lostOutput(version);
-                try managed.reply(version, 0, reader.readyStatus());
+                try reader.sendReady();
                 group.ready = true;
                 group.targets.clearRetainingCapacity();
             }
             const accept = !group.ready or group.trial != null or WaylandTargets.allStarted(&group, named, &registry_listener, papers.items);
             const fence = WaylandFence{ .display = display, .group = &group, .named = named, .registry = &registry_listener, .papers = papers.items };
-            if (try waitForEvents(display, timeout, accept)) switch (try group.readControl(&reader, &meter, version, papers.items, &audio_analyzer, accept, fence)) {
+            if (try waitForEvents(display, timeout, accept)) switch (try group.readControl(&reader, &meter, version, papers.items, &audio_analyzer, clock, accept, fence)) {
                 .eof => return 0,
                 .lost => return managed.lostOutput(version),
                 .keep => {},

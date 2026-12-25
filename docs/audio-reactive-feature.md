@@ -144,9 +144,9 @@ It rejects target pins, overlays and debug output. To select `blend`, `pulse`,
 brightens the center. These styles take their highlights from the shader's colors.
 Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
-The fourteen recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
+The sixteen recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
 `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, `radial-blur`,
-`vignette-pulse`, `scanline-sync`, `chroma-split`, and `zoom-twist`.
+`vignette-pulse`, `scanline-sync`, `chroma-split`, `zoom-twist`, `velvet-pulse`, and `horizon-sway`.
 They require `--audio-reactive` without `--no-audio` (or `--beat-clock`).
 For pipelines, set strengths in the pipeline file.
 
@@ -177,6 +177,8 @@ set is:
 - `scanline_sync`: subtle CRT phosphor scanline shimmer synced to beat and energy
 - `chroma_split`: radial and horizontal RGB micro-dispersion on kick impacts (zero shift at rest)
 - `zoom_twist`: gentle micro-rotation and zoom sway on beat impacts with smooth edge clamping
+- `velvet_pulse`: deep sub-bass breathing radial vignette with highlight-safe palette bloom
+- `horizon_sway`: gentle beat-locked horizon parallax micro-drift with subtle edge refraction halo
 
 Custom postprocess passes use `kind = postprocess` with `path = "file.glsl"`.
 They receive the previous pass as `uInputTexture`, normalized `vUv`

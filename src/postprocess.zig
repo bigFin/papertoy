@@ -541,10 +541,84 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    return gradeWithCoverage(source, color);
     \\}
     \\
+    \\vec4 applyVelvetPulse(vec2 uv) {
+    \\    const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+    \\    float subBass = clamp(uAudioBands.y, 0.0, 1.0);
+    \\    float beat = clamp(uAudioState.x, 0.0, 1.0);
+    \\    float impact = clamp(uAudioVisualizer.x, 0.0, 1.0);
+    \\    float energy = clamp(uAudioVisualizer.y, 0.0, 1.0);
+    \\    float breath = clamp((0.62 * subBass + 0.42 * impact + 0.28 * beat + 0.34 * energy) * uStrength, 0.0, 1.0);
+    \\    if (breath <= 0.0) return sampleInput(uv);
+    \\    vec4 source = sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    float radius = length((uv - 0.5) * aspect);
+    \\    float vigStart = mix(0.46, 0.26, breath);
+    \\    float vigEnd = mix(0.95, 0.74, breath);
+    \\    float vigMask = smoothstep(vigStart, vigEnd, radius);
+    \\    float velvetShade = 1.0 - vigMask * (0.44 * breath);
+    \\    vec2 span = (0.008 + 0.010 * breath) / aspect;
+    \\    float luma = dot(source.rgb, lumaWeights);
+    \\    float bloomLuma = 0.28 * luma + 0.18 * (
+    \\        dot(sampleInput(uv + vec2(span.x, 0.0)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv - vec2(span.x, 0.0)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv + vec2(0.0, span.y)).rgb, lumaWeights) +
+    \\        dot(sampleInput(uv - vec2(0.0, span.y)).rgb, lumaWeights)
+    \\    );
+    \\    float peak = max(source.r, max(source.g, source.b));
+    \\    float headroom = (1.0 - smoothstep(0.55, 0.98, peak)) * (0.35 + 0.65 * smoothstep(0.05, 0.55, bloomLuma));
+    \\    float coreWarmth = 1.0 - 0.45 * vigMask;
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    vec3 velvetTint = mix(accent, rotateHue(accent, 0.10 * breath), 0.35);
+    \\    vec3 shaded = source.rgb * velvetShade;
+    \\    float shadedLuma = dot(shaded, lumaWeights);
+    \\    shaded = mix(vec3(shadedLuma), shaded, 1.0 + 0.12 * breath);
+    \\    vec3 bloom = velvetTint * (bloomLuma * headroom * coreWarmth * (0.28 * breath));
+    \\    return gradeWithCoverage(source, shaded + bloom);
+    \\}
+    \\
+    \\vec4 applyHorizonSway(vec2 uv) {
+    \\    const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+    \\    float mid = clamp(uAudioBands.z, 0.0, 1.0);
+    \\    float beat = clamp(uAudioState.x, 0.0, 1.0);
+    \\    float impact = clamp(uAudioVisualizer.x, 0.0, 1.0);
+    \\    float drive = clamp(uAudioVisualizer.z, 0.0, 1.0);
+    \\    float energy = clamp(uAudioVisualizer.y, 0.0, 1.0);
+    \\    float sway = clamp((0.50 * mid + 0.48 * impact + 0.36 * beat + 0.30 * drive + 0.22 * energy) * uStrength, 0.0, 1.0);
+    \\    if (sway <= 0.0) return sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 centered = uv - 0.5;
+    \\    vec2 edgeDist = min(uv, 1.0 - uv);
+    \\    float edgeEase = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
+    \\    float horizonFactor = 0.45 + 0.55 * cos(centered.y * 3.14159265);
+    \\    float swayPhase = sin(uTime * 1.45 + centered.y * 2.4);
+    \\    float driftX = swayPhase * (0.016 * sway * horizonFactor * edgeEase);
+    \\    float driftY = cos(uTime * 0.95) * (0.005 * sway * (0.4 + 0.6 * abs(centered.y * 2.0)) * edgeEase);
+    \\    vec2 driftedUv = clamp(uv + vec2(driftX, driftY) / aspect, vec2(0.0), vec2(1.0));
+    \\    float refractMag = (0.006 + 0.008 * sway) * (0.55 + 0.45 * abs(centered.y * 2.0));
+    \\    vec2 refractStep = vec2(refractMag, 0.0) / aspect;
+    \\    vec4 centerTap = sampleInput(driftedUv);
+    \\    vec4 leftTap = sampleInput(driftedUv - refractStep);
+    \\    vec4 rightTap = sampleInput(driftedUv + refractStep);
+    \\    float lumaCenter = dot(centerTap.rgb, lumaWeights);
+    \\    float edgeLeft = max(dot(leftTap.rgb, lumaWeights) - lumaCenter, 0.0);
+    \\    float edgeRight = max(dot(rightTap.rgb, lumaWeights) - lumaCenter, 0.0);
+    \\    float horizonHalo = smoothstep(0.18, 0.82, abs(centered.y * 2.0));
+    \\    vec3 accent = themeAccent(centerTap.rgb);
+    \\    float spread = 0.14 * sway;
+    \\    vec3 refrLeft = rotateHue(accent, -spread);
+    \\    vec3 refrRight = rotateHue(accent, spread);
+    \\    vec4 blended = mix(centerTap, 0.5 * (leftTap + rightTap), 0.22 * sway);
+    \\    float luma = dot(blended.rgb, lumaWeights);
+    \\    vec3 color = mix(vec3(luma), blended.rgb, 1.0 + 0.10 * sway);
+    \\    color += (refrLeft * edgeLeft + refrRight * edgeRight) * (0.42 * sway);
+    \\    color += accent * (0.055 * sway * (0.35 + 0.65 * horizonHalo));
+    \\    return gradeWithCoverage(blended, color);
+    \\}
+    \\
     \\void main() {
     \\    // Share the frame taps before dispatch. Otherwise Mesa inlines and
     \\    // compiles the same texture-sampling loop separately for every recipe.
-    \\    if (uEffect >= 0 && uEffect <= 13 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
+    \\    if (uEffect >= 0 && uEffect <= 15 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
     \\        && (uEffect < 5 || uStrength > 0.0)) {
     \\        framePalette = sampleThemePalette();
     \\    }
@@ -577,6 +651,10 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\        result = applyChromaSplit(vUv);
     \\    } else if (uEffect == 13) {
     \\        result = applyZoomTwist(vUv);
+    \\    } else if (uEffect == 14) {
+    \\        result = applyVelvetPulse(vUv);
+    \\    } else if (uEffect == 15) {
+    \\        result = applyHorizonSway(vUv);
     \\    } else {
     \\        result = sampleInput(vUv);
     \\    }
@@ -767,7 +845,7 @@ pub const PostProcessPass = struct {
         var audio_uniforms = raw.withEffectStrength(self.strength);
         if (self.effect) |effect| switch (effect) {
             // These recipes apply uStrength to raw drivers in GLSL, once.
-            .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist => audio_uniforms = raw,
+            .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist, .velvet_pulse, .horizon_sway => audio_uniforms = raw,
             else => {
                 audio_uniforms.bands[1] *= self.strength;
                 audio_uniforms.state[0] *= self.strength;
@@ -903,6 +981,30 @@ fn evalChromaSplitTaps(frame_palette: TestVec3, max_chroma: f32, tap_out: TestVe
     return sat.add(fringe).add(accent.scale(0.065 * kick * (0.45 + 0.55 * edge))).clampNonNeg();
 }
 
+fn evalHorizonSwayTaps(frame_palette: TestVec3, max_chroma: f32, left_tap: TestVec3, center_tap: TestVec3, right_tap: TestVec3, horizon_abs: f32, strength: f32, s: AudioSnapshot) TestVec3 {
+    const sway = std.math.clamp((0.50 * s.mid + 0.48 * s.impact + 0.36 * s.beat + 0.30 * s.drive + 0.22 * s.energy) * strength, 0.0, 1.0);
+    if (sway <= 0.0) return center_tap;
+    const avg_side = TestVec3{
+        .r = 0.5 * (left_tap.r + right_tap.r),
+        .g = 0.5 * (left_tap.g + right_tap.g),
+        .b = 0.5 * (left_tap.b + right_tap.b),
+    };
+    const luma_center = center_tap.luma();
+    const edge_left = @max(left_tap.luma() - luma_center, 0.0);
+    const edge_right = @max(right_tap.luma() - luma_center, 0.0);
+    const horizon_halo = smoothstep(0.18, 0.82, horizon_abs);
+    const accent = evalThemeAccent(frame_palette, max_chroma, center_tap);
+    const spread = 0.14 * sway;
+    const refr_left = evalRotateHue(accent, -spread);
+    const refr_right = evalRotateHue(accent, spread);
+    const blended = TestVec3.mix(center_tap, avg_side, 0.22 * sway);
+    const l = blended.luma();
+    const luma_vec = TestVec3{ .r = l, .g = l, .b = l };
+    const sat = TestVec3.mix(luma_vec, blended, 1.0 + 0.10 * sway);
+    const fringe = refr_left.scale(edge_left).add(refr_right.scale(edge_right)).scale(0.42 * sway);
+    return sat.add(fringe).add(accent.scale(0.055 * sway * (0.35 + 0.65 * horizon_halo))).clampNonNeg();
+}
+
 fn evalNewRecipe(effect: PostProcessEffect, base: TestVec3, radius: f32, scan: f32, strength: f32, s: AudioSnapshot) TestVec3 {
     const accent = evalThemeAccent(base, base.chroma(), base);
     return switch (effect) {
@@ -940,27 +1042,49 @@ fn evalNewRecipe(effect: PostProcessEffect, base: TestVec3, radius: f32, scan: f
             };
             return contrast.add(accent.scale(0.055 * sway * (1.0 - smoothstep(0.10, 0.85, radius)))).clampNonNeg();
         },
+        .velvet_pulse => {
+            const breath = std.math.clamp((0.62 * s.bass + 0.42 * s.impact + 0.28 * s.beat + 0.34 * s.energy) * strength, 0.0, 1.0);
+            if (breath <= 0.0) return base;
+            const vig_start = 0.46 + (0.26 - 0.46) * breath;
+            const vig_end = 0.95 + (0.74 - 0.95) * breath;
+            const vig_mask = smoothstep(vig_start, vig_end, radius);
+            const velvet_shade = 1.0 - vig_mask * (0.44 * breath);
+            const bloom_luma = base.luma();
+            const peak_ch = @max(base.r, @max(base.g, base.b));
+            const headroom = (1.0 - smoothstep(0.55, 0.98, peak_ch)) * (0.35 + 0.65 * smoothstep(0.05, 0.55, bloom_luma));
+            const core_warmth = 1.0 - 0.45 * vig_mask;
+            const velvet_tint = TestVec3.mix(accent, evalRotateHue(accent, 0.10 * breath), 0.35);
+            const shaded_raw = base.scale(velvet_shade);
+            const sl = shaded_raw.luma();
+            const shaded = TestVec3.mix(.{ .r = sl, .g = sl, .b = sl }, shaded_raw, 1.0 + 0.12 * breath);
+            return shaded.add(velvet_tint.scale(bloom_luma * headroom * core_warmth * (0.28 * breath))).clampNonNeg();
+        },
+        .horizon_sway => evalHorizonSwayTaps(base, base.chroma(), base, base, base, radius, strength, s),
         else => unreachable,
     };
 }
 
 test "new beat recipes wire GLSL dispatch, preserve zero-strength and rest bypass, and satisfy theme harmony" {
-    // Verify built-in GLSL source dispatches all 4 new recipes (uEffect 10..13).
+    // Verify built-in GLSL source dispatches all 6 recent recipes (uEffect 10..15).
     for ([_][]const u8{
         "applyVignettePulse",
         "applyScanlineSync",
         "applyChromaSplit",
         "applyZoomTwist",
+        "applyVelvetPulse",
+        "applyHorizonSway",
         "uEffect == 10",
         "uEffect == 11",
         "uEffect == 12",
         "uEffect == 13",
-        "uEffect <= 13",
+        "uEffect == 14",
+        "uEffect == 15",
+        "uEffect <= 15",
     }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, POST_PROCESS_FRAGMENT_SOURCE, needle) != null);
     }
 
-    const new_recipes = [_]PostProcessEffect{ .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist };
+    const new_recipes = [_]PostProcessEffect{ .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist, .velvet_pulse, .horizon_sway };
     const gray = TestVec3{ .r = 0.35, .g = 0.35, .b = 0.35 };
     const everforest = TestVec3{ .r = 0.30, .g = 0.62, .b = 0.50 };
     const peak = AudioSnapshot{ .level = 0.9, .bass = 0.95, .mid = 0.6, .treble = 0.85, .beat = 1.0, .active = 1.0, .impact = 1.0, .energy = 0.9, .drive = 0.85, .brightness = 0.8 };
@@ -987,7 +1111,24 @@ test "new beat recipes wire GLSL dispatch, preserve zero-strength and rest bypas
         }
     }
 
-    // Textured grayscale taps through splitThemeChannels and chroma_split keep exact 0 chroma.
+    // Velvet pulse preserves bright highlights without washing them out.
+    const bright_white = TestVec3{ .r = 0.98, .g = 0.98, .b = 0.98 };
+    const velvet_hi = evalNewRecipe(.velvet_pulse, bright_white, 0.0, 0.0, 1.0, peak);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.98), velvet_hi.r, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), velvet_hi.chroma(), 1e-6);
+
+    // Clock-only mode (spectral bands zero, beat/impact/drive/energy active) drives both new recipes cleanly.
+    const clock_only = AudioSnapshot{ .beat = 1.0, .active = 1.0, .impact = 1.0, .energy = 0.8, .drive = 1.0 };
+    for ([_]PostProcessEffect{ .velvet_pulse, .horizon_sway }) |recipe| {
+        const out_sage = evalNewRecipe(recipe, everforest, 0.6, 0.5, 1.0, clock_only);
+        try std.testing.expect(!std.meta.eql(everforest, out_sage));
+        try std.testing.expect(out_sage.r <= out_sage.g);
+        const out_gray = evalNewRecipe(recipe, gray, 0.6, 0.5, 1.0, clock_only);
+        try std.testing.expect(!std.meta.eql(gray, out_gray));
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), out_gray.chroma(), 1e-6);
+    }
+
+    // Textured grayscale taps through splitThemeChannels, chroma_split, and horizon_sway keep exact 0 chroma.
     const textured_gray = evalSplitThemeChannels(
         .{ .r = 0.20, .g = 0.20, .b = 0.20 },
         .{ .r = 0.55, .g = 0.55, .b = 0.55 },
@@ -1007,6 +1148,18 @@ test "new beat recipes wire GLSL dispatch, preserve zero-strength and rest bypas
     );
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), gray_edge.chroma(), 1e-6);
 
+    const horizon_gray_edge = evalHorizonSwayTaps(
+        gray,
+        0.0,
+        .{ .r = 0.92, .g = 0.92, .b = 0.92 },
+        .{ .r = 0.08, .g = 0.08, .b = 0.08 },
+        .{ .r = 0.15, .g = 0.15, .b = 0.15 },
+        0.6,
+        1.0,
+        peak,
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), horizon_gray_edge.chroma(), 1e-6);
+
     // High-contrast Everforest edges (bright sage adjacent to dark sage/teal) must
     // stay strictly in-palette (zero positive R - G drift) across all tap orderings.
     const bright_sage = TestVec3{ .r = 0.52, .g = 0.82, .b = 0.65 };
@@ -1021,8 +1174,10 @@ test "new beat recipes wire GLSL dispatch, preserve zero-strength and rest bypas
     };
     for (edge_cases) |taps| {
         for ([_]f32{ 0.1, 0.5, 0.9 }) |radius| {
-            const out = evalChromaSplitTaps(everforest, everforest.chroma(), taps[0], taps[1], taps[2], radius, 1.0, peak);
-            try std.testing.expect(out.r - out.g <= 0.0);
+            const chroma_out = evalChromaSplitTaps(everforest, everforest.chroma(), taps[0], taps[1], taps[2], radius, 1.0, peak);
+            try std.testing.expect(chroma_out.r - chroma_out.g <= 0.0);
+            const horizon_out = evalHorizonSwayTaps(everforest, everforest.chroma(), taps[0], taps[1], taps[2], radius, 1.0, peak);
+            try std.testing.expect(horizon_out.r - horizon_out.g <= 0.0);
         }
     }
 }

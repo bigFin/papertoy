@@ -6,6 +6,7 @@ const managed = @import("managed.zig");
 const RenderParams = managed.RenderParams;
 const channels = @import("channels.zig");
 const bundle = @import("bundle.zig");
+const beat_clock = @import("beat_clock.zig");
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
 const Shader = @import("shader.zig").Shader;
 const PipelineRunner = @import("pipeline.zig").PipelineRunner;
@@ -204,7 +205,7 @@ pub const ManagedSet = struct {
         self.targets.clearRetainingCapacity();
     }
 
-    pub fn readControl(self: *ManagedSet, reader: *managed.Reader, meter: *managed.Meter, version: managed.Version, papers: anytype, analyzer: *AudioAnalyzer, accept: bool, fence: anytype) !enum { keep, eof, lost } {
+    pub fn readControl(self: *ManagedSet, reader: *managed.Reader, meter: *managed.Meter, version: managed.Version, papers: anytype, analyzer: *AudioAnalyzer, clock: ?*beat_clock.Receiver, accept: bool, fence: anytype) !enum { keep, eof, lost } {
         switch (try reader.read(self.allocator)) {
             .eof => return .eof,
             .partial => {},
@@ -212,6 +213,11 @@ pub const ManagedSet = struct {
                 defer reader.reset(self.allocator);
                 if (!self.ready or !accept) return error.ManagedOutputNotReady;
                 try meter.handle(version, req, analyzer);
+            },
+            .beat_clock => |req| {
+                defer reader.reset(self.allocator);
+                if (!self.ready or !accept) return error.ManagedOutputNotReady;
+                try managed.BeatClockReply.handle(version, req, clock);
             },
             .request => |req| {
                 defer reader.reset(self.allocator);

@@ -17,7 +17,8 @@ from bundle_fixture import encode, manifest
 
 RECIPES = ('soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
            'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur',
-           'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist')
+           'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist',
+           'velvet-pulse', 'horizon-sway')
 KICKS = (0.5, 1.0)
 W, H, FPS = 320, 180, 30
 STRIDE = W * H * 4
@@ -140,7 +141,7 @@ def check(renderer, vendor, root):
     film_args = ('--render-frames', '64x36', '--duration', '0.7', '--audio-wav', wav, '--audio-reactive',
                  '--audio-recipe', 'film-grain', shader)
     assert run(*film_args) == run(*film_args), 'film grain depends on wall-clock time'
-    for recipe in ('vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist'):
+    for recipe in ('vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist', 'velvet-pulse', 'horizon-sway'):
         r_args = ('--render-frames', '320x180', '--frame-rate', '30', '--audio-wav', wav,
                   '--audio-reactive', '--audio-recipe', recipe, shader)
         active = run(*r_args)[len(HEADER):]
@@ -244,7 +245,7 @@ def check(renderer, vendor, root):
         result = subprocess.run([renderer, *cmd], capture_output=True, timeout=5, env=env)
         assert result.returncode > 0 and not result.stdout and b'--list-effects cannot be combined' in result.stderr, (cmd, result)
     listing = run('--list-effects')
-    for recipe in (b'radial-blur', b'vignette-pulse', b'scanline-sync', b'chroma-split', b'zoom-twist'):
+    for recipe in (b'radial-blur', b'vignette-pulse', b'scanline-sync', b'chroma-split', b'zoom-twist', b'velvet-pulse', b'horizon-sway'):
         assert recipe in listing, recipe
     print('4 --list-effects/offline flag conflicts rejected with no stdout; standalone listing preserved')
     broken_shader = root / 'bad.glsl'

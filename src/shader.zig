@@ -79,6 +79,20 @@ pub const VisualStyle = enum(i32) {
     pub fn parse(name: []const u8) ?VisualStyle {
         return std.meta.stringToEnum(VisualStyle, name);
     }
+
+    pub fn description(self: VisualStyle) []const u8 {
+        return switch (self) {
+            .blend => "Balanced pulse, hue shift, and contrast blend",
+            .pulse => "Impact-driven radial zoom and contrast punch",
+            .drift => "Slow, flowing hue drift and smooth coordinate swirl",
+            .strobe => "High-contrast beat flash and sharp luminance strobe",
+            .heat => "Warm palette shift and energy-driven contrast lift",
+            .aurora => "Slow, lit curtains and undulating palette ribbons",
+            .liquid => "Fluid ripples with moving specular highlights",
+            .prism => "Crystalline radial shimmer and subtle hue facets",
+            .vortex => "Gentle rotational swirl with luminous center falloff",
+        };
+    }
 };
 
 const VERTEX_SHADER_SOURCE =

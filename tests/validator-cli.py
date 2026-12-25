@@ -17,19 +17,58 @@ env = dict(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
 good = (Path(__file__).with_name('fixtures') / 'Cyan field.glsl').read_bytes()
 effect_names = ('glow_grade', 'pulse_zoom', 'heat_shift', 'impact_flash', 'shock_ring',
                 'prism_bloom', 'bass_ripple', 'kaleido_pulse', 'film_grain', 'radial_blur',
-                'vignette_pulse', 'scanline_sync', 'chroma_split', 'zoom_twist')
+                'vignette_pulse', 'scanline_sync', 'chroma_split', 'zoom_twist',
+                'velvet_pulse', 'horizon_sway')
 recipe_ids = ('soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
               'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur',
-              'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist')
-for flag in ('--list-effects', '--help'):
+              'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist',
+              'velvet-pulse', 'horizon-sway')
+for flag in ('--list-effects', '--list-recipes', '--list-styles', '--help'):
     result = subprocess.run([a.renderer.resolve(), flag], capture_output=True, env=env, timeout=8)
     text = (result.stdout + result.stderr).decode()
-    assert result.returncode == 0 and all(recipe in text for recipe in recipe_ids), (flag, text)
-    if flag == '--list-effects':
-        assert all(name in text for name in effect_names), (flag, text)
+    assert result.returncode == 0, (flag, text)
+    if flag == '--list-styles':
+        lines = [line.split('\t') for line in result.stdout.decode().splitlines()]
+        assert len(lines) == 9 and [cols[0] for cols in lines] == [str(i) for i in range(9)], lines
+        assert [cols[1] for cols in lines] == ['blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid', 'prism', 'vortex']
+        assert all(len(cols) == 3 and cols[2] for cols in lines)
+    elif flag == '--list-recipes':
+        lines = [line.split('\t') for line in result.stdout.decode().splitlines()]
+        assert len(lines) == 17 and [cols[0] for cols in lines] == [str(i) for i in range(17)], lines
+        assert [cols[1] for cols in lines] == ['shader-only', *recipe_ids]
+        assert all(len(cols) == 3 and cols[2] for cols in lines)
     else:
-        assert 'blend, pulse, drift, strobe, heat, aurora, liquid, prism, vortex' in text, (flag, text)
-print('help and effect listing cover fourteen recipes and nine visual styles')
+        assert all(recipe in text for recipe in recipe_ids), (flag, text)
+        if flag == '--list-effects':
+            assert all(name in text for name in effect_names), (flag, text)
+        else:
+            assert 'blend, pulse, drift, strobe, heat, aurora, liquid, prism, vortex' in text, (flag, text)
+shader_path = str(Path(__file__).with_name('fixtures') / 'Cyan field.glsl')
+list_conflicts = [
+    (['--list-recipes', '--list-styles'], ('--list-recipes', '--list-styles')),
+    (['--list-styles', '--list-effects'], ('--list-effects', '--list-styles')),
+    (['--list-effects', '--list-recipes'], ('--list-effects', '--list-recipes')),
+    (['--list-effects', '--list-recipes', '--list-styles'], ('--list-effects', '--list-recipes', '--list-styles')),
+    (['--list-recipes', '--demo'], ('--list-recipes',)),
+    (['--list-styles', '--demo'], ('--list-styles',)),
+    (['--list-effects', '--demo'], ('--list-effects',)),
+    (['--list-recipes', '--raw-rgba'], ('--list-recipes', '--raw-rgba')),
+    (['--list-styles', '--raw-rgba'], ('--list-styles', '--raw-rgba')),
+    (['--list-recipes', '--render-frames', '16x16', '--duration', '1'], ('--list-recipes', '--render-frames')),
+    (['--list-styles', '--render-frames', '16x16', '--duration', '1'], ('--list-styles', '--render-frames')),
+    (['--list-recipes', shader_path], ('--list-recipes',)),
+    (['--list-styles', shader_path], ('--list-styles',)),
+    (['--list-effects', shader_path], ('--list-effects',)),
+    (['--list-recipes', '--beat-clock'], ('--list-recipes',)),
+    (['--list-styles', '--audio-reactive'], ('--list-styles',)),
+    (['--list-recipes', '--help'], ('--list-recipes', '--help')),
+]
+for conflict_args, expected_tokens in list_conflicts:
+    r = subprocess.run([a.renderer.resolve(), *conflict_args], capture_output=True, env=env, timeout=8)
+    err = r.stderr.decode()
+    assert r.returncode != 0 and not r.stdout, (conflict_args, r.returncode, r.stdout, err)
+    assert all(tok in err for tok in expected_tokens), (conflict_args, expected_tokens, err)
+print(f'help and self-discovery listings cover sixteen recipes and nine visual styles; rejected {len(list_conflicts)} listing conflicts')
 limit = 1024 * 1024
 line_and_texture = b'''#if __LINE__ != 49
 #error first user line must be 49
@@ -200,7 +239,7 @@ tex = frames(texture_shader, *beat, '--preview-test-beat-channel0', mode='--prev
 assert tex[0][1][:3] == bytes((255, 255, 0)) and all(frame[2] > 0 for _, frame in tex[1:])
 assert tex[1][1] != tex[2][1]
 assert frames(good, '--preview-test-beat', '013200000064008700640000', count=1)[0][1][:4] == bytes((0, 128, 128, 255))
-for recipe in range(1, 15):
+for recipe in range(1, 17):
     record = params[:8] + f'{recipe:02x}' + params[10:]
     samples = frames(b'void mainImage(out vec4 c,in vec2 p){c=vec4(.6,.5,.4,1);}',
                      '--preview-test-beat', record, '--preview-meter', count=6)
@@ -211,13 +250,13 @@ if a.audio_shader:
     assert all(sum(abs(x-y) > 3 for x, y in zip(left[1], right[1])) > 1000
                for left, right in zip(live, live[1:]))
     print('changing audio frames:', a.audio_shader)
-print('meter matches all eight uniforms; live texture, gain and fourteen recipes passed')
+print('meter matches all eight uniforms; live texture, gain and sixteen recipes passed')
 
 bad = [[mode, *flag] for mode in ['--validate-glsl', '--preview-glsl', '--export-still', '--screensaver', '--demo']
        for flag in [beat[:2], ['--preview-test-beat-channel0'], ['--preview-meter']]]
 bad += [['--preview-live-glsl', '--preview-test-beat', text]
         for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1',
-                     params[:6] + '09' + params[8:], params[:8] + '0f' + params[10:]]]
+                     params[:6] + '09' + params[8:], params[:8] + '11' + params[10:]]]
 bad += [['--preview-live-glsl', '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--bundle', *beat, '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--preview-meter', '--preview-meter']]

@@ -143,11 +143,13 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--render-scale <factor>`: Multiply each native pixel dimension by `0.25` to `1.0` (default `1.0`). Below `1.0`, dimensions round down to even pixels (minimum 2, except a 1-pixel axis stays 1). Wayland uses `wp_viewporter` to fill the output; X11 blits from the scaled framebuffer into the full window. `iResolution` reports the render size. Choose either resolution or render scale globally and at most one per output. Either per-output setting replaces the global size setting.
   Before rounding down, Papertoy advances the product to the next larger IEEE 754 `f64` value. This keeps `1440 × 0.7` at 1008 pixels and `1600 × 0.58` at 928, but also rounds `1920 × 0.49999999999999994` to 960 rather than 958.
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
+- `--list-recipes`: Print all beat recipes as sorted `id<TAB>name<TAB>description` lines (from `0` for `shader-only` through `16`) and exit without initializing Wayland, X11, EGL, or PipeWire.
+- `--list-styles`: Print all visual styles as sorted `id<TAB>name<TAB>description` lines (`0` through `8`) and exit without initializing Wayland, X11, EGL, or PipeWire.
 - `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
 - `--beat-clock [PORT]`: Sync shader beats to a local transport without opening audio capture. Add `--audio-reactive` for live bands and FFT alongside the transport pulses.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
-- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose from 14 theme-harmonious recipes: `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, `radial-blur`, `vignette-pulse`, `scanline-sync`, `chroma-split`, or `zoom-twist`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value (strength `0` performs an exact direct bypass).
+- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose from 16 theme-harmonious recipes: `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, `radial-blur`, `vignette-pulse`, `scanline-sync`, `chroma-split`, `zoom-twist`, `velvet-pulse`, or `horizon-sway`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value (strength `0` performs an exact direct bypass).
 
 - `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, `liquid`, `prism`, or `vortex`. It requires `--audio-visual-reactive`; with `--no-audio`, it also requires `--beat-clock`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
@@ -227,6 +229,21 @@ data and uses the clock for beat/impact and an added downbeat pulse. After two
 seconds without a valid packet, clock values fade over 250 ms to silence or,
 in hybrid mode, back to live audio. A stopped transport silences the clock
 pulses immediately.
+
+In managed mode, a companion can opt into pull-based beat-clock status
+telemetry by setting `PAPERTOY_MANAGED_BEAT_CLOCK=1`. PaperToy then sends a
+capability READY header (`0x8a`) with a 4-byte little-endian capability bitmask
+(bit 0 for params, bit 1 for desktop meter, bit 2 for beat-clock status) while
+keeping older clients without that opt-in on the original empty-body READY
+handshake (`0x80`, `0x84`, or `0x86`). Sending opcode `0x09` with a nonzero ID
+and empty body returns opcode `0x8b` carrying 17 little-endian bytes: `flags`
+(`u8`: bit 0 enabled, bit 1 locked under the 2-second `CLOCK_BOOTTIME` timeout,
+bit 2 playing), `bpm_centi` (`u32`, BPM times 100 or 0 when unlocked), `bar`
+(`u32`, 1-based bar or 0), `beat` (`u32`, 1-based beat in bar or 0),
+`phase_milli` (`u16`, 0 to 999), and `port` (`u16`, bound loopback UDP port or
+0 when disabled). PaperToy reads this state directly from its existing beat
+clock receiver without opening another socket. See
+[docs/bundle-format.md](docs/bundle-format.md) for full wire details.
 
 ### Export video frames without a display server
 

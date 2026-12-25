@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import select
 import signal
+import socket
 import struct
 import subprocess as sp
 import tempfile
@@ -31,12 +32,14 @@ def wire(version, op, seq, data=b''):
 
 @contextlib.contextmanager
 def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None,
-          resolution='160x90', reply_timeout=4):
+          resolution='160x90', reply_timeout=4, beat_clock=False, ready_caps=None):
     env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
     if params:
         env['PAPERTOY_MANAGED_PARAMS'] = '1'
     if meter:
         env['PAPERTOY_MANAGED_METER'] = '1'
+    if beat_clock:
+        env['PAPERTOY_MANAGED_BEAT_CLOCK'] = '1'
     if d.args.isolate_app_path:
         env['PATH'] = str(d.cwd)
     log_path = d.logs / (label + '.log')
@@ -46,11 +49,20 @@ def child(d, label, version, path, flags, params, meter, ready, error=None, on_e
             cwd=d.cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, start_new_session=True) as proc:
         fd = proc.stdout.fileno()
 
+        def expected_size(status):
+            if status == 0x88:
+                return 8
+            if status == 0x8a:
+                return 4
+            if status == 0x8b:
+                return 17
+            return 0
+
         def read(seq, *statuses):
             header = f.read_exact(fd, f.HEADER.size, f'{label} {seq}', timeout=reply_timeout)
             magic, ver, status, got_seq, size = f.HEADER.unpack(header)
             f.require((magic, ver, got_seq) == (b'PT', version, seq) and status in statuses
-                      and size == (8 if status == 0x88 else 0), f'{label}: unexpected {header.hex()}')
+                      and size == expected_size(status), f'{label}: unexpected {header.hex()}')
             payload = f.read_exact(fd, size, f'{label} payload')
             f.receipt(d, label, version=version, status=hex(status), seq=seq, payload=payload.hex())
             return payload
@@ -63,7 +75,11 @@ def child(d, label, version, path, flags, params, meter, ready, error=None, on_e
         try:
             # Software EGL startup can take longer than a control round trip.
             f.require(select.select([fd], [], [], 12)[0], f'{label}: timed out waiting for READY')
-            read(0, ready)
+            ready_payload = read(0, ready)
+            if ready == 0x8a:
+                f.require(ready_caps is not None, f'{label}: ready_caps expected for 0x8a READY')
+                got_caps = struct.unpack('<I', ready_payload)[0]
+                f.require(got_caps == ready_caps, f'{label}: expected caps {ready_caps:#x}, got {got_caps:#x}')
             yield proc, read, send
             proc.stdin.close()
             status = proc.wait(timeout=4)
@@ -99,7 +115,7 @@ def new_render_params(d, version, path):
                resolution=resolution, reply_timeout=20) as (_, _, send):
         send(6, 1, 0x87)
         send(4, 1, 0x97, bytes.fromhex('016402090664008700640000'))  # style 9
-        send(5, 2, 0x97, bytes.fromhex('016402060f64008700640000') + candidate)  # recipe 15
+        send(5, 2, 0x97, bytes.fromhex('016402061164008700640000') + candidate)  # recipe 17
         prism = bytes.fromhex('013202050664008700640000')  # aurora, prism-bloom
         send(4, 3, 0x85, prism)
         f.pixels(d, name + '-prepared', f.TARGET, (255, 0, 255))
@@ -124,7 +140,7 @@ def new_render_params(d, version, path):
         f.pixels(d, name + '-vortex-style-swapped', f.TARGET, f.CYAN)
         send(2, 7, 0x82)
         f.pixels(d, name + '-vortex-style-final', f.TARGET, f.CYAN)
-        for seq, recipe_id in enumerate((11, 12, 13, 14), 8):
+        for seq, recipe_id in enumerate((11, 12, 13, 14, 15, 16), 8):
             send(4, seq, 0x85, bytes.fromhex(f'01640208{recipe_id:02x}64008700640000'))
             send(2, seq, 0x82)
             f.pixels(d, f'{name}-recipe-{recipe_id}', f.TARGET, f.CYAN)
@@ -262,6 +278,119 @@ def live(d, version, path, wav):
         shutdown_recorder = recorder_identity(d, proc.pid)
 
 
+def free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def unpack_clock_status(payload):
+    return struct.unpack('<BIIIHH', payload)
+
+
+def beat_clock_telemetry(d, version, path):
+    # Legacy peer without PAPERTOY_MANAGED_BEAT_CLOCK=1 stays on 0x86 and rejects 0x09.
+    with child(d, f'pt{version}-clock-unnegotiated', version, path, DESKTOP, True, True, 0x86,
+               error='InvalidControlOperation') as (proc, _, _):
+        proc.stdin.write(wire(version, 9, 1))
+        proc.stdin.flush()
+        f.require(proc.wait(timeout=4) != 0, f'pt{version}: unnegotiated 0x09 was not fatal')
+
+    # Negotiated capability bitmask matrix (0x8a READY_CAPS) and disabled clock query.
+    for label, flags, params, meter, caps in [
+            ('clock-only-caps', DESKTOP, False, False, 0x04),
+            ('clock-params-caps', DESKTOP, True, False, 0x05),
+            ('clock-silent-caps', ['--no-audio', *DESKTOP], True, True, 0x05),
+            ('clock-all-caps', DESKTOP, True, True, 0x07)]:
+        with child(d, f'pt{version}-{label}', version, path, flags, params, meter, 0x8a,
+                   beat_clock=True, ready_caps=caps) as (_, _, send):
+            status = unpack_clock_status(send(9, 1, 0x8b))
+            f.require(status == (0, 0, 0, 0, 0, 0), f'pt{version}-{label}: expected disabled status, got {status}')
+
+    # Malformed 0x09 queries terminate the control stream.
+    for label, seq, length, error in [
+            ('clock-invalid-id', 0, 0, 'InvalidTransactionId'),
+            ('clock-invalid-length', 1, 1, 'InvalidControlLength')]:
+        with child(d, f'pt{version}-{label}', version, path, DESKTOP, True, True, 0x8a,
+                   beat_clock=True, ready_caps=0x07, error=error) as (proc, _, _):
+            proc.stdin.write(f.HEADER.pack(b'PT', version, 9, seq, length))
+            proc.stdin.flush()
+            f.require(proc.wait(timeout=4) != 0, f'pt{version}-{label}: malformed 0x09 was not fatal')
+
+    # Live loopback PAPERBEAT/1 UDP lock, interleave with meter + pending trial
+    # (ROLLBACK and FINALIZE), 2-second expiry, and relock.
+    port = free_udp_port()
+    candidate = source(version, '0,1,1')
+    name = f'pt{version}-clock-live'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, \
+            child(d, name, version, path, [*DESKTOP, '--beat-clock', str(port)], True, True, 0x8a,
+                  beat_clock=True, ready_caps=0x07, reply_timeout=20) as (_, _, send):
+        # Unlocked before any datagrams arrive.
+        unlocked = unpack_clock_status(send(9, 10, 0x8b))
+        f.require(unlocked == (0x01, 0, 0, 0, 0, port), f'{name}: expected unlocked on {port}, got {unlocked}')
+
+        # Lock via loopback PAPERBEAT/1 UDP datagram.
+        udp.sendto(b'PAPERBEAT/1 124.50 64.00 4 1 0 test', ('127.0.0.1', port))
+        locked_state = None
+        seq = 11
+
+        def is_locked():
+            nonlocal locked_state, seq
+            seq += 1
+            st = unpack_clock_status(send(9, seq, 0x8b))
+            if st[0] == 0x07:
+                locked_state = st
+                return True
+            return False
+
+        f.until(f'{name}: beat clock lock', is_locked, timeout=4)
+        flags, bpm_centi, bar, beat, phase_milli, got_port = locked_state
+        f.require((flags, bpm_centi, got_port) == (0x07, 12450, port)
+                  and bar >= 17 and 1 <= beat <= 4 and 0 <= phase_milli <= 999,
+                  f'{name}: unexpected locked telemetry {locked_state}')
+
+        # Interleave 0x09 and meter commands with a pending trial -> ROLLBACK.
+        send(6, 1, 0x87)
+        send(1, 1, 0x81, candidate)
+        interleaved = unpack_clock_status(send(9, 1, 0x8b))  # Reuses trial seq 1 in separate namespace.
+        f.require(interleaved[0] == 0x07 and interleaved[1] == 12450 and interleaved[5] == port,
+                  f'{name}: unexpected telemetry during pending trial {interleaved}')
+        send(7, 1, 0x89)
+        send(3, 1, 0x83)
+        f.pixels(d, name + '-rollback', f.TARGET, (255, 0, 255))
+
+        # Refresh lock, interleave 0x09 during APPLY_WITH_PARAMS -> FINALIZE.
+        udp.sendto(b'PAPERBEAT/1 124.50 68.00 4 1 0 test', ('127.0.0.1', port))
+        send(5, 2, 0x81, FULL + candidate)
+        interleaved2 = unpack_clock_status(send(9, 2, 0x8b))
+        f.require(interleaved2[0] == 0x07 and interleaved2[1] == 12450 and interleaved2[5] == port,
+                  f'{name}: unexpected telemetry during apply_with_params {interleaved2}')
+        send(2, 2, 0x82)
+        f.pixels(d, name + '-finalize', f.TARGET, f.CYAN)
+
+        # Wait past the 2-second CLOCK_BOOTTIME expiry window -> unlocked.
+        time.sleep(2.15)
+        expired = unpack_clock_status(send(9, 30, 0x8b))
+        f.require(expired == (0x01, 0, 0, 0, 0, port), f'{name}: expected expired unlocked, got {expired}')
+
+        # Relock with a paused transport packet (playing=0 -> flags=0x03, exact position).
+        udp.sendto(b'PAPERBEAT/1 128.25 12.50 4 0 0 test', ('127.0.0.1', port))
+        relocked_state = None
+
+        def is_relocked():
+            nonlocal relocked_state, seq
+            seq += 1
+            st = unpack_clock_status(send(9, seq, 0x8b))
+            if st[0] == 0x03:
+                relocked_state = st
+                return True
+            return False
+
+        f.until(f'{name}: beat clock relock paused', is_relocked, timeout=4)
+        f.require(relocked_state == (0x03, 12825, 4, 1, 500, port),
+                  f'{name}: unexpected paused relock telemetry {relocked_state}')
+
+
 def run(d, stack):
     paths = {v: d.root / f'initial-pt{v}' for v in (1, 2)}
     for v, path in paths.items():
@@ -287,6 +416,7 @@ def run(d, stack):
                 proc.stdin.flush()
                 f.require(proc.wait(timeout=4) != 0, f'{label}: malformed meter request was not fatal')
         new_render_params(d, v, path)
+        beat_clock_telemetry(d, v, path)
 
     conf = d.config / 'pipewire/pipewire.conf.d/99-synthetic.conf'
     conf.parent.mkdir(parents=True)

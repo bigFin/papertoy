@@ -195,6 +195,69 @@ pub const Oscillator = struct {
         };
         return frame;
     }
+
+    pub fn telemetry(self: Oscillator, now_ns: u64, port: u16) Telemetry {
+        const anchor = self.anchor orelse return .{ .flags = Telemetry.flag_enabled, .port = port };
+        const age = now_ns -| anchor.rx_ns;
+        if (age >= stale_ns) return .{ .flags = Telemetry.flag_enabled, .port = port };
+        var flags: u8 = Telemetry.flag_enabled | Telemetry.flag_locked;
+        if (anchor.playing) flags |= Telemetry.flag_playing;
+        const bpm_centi: u32 = @intFromFloat(@round(anchor.bpm * 100.0));
+        const advance = anchor.advance(now_ns);
+        const pos = anchor.beat + advance;
+
+        // Derive bar, beat, and phase_milli (0..999) from ONE coherent
+        // millibeat quantization so bar/beat boundaries always roll over
+        // together without producing mismatched states like beat 4 phase 1000.
+        var bar_index: u64 = undefined;
+        var in_bar_milli: u64 = undefined;
+        const q_milli_f = anchor.quantum * 1000.0;
+        const q_milli_rounded = @round(q_milli_f);
+        const exact_milli_quantum = @abs(q_milli_f - q_milli_rounded) <= 1e-9;
+
+        if (std.math.isFinite(pos) and pos >= 0 and pos <= 1e12) {
+            const total_milli: u64 = @intFromFloat(@round(pos * 1000.0));
+            if (exact_milli_quantum) {
+                const q_milli: u64 = @max(@as(u64, 1000), @as(u64, @intFromFloat(q_milli_rounded)));
+                bar_index = total_milli / q_milli;
+                in_bar_milli = total_milli % q_milli;
+            } else {
+                const q_pos = @as(f64, @floatFromInt(total_milli)) / 1000.0;
+                bar_index = @intFromFloat(@floor(q_pos / anchor.quantum));
+                const rem_beats = @max(0.0, q_pos - @as(f64, @floatFromInt(bar_index)) * anchor.quantum);
+                in_bar_milli = @intFromFloat(@round(rem_beats * 1000.0));
+                const q_milli_ceil: u64 = @intFromFloat(@ceil(q_milli_f));
+                if (rem_beats >= anchor.quantum - 0.0005 or in_bar_milli >= q_milli_ceil) {
+                    bar_index += 1;
+                    in_bar_milli = 0;
+                }
+            }
+        } else {
+            // Overflow-safe path for arbitrarily large finite beat positions.
+            const raw_bar_phase = @mod(@mod(anchor.beat, anchor.quantum) + advance, anchor.quantum);
+            const q_milli_limit: u64 = @max(@as(u64, 1000), @as(u64, @intFromFloat(q_milli_rounded)));
+            in_bar_milli = @intFromFloat(@round(raw_bar_phase * 1000.0));
+            if (in_bar_milli >= q_milli_limit) in_bar_milli = 0;
+            const raw_bar = @floor(pos / anchor.quantum);
+            const max_bar_idx: f64 = @floatFromInt(std.math.maxInt(u32) - 1);
+            bar_index = if (std.math.isFinite(raw_bar) and raw_bar >= 0 and raw_bar <= max_bar_idx)
+                @intFromFloat(raw_bar)
+            else
+                std.math.maxInt(u32);
+        }
+
+        const bar: u32 = if (bar_index < std.math.maxInt(u32)) @as(u32, @intCast(bar_index)) + 1 else std.math.maxInt(u32);
+        const beat: u32 = @as(u32, @intCast(in_bar_milli / 1000)) + 1;
+        const phase_milli: u16 = @intCast(in_bar_milli % 1000);
+        return .{
+            .flags = flags,
+            .bpm_centi = bpm_centi,
+            .bar = bar,
+            .beat = beat,
+            .phase_milli = phase_milli,
+            .port = port,
+        };
+    }
 };
 
 pub const ClockStatus = struct {
@@ -203,6 +266,43 @@ pub const ClockStatus = struct {
     weight: f32 = 0,
     bpm: f32 = 0,
     pulse: f32 = 0,
+};
+
+pub const Telemetry = struct {
+    pub const wire_size = 17;
+    pub const flag_enabled: u8 = 1 << 0;
+    pub const flag_locked: u8 = 1 << 1;
+    pub const flag_playing: u8 = 1 << 2;
+
+    flags: u8 = 0,
+    bpm_centi: u32 = 0,
+    bar: u32 = 0,
+    beat: u32 = 0,
+    phase_milli: u16 = 0,
+    port: u16 = 0,
+
+    pub fn encode(self: Telemetry) [wire_size]u8 {
+        var bytes: [wire_size]u8 = undefined;
+        bytes[0] = self.flags;
+        std.mem.writeInt(u32, bytes[1..5], self.bpm_centi, .little);
+        std.mem.writeInt(u32, bytes[5..9], self.bar, .little);
+        std.mem.writeInt(u32, bytes[9..13], self.beat, .little);
+        std.mem.writeInt(u16, bytes[13..15], self.phase_milli, .little);
+        std.mem.writeInt(u16, bytes[15..17], self.port, .little);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !Telemetry {
+        if (bytes.len != wire_size) return error.InvalidTelemetryLength;
+        return .{
+            .flags = bytes[0],
+            .bpm_centi = std.mem.readInt(u32, bytes[1..5], .little),
+            .bar = std.mem.readInt(u32, bytes[5..9], .little),
+            .beat = std.mem.readInt(u32, bytes[9..13], .little),
+            .phase_milli = std.mem.readInt(u16, bytes[13..15], .little),
+            .port = std.mem.readInt(u16, bytes[15..17], .little),
+        };
+    }
 };
 
 pub const AudioUpdate = struct {
@@ -247,6 +347,7 @@ const Frame = struct {
 
 pub const Receiver = struct {
     fd: posix.socket_t,
+    port: u16 = 0,
     clocks: Clocks,
     oscillator: Oscillator = .{},
 
@@ -266,11 +367,23 @@ pub const Receiver = struct {
         const clocks = try Clocks.read();
         const loopback = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
         try posix.bind(fd, &loopback.any, loopback.getOsSockLen());
-        return .{ .fd = fd, .clocks = clocks };
+        var bound: std.net.Address = undefined;
+        var bound_len: posix.socklen_t = @sizeOf(std.net.Address);
+        try posix.getsockname(fd, &bound.any, &bound_len);
+        return .{ .fd = fd, .port = bound.getPort(), .clocks = clocks };
     }
 
     pub fn deinit(self: Receiver) void {
         posix.close(self.fd);
+    }
+
+    pub fn telemetryAt(self: *const Receiver, now_ns: u64) Telemetry {
+        return self.oscillator.telemetry(now_ns, self.port);
+    }
+
+    pub fn telemetry(self: *Receiver) !Telemetry {
+        if (self.fd >= 0) try self.drain();
+        return self.oscillator.telemetry(try monotonicNs(), self.port);
     }
 
     const ReceivedPacket = struct { packet: Packet, timestamp: i128 };
@@ -370,6 +483,11 @@ pub fn updateAudioWithClock(receiver: ?*Receiver, analyzer: *audio.AudioAnalyzer
     try clock.drain();
     const frame = clock.oscillator.sample(try monotonicNs());
     return .{ .snapshot = frame.merge(live), .clock = frame.status() };
+}
+
+pub fn telemetryFor(receiver: ?*Receiver) !Telemetry {
+    const clock = receiver orelse return .{};
+    return clock.telemetry();
 }
 
 pub fn updateAudio(receiver: ?*Receiver, analyzer: *audio.AudioAnalyzer) !audio.Snapshot {
@@ -701,4 +819,153 @@ test "queued stop and restart within 0.5 beat snaps cleanly instead of slewing" 
     const slewed = receiver.oscillator.anchor.?;
     try testing.expect(slewed.playing);
     try testing.expect(slewed.correction != 0.0);
+}
+
+test "Telemetry reports disabled, unlocked, locked BPM/bar/beat/phase, paused, and BOOTTIME 2s expiry" {
+    // Disabled (no receiver).
+    const disabled = try telemetryFor(null);
+    try testing.expectEqual(Telemetry{}, disabled);
+    try testing.expectEqual([_]u8{0} ** Telemetry.wire_size, disabled.encode());
+
+    // Configured but unlocked (no packets received yet).
+    var clock: Oscillator = .{};
+    const unlocked = clock.telemetry(1000 * ms, 41920);
+    try testing.expectEqual(Telemetry{ .flags = Telemetry.flag_enabled, .port = 41920 }, unlocked);
+
+    // Locked and playing at 124.50 BPM, bar 17, beat 1, phase 0 (beat 64.0 / quantum 4).
+    const packet: Packet = .{ .bpm = 124.5, .beat = 64.0, .quantum = 4.0, .playing = true, .source_ts_ns = 0 };
+    clock.receive(packet, 10 * std.time.ns_per_s);
+    const at_downbeat = clock.telemetry(10 * std.time.ns_per_s, 41920);
+    try testing.expectEqual(Telemetry{
+        .flags = Telemetry.flag_enabled | Telemetry.flag_locked | Telemetry.flag_playing,
+        .bpm_centi = 12450,
+        .bar = 17,
+        .beat = 1,
+        .phase_milli = 0,
+        .port = 41920,
+    }, at_downbeat);
+
+    // Exact 17-byte little-endian encoding roundtrip.
+    const encoded = at_downbeat.encode();
+    try testing.expectEqual(@as(usize, 17), encoded.len);
+    try testing.expectEqual(@as(u8, 0x07), encoded[0]);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xa2, 0x30, 0x00, 0x00 }, encoded[1..5]); // 12450 LE
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x11, 0x00, 0x00, 0x00 }, encoded[5..9]); // 17 LE
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x00, 0x00, 0x00 }, encoded[9..13]); // 1 LE
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00 }, encoded[13..15]); // 0 LE
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xc0, 0xa3 }, encoded[15..17]); // 41920 LE
+    try testing.expectEqual(at_downbeat, try Telemetry.decode(&encoded));
+
+    // Advance at 120 BPM (2 beats/sec): +625ms = +1.25 beats -> bar 17, beat 2, phase 250.
+    clock.receive(.{ .bpm = 120.0, .beat = 64.0, .quantum = 4.0, .playing = true, .source_ts_ns = 0 }, 20 * std.time.ns_per_s);
+    const mid_beat = clock.telemetry(20 * std.time.ns_per_s + 625 * ms, 41921);
+    try testing.expectEqual(Telemetry{
+        .flags = Telemetry.flag_enabled | Telemetry.flag_locked | Telemetry.flag_playing,
+        .bpm_centi = 12000,
+        .bar = 17,
+        .beat = 2,
+        .phase_milli = 250,
+        .port = 41921,
+    }, mid_beat);
+
+    // Boundary just before 2s expiry (still locked) vs exact 2s expiry (unlocked).
+    const before_expiry = clock.telemetry(20 * std.time.ns_per_s + stale_ns - 1, 41921);
+    try testing.expect(before_expiry.flags & Telemetry.flag_locked != 0);
+    try testing.expectEqual(@as(u32, 12000), before_expiry.bpm_centi);
+    const at_expiry = clock.telemetry(20 * std.time.ns_per_s + stale_ns, 41921);
+    try testing.expectEqual(Telemetry{ .flags = Telemetry.flag_enabled, .port = 41921 }, at_expiry);
+
+    // Paused while locked keeps enabled+locked flags, clears playing flag, preserves position.
+    clock.receive(.{ .bpm = 128.25, .beat = 7.5, .quantum = 4.0, .playing = false, .source_ts_ns = 0 }, 30 * std.time.ns_per_s);
+    const paused = clock.telemetry(30 * std.time.ns_per_s + 500 * ms, 41920);
+    try testing.expectEqual(Telemetry{
+        .flags = Telemetry.flag_enabled | Telemetry.flag_locked,
+        .bpm_centi = 12825,
+        .bar = 2,
+        .beat = 4,
+        .phase_milli = 500,
+        .port = 41920,
+    }, paused);
+
+    // Real live Receiver reads directly from its existing socket without opening a second one.
+    var receiver = try Receiver.init(0);
+    defer receiver.deinit();
+    try testing.expect(receiver.port != 0);
+    try testing.expectEqual(Telemetry{ .flags = Telemetry.flag_enabled, .port = receiver.port }, try telemetryFor(&receiver));
+    var address: std.net.Address = undefined;
+    var address_len: posix.socklen_t = @sizeOf(std.net.Address);
+    try posix.getsockname(receiver.fd, &address.any, &address_len);
+    const sender = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(sender);
+    try posix.connect(sender, &address.any, address_len);
+    _ = try posix.send(sender, "PAPERBEAT/1 124.50 12.25 4 1 0 artery", 0);
+    try waitForDatagram(receiver.fd);
+    const live = try telemetryFor(&receiver);
+    try testing.expectEqual(Telemetry.flag_enabled | Telemetry.flag_locked | Telemetry.flag_playing, live.flags);
+    try testing.expectEqual(@as(u32, 12450), live.bpm_centi);
+    try testing.expectEqual(@as(u32, 4), live.bar);
+    try testing.expectEqual(@as(u32, 1), live.beat);
+    try testing.expect(live.phase_milli >= 250 and live.phase_milli <= 999);
+    try testing.expectEqual(receiver.port, live.port);
+}
+
+test "Telemetry bar, beat, and phase_milli roll over coherently across fractional anchors, fractional quanta, and large positions" {
+    var clock: Oscillator = .{};
+
+    // Exact fractional anchor regression: 120 BPM, beat=4.02, quantum=4, dt=1990ms -> beat 8.00 = bar 3, beat 1, phase 0.
+    clock.receive(.{ .bpm = 120.0, .beat = 4.02, .quantum = 4.0, .playing = true, .source_ts_ns = 0 }, 0);
+    const rollover = clock.telemetry(1990 * ms, 41920);
+    try testing.expectEqual(@as(u32, 3), rollover.bar);
+    try testing.expectEqual(@as(u32, 1), rollover.beat);
+    try testing.expectEqual(@as(u16, 0), rollover.phase_milli);
+
+    // Just before bar rollover (1989.5 ms -> pos = 7.999): bar 2, beat 4, phase 999.
+    const just_before = clock.telemetry(1989_500_000, 41920);
+    try testing.expectEqual(@as(u32, 2), just_before.bar);
+    try testing.expectEqual(@as(u32, 4), just_before.beat);
+    try testing.expectEqual(@as(u16, 999), just_before.phase_milli);
+
+    // Sub-millibeat rounding into downbeat (pos = 7.9996 -> total_milli = 8000): rolls cleanly into bar 3, beat 1, phase 0.
+    const rounded_downbeat = clock.telemetry(1989_800_000, 41920);
+    try testing.expectEqual(@as(u32, 3), rounded_downbeat.bar);
+    try testing.expectEqual(@as(u32, 1), rounded_downbeat.beat);
+    try testing.expectEqual(@as(u16, 0), rounded_downbeat.phase_milli);
+
+    // Intra-bar beat rollover (beat=4.02 + 490ms at 120 BPM = 5.00): bar 2, beat 2, phase 0.
+    const next_beat = clock.telemetry(490 * ms, 41920);
+    try testing.expectEqual(@as(u32, 2), next_beat.bar);
+    try testing.expectEqual(@as(u32, 2), next_beat.beat);
+    try testing.expectEqual(@as(u16, 0), next_beat.phase_milli);
+
+    // Fractional quantum (3.5 beats per bar): 3.499 is bar 1 beat 4 phase 499; 3.500 is bar 2 beat 1 phase 0; 7.000 is bar 3 beat 1 phase 0.
+    clock.receive(.{ .bpm = 120.0, .beat = 3.0, .quantum = 3.5, .playing = true, .source_ts_ns = 0 }, 10 * std.time.ns_per_s);
+    const frac_before = clock.telemetry(10 * std.time.ns_per_s + 249_500_000, 41920);
+    try testing.expectEqual(@as(u32, 1), frac_before.bar);
+    try testing.expectEqual(@as(u32, 4), frac_before.beat);
+    try testing.expectEqual(@as(u16, 499), frac_before.phase_milli);
+
+    const frac_bar2 = clock.telemetry(10 * std.time.ns_per_s + 250 * ms, 41920);
+    try testing.expectEqual(@as(u32, 2), frac_bar2.bar);
+    try testing.expectEqual(@as(u32, 1), frac_bar2.beat);
+    try testing.expectEqual(@as(u16, 0), frac_bar2.phase_milli);
+
+    clock.receive(.{ .bpm = 120.0, .beat = 6.5, .quantum = 3.5, .playing = true, .source_ts_ns = 0 }, 20 * std.time.ns_per_s);
+    const frac_bar3 = clock.telemetry(20 * std.time.ns_per_s + 250 * ms, 41920);
+    try testing.expectEqual(@as(u32, 3), frac_bar3.bar);
+    try testing.expectEqual(@as(u32, 1), frac_bar3.beat);
+    try testing.expectEqual(@as(u16, 0), frac_bar3.phase_milli);
+
+    // Non-millibeat fractional quantum (10/3 beats per bar) rolls cleanly at bar boundary.
+    clock.receive(.{ .bpm = 120.0, .beat = 9.0, .quantum = 10.0 / 3.0, .playing = true, .source_ts_ns = 0 }, 30 * std.time.ns_per_s);
+    const third_bar4 = clock.telemetry(30 * std.time.ns_per_s + 500 * ms, 41920);
+    try testing.expectEqual(@as(u32, 4), third_bar4.bar);
+    try testing.expectEqual(@as(u32, 1), third_bar4.beat);
+    try testing.expectEqual(@as(u16, 0), third_bar4.phase_milli);
+
+    // Large finite position saturates bar safely and keeps phase_milli strictly in 0..999.
+    clock.receive(.{ .bpm = 120.0, .beat = 1e308, .quantum = 4.0, .playing = true, .source_ts_ns = 0 }, 40 * std.time.ns_per_s);
+    const huge = clock.telemetry(40 * std.time.ns_per_s + 125 * ms, 41920);
+    try testing.expectEqual(std.math.maxInt(u32), huge.bar);
+    try testing.expect(huge.beat >= 1 and huge.beat <= 4);
+    try testing.expect(huge.phase_milli <= 999);
 }

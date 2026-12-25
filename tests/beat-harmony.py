@@ -14,7 +14,8 @@ from wayland_fixture import read_exact
 STYLES = ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid', 'prism', 'vortex')
 RECIPES = ('none', 'soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
            'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur',
-           'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist')
+           'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist',
+           'velvet-pulse', 'horizon-sway')
 WIDTH, HEIGHT = 384, 216
 FRAME_COUNT = 8
 GRAY = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(0.35, 0.35, 0.35, 1); }'
@@ -100,14 +101,14 @@ def check(args, cache):
         failures.extend((name, STYLES[style], RECIPES[recipe], value) for value, style, recipe in results if value > limit)
     assert not failures, failures
 
-    # High-contrast Everforest edges must never produce positive R - G drift on the 4 new recipes.
+    # High-contrast Everforest edges must never produce positive R - G drift on the newer recipes.
     def edge_everforest(job):
         style, recipe = job
         value = max(red_minus_green(frame) for _, frame in frames(HIGH_CONTRAST_EVERFOREST, style, recipe))
         return style, recipe, value
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        edge_results = list(pool.map(edge_everforest, product(range(len(STYLES)), (11, 12, 13, 14))))
+        edge_results = list(pool.map(edge_everforest, product(range(len(STYLES)), (11, 12, 13, 14, 15, 16))))
     worst_edge, edge_style, edge_recipe = max((v, s, r) for s, r, v in edge_results)
     print(f'high-contrast everforest: {len(edge_results)} combinations × {FRAME_COUNT} frames; '
           f'max={worst_edge} (limit 0, e.g. {STYLES[edge_style]} + {RECIPES[edge_recipe]})', flush=True)
@@ -115,7 +116,7 @@ def check(args, cache):
     assert not edge_failures, edge_failures
 
     reference = frames(TEXTURED, None, 0)[0][1]
-    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10, 11, 12, 13, 14)] + [(style, 0) for style in range(5, len(STYLES))]
+    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)] + [(style, 0) for style in range(5, len(STYLES))]
 
     def bypass(cell):
         style, recipe = cell

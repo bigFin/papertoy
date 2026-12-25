@@ -275,6 +275,23 @@ test "pipeline files accept the new built-in recipe config names" {
             \\strength = 0.7
             ,
         },
+        .{
+            .first = .velvet_pulse,
+            .second = .horizon_sway,
+            .data =
+            \\[[passes]]
+            \\kind = base
+            \\path = "shader.glsl"
+            \\[[passes]]
+            \\kind = postprocess
+            \\effect = velvet_pulse
+            \\strength = 0
+            \\[[passes]]
+            \\kind = postprocess
+            \\effect = horizon_sway
+            \\strength = 0.7
+            ,
+        },
     };
     const path = try testingTmpPath(a, &tmp, "pipeline.toml");
     defer a.free(path);
@@ -423,7 +440,7 @@ test "loadFileConfig parses pass pipeline audio and modulation sections" {
     try std.testing.expectEqual(shader.VisualStyle.heat, config.visual_modulation.style);
 }
 
-test "loadFileConfig accepts all 135 combinations of visual style and optional built-in effect" {
+test "loadFileConfig accepts all 153 combinations of visual style and optional built-in effect" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
