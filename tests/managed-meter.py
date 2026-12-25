@@ -15,8 +15,10 @@ import subprocess as sp
 import tempfile
 import time
 import wave
+from types import SimpleNamespace
 
 from bundle_fixture import encode, manifest
+import app_capture_fixture
 import wayland_fixture as f
 
 audio = runpy.run_path(str(Path(__file__).with_name('audio-privacy.py')))
@@ -32,7 +34,7 @@ def wire(version, op, seq, data=b''):
 
 @contextlib.contextmanager
 def child(d, label, version, path, flags, params, meter, ready, error=None, on_eof=None,
-          resolution='160x90', reply_timeout=4, beat_clock=False, ready_caps=None):
+          resolution='160x90', reply_timeout=4, beat_clock=False, ready_caps=None, extra_env=None):
     env = {**d.env, **f.renderer_env(d), 'PAPERTOY_MANAGED': '1'}
     if params:
         env['PAPERTOY_MANAGED_PARAMS'] = '1'
@@ -42,6 +44,7 @@ def child(d, label, version, path, flags, params, meter, ready, error=None, on_e
         env['PAPERTOY_MANAGED_BEAT_CLOCK'] = '1'
     if d.args.isolate_app_path:
         env['PATH'] = str(d.cwd)
+    env.update(extra_env or {})
     log_path = d.logs / (label + '.log')
     with log_path.open('wb') as log, sp.Popen(
             [d.args.renderer, '--output', f'id={f.TARGET},resolution={resolution},frame-rate=10',
@@ -146,10 +149,10 @@ def new_render_params(d, version, path):
             f.pixels(d, f'{name}-recipe-{recipe_id}', f.TARGET, f.CYAN)
 
 
-def tone(d, seconds=10):
-    path = d.root / 'tone.wav'
+def tone(d, seconds=10, name='tone', amplitude=12000):
+    path = d.root / (name + '.wav')
     period = b''.join(struct.pack('<hh', x, x) for x in
-                      (int(12000 * math.sin(2 * math.pi * i / 400)) for i in range(400)))
+                      (int(amplitude * math.sin(2 * math.pi * i / 400)) for i in range(400)))
     with wave.open(str(path), 'wb') as out:
         out.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
         out.writeframes(period * (120 * seconds))
@@ -276,6 +279,33 @@ def live(d, version, path, wav):
         send(8, 3, 0x87)
         f.require(not select.select([proc.stdout], [], [], 0.25)[0], f'{name}: post-disable push')
         shutdown_recorder = recorder_identity(d, proc.pid)
+
+
+def per_app(d, version, path):
+    @contextlib.contextmanager
+    def launch(label, name, env):
+        label = f'pt{version}-app-{label}'
+        if name is None:
+            with child(d, label, version, path, [], True, True, 0x84, extra_env=env) as (proc, _, _):
+                yield SimpleNamespace(quiet=lambda: proc.poll() is None)
+            return
+        capture = ['--audio-reactive', '--audio-capture', 'desktop', '--audio-app', name]
+        with child(d, label, version, path, capture, True, True, 0x86, extra_env=env) as (_, _, send):
+            send(6, 1, 0x87)
+
+            def sample():
+                time.sleep(0.12)  # Do not confuse rate limiting with silence.
+                return send(7, 1, (0x88, 0x89))
+
+            def loud():
+                data = sample()
+                return f'{data[0]}/{data[6]}' if data and data[0] and data[6] else None
+
+            yield SimpleNamespace(quiet=lambda: not sample(), loud=loud,
+                                  logs=(d.logs / (label + '.log')).read_bytes)
+
+    label = f'native{version}'
+    app_capture_fixture.verify(d.root / label, d.env, launch, faults=version == 1, evidence=d.logs / label)
 
 
 def free_udp_port():
@@ -425,6 +455,7 @@ def run(d, stack):
     wav = tone(d)
     for v, path in paths.items():
         live(d, v, path, wav)
+        per_app(d, v, path)
 
 
 def main():

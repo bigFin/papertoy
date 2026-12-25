@@ -29,19 +29,26 @@
       pkgs = env.pkgs;
 
       # Deps that need to be present when we run 'zig build'
-      zigBuildDeps = with env.pkgs; [
-        wayland-protocols
-        wayland-scanner
-      ];
+      zigBuildDeps = with env.pkgs;
+        [
+          wayland-protocols
+          wayland-scanner
+          pkg-config
+        ]
+        ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire.dev;
 
       # zig2nix's build app adds only direct pkg-config paths. X11's
       # metadata also needs these (the dev shell gets them transitively).
       x11PkgConfigDeps = with pkgs; [xorgproto libxcb libxau libxdmcp];
 
+      # Keep case folding available without adding a shared library dependency
+      # to the foreign binary.
+      utf8procStatic = pkgs.utf8proc.override {enableStatic = true;};
       runtimeDeps = with pkgs; [
         wayland
         libglvnd
         libpng
+        utf8procStatic
         libx11
         libxrandr
         libxext
@@ -59,10 +66,14 @@
 
           # Packages required for linking
           buildInputs = runtimeDeps;
+          disallowedRequisites = optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.pipewire.dev pkgs.pipewire.out];
 
           # We're linking against stuff like libwayland-client.so so we need the system
           # libc
           zigPreferMusl = false;
+          postInstall = ''
+            install -Dm644 ${utf8procStatic.src}/LICENSE.md "$out/share/licenses/papertoy/utf8proc-LICENSE.md"
+          '';
         };
 
         # nix build .
@@ -71,11 +82,12 @@
 
           # Libraries required for runtime
           # These packages will be added to the LD_LIBRARY_PATH
-          zigWrapperLibs = attrs.buildInputs or [];
+          zigWrapperLibs = filter (dep: dep != utf8procStatic) (attrs.buildInputs or []);
         });
 
         # Keep the audio tools' larger closure out of the default package.
         packages.audio = packages.default.override (_: {
+          disallowedRequisites = optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire.dev;
           zigWrapperArgs = optionals pkgs.stdenv.hostPlatform.isLinux [
             "--suffix"
             "PATH"

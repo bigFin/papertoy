@@ -18,6 +18,7 @@ const x11 = @import("x11.zig");
 const Shader = @import("shader.zig").Shader;
 
 const AudioAnalyzer = @import("audio.zig").AudioAnalyzer;
+const pipewire_app = @import("pipewire_app.zig");
 const beat_clock = @import("beat_clock.zig");
 const render_frames = @import("render_frames.zig");
 const CaptureMode = @import("audio.zig").CaptureMode;
@@ -1358,6 +1359,7 @@ const Options = struct {
     @"internal-quiet-profile": ?[:0]const u8 = null,
     @"internal-quiet-baseline": ?[]const u8 = null,
     @"audio-target": ?[]const u8 = null,
+    @"audio-app": ?[]const u8 = null,
     @"audio-capture": ?[]const u8 = null,
     @"audio-time-reactive": bool = false,
     @"audio-time-strength": ?f64 = null,
@@ -1507,7 +1509,7 @@ fn resolveListMode(opts: Options, positionals: []const []const u8, has_outputs: 
         opts.resolution != null or opts.@"render-scale" != null or opts.opacity != null or opts.brightness != null or
         opts.@"audio-reactive" or opts.@"beat-clock" != null or opts.@"no-audio" or opts.screensaver or
         opts.@"dismiss-on-input" or opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or
-        opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-time-reactive" or
+        opts.@"audio-target" != null or opts.@"audio-app" != null or opts.@"audio-capture" != null or opts.@"audio-time-reactive" or
         opts.@"audio-time-strength" != null or opts.@"audio-visual-reactive" or opts.@"audio-visual-strength" != null or
         opts.@"audio-visual-style" != null or opts.@"audio-debug" or opts.@"audio-overlay";
     if (has_other_options) {
@@ -1531,7 +1533,7 @@ fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_o
     if (is_managed or opts.backend != null or opts.@"feed-dir" != null or opts.@"window-id" != null or opts.@"managed-bundle" != null or opts.@"all-displays" or has_outputs or has_overrides or
         opts.resolution != null or opts.@"render-scale" != null or opts.screensaver or opts.@"dismiss-on-input" or
         opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or opts.pipeline != null or opts.demo or
-        opts.@"beat-clock" != null or opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
+        opts.@"beat-clock" != null or opts.@"audio-target" != null or opts.@"audio-app" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
     if (opts.duration == null and opts.@"audio-wav" == null) return error.MissingFrameDuration;
     const size = parseResolution(dimensions) catch return error.InvalidFrameSize;
     if (size.width < 16 or size.height < 16 or @max(size.width, size.height) > 7680 or @min(size.width, size.height) > 4320)
@@ -1678,6 +1680,12 @@ fn resolveCliAudio(opts: Options, input: RenderInput, is_managed: bool) !CliAudi
     const modulation = opts.@"audio-time-reactive" or opts.@"audio-visual-reactive";
     const use_clock = opts.@"beat-clock" != null;
     const mode = try parseCaptureMode(opts.@"audio-capture" orelse "sink");
+    if (opts.@"audio-app") |name| {
+        if (!pipewire_app.validName(name)) return error.InvalidAudioAppName;
+        if (opts.screensaver) return error.ScreensaverAudio;
+        if (mode != .sink or opts.@"audio-target" != null) return error.ConflictingAudioAppOptions;
+        if (!opts.@"audio-reactive") return error.AudioAppRequiresAudioReactive;
+    }
     if (mode == .both and opts.@"audio-target" != null) return error.AmbiguousAudioTarget;
     if (opts.screensaver and (opts.@"audio-capture" != null or opts.@"audio-reactive" or opts.@"audio-target" != null))
         return error.ScreensaverAudio;
@@ -1718,6 +1726,28 @@ fn testCliAudio(args: []const [:0]const u8, managed_mode: bool) !CliAudio {
     try validateChannels(parsed.options, managed_mode);
     const input: RenderInput = if (parsed.options.bundle) |path| .{ .bundle = path } else .{ .shader = "test.glsl" };
     return resolveCliAudio(parsed.options, input, managed_mode);
+}
+
+test "app playback is opt-in and works with the managed desktop capture spelling" {
+    for ([_]bool{ false, true }) |managed_mode| {
+        for ([_][:0]const u8{ "sink", "desktop" }) |mode| {
+            const cli = try testCliAudio(&.{ "--audio-app", "App A", "--audio-reactive", "--audio-capture", mode }, managed_mode);
+            try std.testing.expect(cli.capture and cli.mode == .sink);
+        }
+        try std.testing.expect(!(try testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--no-audio" }, managed_mode)).capture);
+        try std.testing.expectError(error.AudioAppRequiresAudioReactive, testCliAudio(&.{ "--audio-app", "App A" }, managed_mode));
+        for ([_][:0]const u8{ "", "\n", "\r", "\x00", "\x7f", "x" ** 129 }) |bad| {
+            try std.testing.expectError(error.InvalidAudioAppName, testCliAudio(&.{ "--audio-reactive", "--audio-app", bad }, managed_mode));
+        }
+        for ([_][:0]const u8{ "both", "source" }) |mode| {
+            try std.testing.expectError(error.ConflictingAudioAppOptions, testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--audio-capture", mode }, managed_mode));
+        }
+        try std.testing.expectError(error.InvalidCaptureMode, testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--audio-capture", "mic" }, managed_mode));
+        try std.testing.expectError(error.ConflictingAudioAppOptions, testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--audio-target", "pin" }, managed_mode));
+        try std.testing.expectError(error.ScreensaverAudio, testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--screensaver" }, managed_mode));
+        try std.testing.expectError(error.EncounteredUnknownArgument, testCliAudio(&.{ "--audio-reactive", "--audio-app", "App A", "--audio-test" }, managed_mode));
+    }
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .@"audio-app" = "App A", .duration = 1 }, false, false, false));
 }
 
 test "beat-clock CLI preserves shader positionals and validates optional ports" {
@@ -2260,7 +2290,8 @@ pub fn printUsage() !void {
         \\                     --no-audio and explicit layer=overlay outputs.
         \\  --dismiss-on-input Exit a screensaver on input after a 500 ms grace period
         \\
-        \\  --audio-capture <mode> sink (playback, default), source (input), or both (mix)
+        \\  --audio-capture <mode> sink/desktop (playback, default), source (input), or both (mix)
+        \\  --audio-app <name> With --audio-reactive, capture only this playback app; wait silently if absent
         \\  --audio-target <n> Set one PipeWire node name or serial (not with both)
         \\  --audio-time-reactive  Modulate iTime using audio energy for unmodified shaders
         \\  --audio-time-strength <f> Time strength from 0 to 10 (default: 1.35)
@@ -2478,7 +2509,7 @@ fn outputConfigErrorMessage(err: anyerror) []const u8 {
 }
 
 fn parseCaptureMode(mode: []const u8) !CaptureMode {
-    if (std.mem.eql(u8, mode, "sink")) return .sink;
+    if (std.mem.eql(u8, mode, "sink") or std.mem.eql(u8, mode, "desktop")) return .sink;
     if (std.mem.eql(u8, mode, "source")) return .source;
     if (std.mem.eql(u8, mode, "both")) return .both;
     return error.InvalidCaptureMode;
@@ -3101,7 +3132,10 @@ pub fn main() !u8 {
             error.InvalidRecipeStrength => "--audio-recipe-strength must be a finite number from 0 to 1",
             error.MissingRecipe => "--audio-recipe-strength requires --audio-recipe",
             error.InvalidRecipe => "--audio-recipe requires a built-in recipe ID, a shader or bundle, and either --beat-clock or enabled --audio-reactive",
-            error.InvalidCaptureMode => "--audio-capture requires sink, source or both",
+            error.InvalidCaptureMode => "--audio-capture requires sink (or desktop), source or both",
+            error.InvalidAudioAppName => "--audio-app requires a name of 1 to 128 bytes without ASCII control characters",
+            error.ConflictingAudioAppOptions => "--audio-app cannot be combined with --audio-target or capture of a source or both",
+            error.AudioAppRequiresAudioReactive => "--audio-app requires --audio-reactive",
             error.AmbiguousAudioTarget => "--audio-target selects one device and cannot be used with --audio-capture both",
             error.ScreensaverAudio => "--screensaver cannot request audio capture",
             error.InvalidManagedAudio => "managed mode requires --audio-reactive for capture and --audio-reactive or --beat-clock for modulation; audio target, debug and overlay are unavailable",
@@ -3138,6 +3172,7 @@ pub fn main() !u8 {
     if (input == .pipeline) {
         if ((options.options.@"audio-reactive" and options.options.@"beat-clock" == null) or
             options.options.@"audio-target" != null or
+            options.options.@"audio-app" != null or
             options.options.@"audio-capture" != null or
             options.options.@"audio-time-reactive" or
             options.options.@"audio-time-strength" != null or
@@ -3441,6 +3476,7 @@ pub fn main() !u8 {
         .texture_requested = if (group.graph) |*b| b.audio else if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
         .enabled = capture_enabled,
         .target = if (pipeline_file_config) |config| config.audio_target else options.options.@"audio-target",
+        .app = options.options.@"audio-app",
         .capture_mode = capture_mode,
         .track_snapshot_time = reader.meter,
     });

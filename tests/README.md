@@ -133,7 +133,12 @@ if needed and `--isolate-app-path` to test the audio wrapper's helper lookup.
 The test checks negotiation and malformed records in PT1 and PT2, pulls meter
 data from a private desktop sink, checks the reply cap and lack of unsolicited
 meter data, and interleaves meter and trial IDs while checking compositor
-pixels. It also checks that the existing recording stream is not replaced or
+pixels. It also checks per-app meter isolation and reconnect with a loud app,
+a silent app, a missing name, and a synthetic default microphone. The app
+fixture also uses `cc` to build a test-only interposer for daemon restarts
+and exact serial reuse by a source or sink. Link events are saved under
+`native1` and `native2` in the evidence directory. The test
+checks that the existing desktop recording stream is not replaced or
 duplicated and shuts down at EOF. It does not use the host audio session.
 
 ## GLSL validator

@@ -109,7 +109,8 @@ def linked(d, endpoint):
 
 
 @contextlib.contextmanager
-def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, shutdown=None, binary=None):
+def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, shutdown=None,
+             binary=None, ignore_sigchld=False):
     env = {**d.env, **(extra or {}), 'WAYLAND_DEBUG': 'client'}
     if managed:
         env['PAPERTOY_MANAGED'] = '1'
@@ -119,7 +120,8 @@ def renderer(d, label, args, *, managed=False, all_displays=False, extra=None, s
     with log.open('wb') as err:
         target = ['--all-displays', '--resolution', '160x90', '--frame-rate', '10'] if all_displays else ['--output', OUTPUT]
         p = sp.Popen([binary or d.args.binary, *target, *args], cwd=d.cwd, env=env, stdin=sp.PIPE,
-                     stdout=sp.PIPE, stderr=err, start_new_session=True)
+                     stdout=sp.PIPE, stderr=err, start_new_session=True,
+                     preexec_fn=(lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN)) if ignore_sigchld else None)
         assert p.stdin is not None and p.stdout is not None
         try:
             d.children[label] = p
@@ -164,6 +166,35 @@ def recordings(d, check=True):
     graph = json.loads(sp.check_output(['pw-dump', 'Node'], cwd=d.cwd, env=d.env, timeout=5))
     return {n['info']['props']['object.serial'] for n in graph
             if n['info']['props'].get('media.class') == 'Stream/Input/Audio'}
+
+
+def ignored_sigchld(d, binary, env, shader, helpers):
+    def children(proc):
+        ids = set()
+        for tasks in Path(f'/proc/{proc.pid}/task').glob('*/children'):
+            with contextlib.suppress(FileNotFoundError):
+                ids.update(int(pid) for pid in tasks.read_text().split())
+        return ids
+
+    def logged(label, needle):
+        return needle in (d.logs / (label + '.log')).read_bytes()
+
+    args = ['--audio-reactive', shader]
+    kwargs = dict(binary=binary, extra={**env, 'PATH': str(helpers)}, shutdown='term', ignore_sigchld=True)
+    with renderer(d, 'sigchld-missing-wpctl', args, **kwargs) as p:
+        until('missing wpctl with ignored SIGCHLD', lambda: logged('sigchld-missing-wpctl', b'not found in PATH') and not children(p))
+    wpctl = helpers / 'wpctl'
+    wpctl.write_text(f'#!{shutil.which("bash")}\nexec {shutil.which("sleep")} 30\n')
+    wpctl.chmod(0o755)
+    with renderer(d, 'sigchld-timeout', args, **kwargs) as p:
+        ids = until('hung lookup child', lambda: children(p))
+        until('hung lookup was timed out and reaped', lambda: logged('sigchld-timeout', b'Timeout') and not children(p))
+        require(not any(Path(f'/proc/{pid}').exists() for pid in ids), 'timed out helper is still alive')
+    with renderer(d, 'sigchld-shutdown', args, **kwargs) as p:
+        ids = until('lookup before shutdown', lambda: children(p))
+    require(not any(Path(f'/proc/{pid}').exists() for pid in ids), 'shutdown left a helper alive')
+    print('PASS inherited SIGCHLD=SIG_IGN: missing lookup, timeout and shutdown reaped helpers', flush=True)
+    wpctl.unlink()
 
 
 def all_displays_audio(d, shader):
@@ -460,14 +491,15 @@ def run(d):
                         f'managed {mode} was not rejected')
         helpers = d.root / 'helpers'
         helpers.mkdir()
+        ignored_sigchld(d, missing_binary, missing_env, shader, helpers)
         (helpers / 'wpctl').symlink_to(shutil.which('wpctl'))
         # The Nix audio wrapper always adds pw-record back to PATH. Only for
         # the missing-command negative control, run its exact ELF directly.
-        quiet('missing-recorder', [*play, shader], binary=missing_binary, extra={**missing_env, 'PATH': str(helpers)})
+        quiet('missing-recorder', [*play, shader], binary=missing_binary, extra={**missing_env, 'PATH': str(helpers)}, ignore_sigchld=True, shutdown='term')
         require(b'pw-record was not found' in (d.logs / 'missing-recorder.log').read_bytes(), 'missing-recorder not exercised; use a non-audio-wrapper binary')
         with watch(d, 'demo-default', [monitor(A)]), renderer(d, 'demo-default', ['--demo']):
             linked(d, monitor(A))
-        with watch(d, 'managed-playback', [monitor(A)]), renderer(d, 'managed-playback', [*play, shader], managed=True):
+        with watch(d, 'managed-playback', [monitor(A)]), renderer(d, 'managed-playback', [*play, shader], managed=True, ignore_sigchld=True, shutdown='eof'):
             linked(d, monitor(A))
             require(len(recordings(d)) == 1, 'expected exactly one default sink recorder')
         # Remove the pinned device while its alternative is healthy; never set a default.

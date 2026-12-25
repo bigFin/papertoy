@@ -5,6 +5,10 @@ const Scanner = @import("zig-wayland").Scanner;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const pw_includes = if (target.result.os.tag == .linux)
+        b.run(&.{ "pkg-config", "--cflags-only-I", "libpipewire-0.3" })
+    else
+        "";
 
     // The pinned Zig scanner cannot generate the new server error helpers
     // from Wayland 1.26's XML. PaperToy uses the older client protocol subset.
@@ -84,7 +88,20 @@ pub fn build(b: *std.Build) void {
         artifact.root_module.linkSystemLibrary("xext", .{ .use_pkg_config = .force });
         artifact.root_module.linkSystemLibrary("xrender", .{ .use_pkg_config = .force }); // Xrandr.h includes Xrender.h.
         artifact.linkSystemLibrary("png");
+        artifact.root_module.linkSystemLibrary("utf8proc", .{ .preferred_link_mode = .static });
         artifact.addCSourceFile(.{ .file = b.path("src/png_reader.c") });
+        if (target.result.os.tag == .linux) artifact.linkSystemLibrary("dl");
+        var includes = std.mem.tokenizeAny(u8, pw_includes, " \r\n\t");
+        var c_flags: std.ArrayList([]const u8) = .empty;
+        while (includes.next()) |flag| {
+            if (!std.mem.startsWith(u8, flag, "-I")) continue;
+            const path = flag[2..];
+            artifact.root_module.addSystemIncludePath(.{ .cwd_relative = path });
+            // A DWARF reference to the headers would pull PipeWire into the
+            // default Nix closure even though the executable does not link it.
+            c_flags.append(b.allocator, b.fmt("-ffile-prefix-map={s}=/usr/include/{s}", .{ path, std.fs.path.basename(path) })) catch @panic("out of memory");
+        }
+        artifact.addCSourceFile(.{ .file = b.path("src/pipewire_capture.c"), .flags = c_flags.items });
     }
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
     run_exe_unit_tests.setEnvironmentVariable("PAPERTOY_DEFAULT_SHADER", "test-shader.glsl");

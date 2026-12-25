@@ -33,6 +33,7 @@ jobs:
         run: |
           mkdir out
           cp result/bin/papertoy out/papertoy-linux-x86_64
+          cp result/share/licenses/papertoy/utf8proc-LICENSE.md out/
 
       - name: Create new version as draft
         uses: softprops/action-gh-release@v2

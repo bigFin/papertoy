@@ -1,5 +1,6 @@
 const std = @import("std");
 const texture = @import("audio_texture.zig");
+const pipewire_app = @import("pipewire_app.zig");
 pub const TextureSnapshot = texture.TextureSnapshot;
 
 const Allocator = std.mem.Allocator;
@@ -206,6 +207,7 @@ pub const Config = struct {
     texture_requested: bool = false,
     track_snapshot_time: bool = false,
     target: ?[]const u8 = null,
+    app: ?[]const u8 = null,
     capture_mode: CaptureMode = .sink,
 };
 
@@ -286,6 +288,9 @@ const Tool = struct {
 
     fn start(owner: *Supervisor, argv: []const []const u8, recorder: bool) !Tool {
         if (owner.stop.isSet()) return error.Stopped;
+        // An ignored SIGCHLD survives exec and makes Linux reap children
+        // automatically. This process owns its legacy audio helper children.
+        std.posix.sigaction(std.posix.SIG.CHLD, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
         var child = std.process.Child.init(argv, owner.allocator);
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Pipe;
@@ -849,6 +854,13 @@ pub const AudioAnalyzer = struct {
     pub fn init(allocator: Allocator, config: Config) AudioAnalyzer {
         var self = AudioAnalyzer{ .capture_mode = config.capture_mode };
         if (!config.enabled or (config.capture_mode == .both and config.target != null)) return self;
+        if (config.app) |name| {
+            if (config.capture_mode != .sink or config.target != null or !pipewire_app.validName(name)) return self;
+            if (pipewire_app.Capture.routingOverride()) |key| {
+                audioLog("warning: " ++ pipewire_app.Capture.routing_warning, .{key});
+                return self;
+            }
+        }
         self.supervisor = start(allocator, config, null) orelse return self;
         if (config.capture_mode == .both)
             self.source = start(allocator, config, &self.supervisor.?.shared);
@@ -860,6 +872,7 @@ pub const AudioAnalyzer = struct {
         owner.* = .{
             .allocator = allocator,
             .requested_target = config.target,
+            .requested_app = config.app,
             .shared = .{
                 .texture_requested = config.texture_requested,
                 .mix_into = mix_into,
@@ -953,6 +966,9 @@ pub const AudioAnalyzer = struct {
     }
 
     pub fn captureModeLabel(self: *const AudioAnalyzer) []const u8 {
+        if (self.supervisor) |owner| {
+            if (owner.requested_app != null) return owner.captureLabel();
+        }
         return modeLabel(self.capture_mode);
     }
 };
@@ -1011,6 +1027,7 @@ fn modeLabel(mode: CaptureMode) []const u8 {
 const Supervisor = struct {
     allocator: Allocator,
     requested_target: ?[]const u8 = null,
+    requested_app: ?[]const u8 = null,
     capture_mode: CaptureMode = .sink,
     active_target: ?[]u8 = null,
     serial_pin_name: ?[]u8 = null,
@@ -1021,11 +1038,45 @@ const Supervisor = struct {
     inspect_override: ?[]const []const u8 = null,
 
     fn run(self: *Supervisor) void {
+        if (self.requested_app) |app| {
+            if (pipewire_app.Capture.run(app, self, appStop, appTarget, appPcm)) |blocked| {
+                if (blocked) |key| audioLog("warning: " ++ pipewire_app.Capture.routing_warning, .{key});
+            } else |err| {
+                audioLog("warning: per-app capture unavailable: {s}", .{@errorName(err)});
+            }
+            return;
+        }
         defer if (self.serial_pin_name) |name| self.allocator.free(name);
         defer self.clearBackend();
         while (!self.stop.isSet()) {
             const delay = self.refresh();
             self.stop.timedWait(delay) catch continue;
+        }
+    }
+
+    fn appStop(user: *anyopaque) bool {
+        const self: *Supervisor = @ptrCast(@alignCast(user));
+        return self.stop.isSet();
+    }
+
+    fn appTarget(user: *anyopaque, serial: ?u64) void {
+        const self: *Supervisor = @ptrCast(@alignCast(user));
+        self.shared.mixer.disconnect(&self.shared, 0);
+        self.publishTarget(if (serial) |value| std.fmt.allocPrint(self.allocator, "{d}", .{value}) catch null else null);
+    }
+
+    fn appPcm(user: *anyopaque, bytes: []const u8) void {
+        const self: *Supervisor = @ptrCast(@alignCast(user));
+        if (bytes.len == 0) {
+            self.shared.mixer.disconnect(&self.shared, 0);
+            return;
+        }
+        var samples: [1024]f32 = undefined;
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const end = @min(offset + 4096, bytes.len);
+            _ = self.shared.mixer.push(&self.shared, 0, downmix(bytes[offset..end], &samples));
+            offset = end;
         }
     }
 
@@ -1036,7 +1087,7 @@ const Supervisor = struct {
             self.resolveDefaultTarget()) catch |err| {
             self.clearBackend();
             if (self.stop.isSet()) return 0;
-            audioLog("warning: failed to resolve {s} audio target ({s}): {s}; retrying", .{ self.requested_target orelse "default", modeLabel(self.capture_mode), resolveTargetErrorMessage(err) });
+            audioLog("warning: failed to resolve {s} audio target ({s}): {s}; retrying", .{ self.requested_target orelse "default", self.captureLabel(), resolveTargetErrorMessage(err) });
             return failure_retry_interval_ns;
         };
         const target_changed = self.active_target == null or !std.mem.eql(u8, self.active_target.?, target);
@@ -1047,7 +1098,7 @@ const Supervisor = struct {
 
         self.clearBackend();
 
-        audioLog("info: audio-reactive target: {s} ({s}, {s})", .{ target, modeLabel(self.capture_mode), if (self.requested_target != null) "manual" else "auto" });
+        audioLog("info: audio-reactive target: {s} ({s}, {s})", .{ target, self.captureLabel(), if (self.requested_target != null) "manual" else "auto" });
         self.startPipeWire(target) catch |err| {
             defer self.allocator.free(target);
             self.clearBackend();
@@ -1062,12 +1113,14 @@ const Supervisor = struct {
         return target_refresh_interval_ns;
     }
 
+    fn captureLabel(self: *const Supervisor) []const u8 {
+        return if (self.requested_app != null) "app-playback" else modeLabel(self.capture_mode);
+    }
+
     fn startPipeWire(self: *Supervisor, target: []const u8) !void {
-        const argv = [_][]const u8{
-            "pw-record",
-            "--target",
-            target,
-            "-P",
+        const prefix = [_][]const u8{ "pw-record", "--target", target, "-P" };
+        const format = [_][]const u8{ "--raw", "--rate", "48000", "--channels", "2", "--format", "s16", "-" };
+        var child = try Tool.start(self, &(prefix ++ .{
             "node.dont-fallback=true node.dont-move=true node.dont-reconnect=true",
             "-P",
             switch (self.capture_mode) {
@@ -1075,17 +1128,7 @@ const Supervisor = struct {
                 .source => "stream.capture.sink=false",
                 .both => unreachable,
             },
-            "--raw",
-            "--rate",
-            "48000",
-            "--channels",
-            "2",
-            "--format",
-            "s16",
-            "-",
-        };
-
-        var child = try Tool.start(self, &argv, true);
+        } ++ format), true);
         errdefer child.close();
         const name = try self.allocator.dupe(u8, target);
         self.shared.stop_reader.reset();

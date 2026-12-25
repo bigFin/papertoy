@@ -45,7 +45,7 @@ Shader: *Auroras* by Nimitz - https://www.shadertoy.com/view/XtGGRt
 From this checkout, choose one Nix package. Both install the `papertoy` CLI:
 
 - `nix profile add .#default` installs the renderer. It uses audio tools from your `PATH`.
-- `nix profile add .#audio` also supplies `wpctl` and `pw-record` on Linux.
+- `nix profile add .#audio` also supplies `wpctl`, `pw-dump`, and `pw-record` on Linux.
 
 Without Nix, [build this fork from source](#build) and copy `zig-out/bin/papertoy`
 to a directory on your `PATH`, such as `~/.local/bin`.
@@ -146,7 +146,8 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--list-effects`: Print the built-in postprocess effects available to pipeline files and exit.
 - `--list-recipes`: Print all beat recipes as sorted `id<TAB>name<TAB>description` lines (from `0` for `shader-only` through `16`) and exit without initializing Wayland, X11, EGL, or PipeWire.
 - `--list-styles`: Print all visual styles as sorted `id<TAB>name<TAB>description` lines (`0` through `8`) and exit without initializing Wayland, X11, EGL, or PipeWire.
-- `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
+- `--audio-reactive`: Enable PipeWire audio uniforms. `--audio-capture sink` (also `desktop`) monitors playback only (the default); `source` selects an input such as a microphone; `both` mixes default playback and input. `--audio-target` can pin only one device, so it cannot be used with `both`.
+- `--audio-app <name>`: With `--audio-reactive`, listen only to a named app's playback stream. This also works in managed mode with `--audio-capture desktop`. This is a CLI option for shaders, demos and bundles, not a pipeline config key. It cannot be combined with input or mixed capture, `--audio-target`, screensaver or offline rendering.
 - `--beat-clock [PORT]`: Sync shader beats to a local transport without opening audio capture. Add `--audio-reactive` for live bands and FFT alongside the transport pulses.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
@@ -161,6 +162,21 @@ supports these same strengths. Managed `--audio-reactive` monitors only playback
 unless you explicitly add `--audio-capture source` or `--audio-capture both`.
 Managed mode requires `--audio-reactive` for capture, including with visual modulation, and never
 accepts `--audio-target`. `--no-audio` always prevents capture.
+
+For example, `papertoy --audio-reactive --audio-app 'Firefox' shader.glsl`
+loads `libpipewire-0.3.so.0` only when requested. If it is not on the system
+library path, PaperToy looks beside the PipeWire installation that supplies
+`pw-record` on `PATH`. The name must be 1 to 128 bytes without ASCII
+control characters. Matching ignores case and prefers exact matches
+over substrings, checking the application name, process binary and node name
+in that order. Ties go to the lowest PipeWire object serial. If the app is
+absent or closes, capture goes silent and waits for it to return. It never
+switches to a microphone or the desktop mix. Discovery and capture share one
+connection, so a server restart cannot retarget the old stream serial.
+Per-app capture stays silent and logs one warning if `PIPEWIRE_NODE` or
+`PIPEWIRE_AUTOCONNECT` is set (even to an empty value), or if `PIPEWIRE_PROPS`
+is non-empty. PipeWire can use those variables to override stream routing.
+Unset them before launching with `--audio-app`.
 
 Without `--output`, Papertoy follows all outputs: a newly connected monitor
 gets the global resolution and frame-rate defaults. With `--output`, only the
@@ -378,6 +394,8 @@ the smaller default package: `nix run . -- --demo`.
 
 - Zig 0.15.2
 - `libpng` (Debian: `libpng-dev`; Gentoo: `media-libs/libpng`)
+- `utf8proc` (Debian: `libutf8proc-dev`; Gentoo: `dev-libs/utf8proc`)
+- PipeWire development headers on Linux (Debian: `libpipewire-0.3-dev`)
 - `libwayland`
   - Debian and variants: `libwayland-dev`
   - Gentoo: `dev-util/wayland`
