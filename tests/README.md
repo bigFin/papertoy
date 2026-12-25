@@ -75,6 +75,20 @@ This separate Linux fixture runs a **private headless Sway** with two outputs, p
 
 The fixture also verifies that invalid base GLSL is fatal with outputs present at launch or when the first output appears later. In the deferred case, it also checks custom post-process compile and link failures. The script prints the package path, test PIDs, and evidence directory. This tests compositor hotplug events, not physical cable detection or reconnecting to a restarted compositor.
 
+## Sitka wallpaper feed
+
+```sh
+python3 tests/sitka-feed.py --renderer ./zig-out/bin/papertoy --evidence ./feed-evidence
+```
+
+Use the private headless Sway prerequisites above, plus `cc`; on NixOS pass
+`--egl-vendor` as needed. The fixture reads the actual shared-memory arena to
+check orientation, straight alpha, lock ownership, and counters through managed
+apply and rollback. It gates the first EGL swap to check that no arena appears
+before success, and verifies clean `SIGTERM` and `SIGINT` shutdown. Forced feed
+init, GL capture, and rename failures must still leave the wallpaper and managed
+`READY` working. The fixture does not run the Sitka/Qt consumer.
+
 ## Screensaver and wallpaper handoff
 
 ```sh

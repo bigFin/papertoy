@@ -123,6 +123,7 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 
 ### Options
 
+- `--feed-dir <path>`: On Wayland, publish a 640×360 Sitka wallpaper feed per output at `<path>/<output>/feed.shm`. Use a dedicated directory such as `"$XDG_RUNTIME_DIR/sitka-feed"`; PaperToy creates it with owner-only permissions. If a feed fails, the wallpaper keeps rendering.
 - `--output <config>`: Configure individual outputs. Can be specified multiple times.
 
   **Format:** `id=<name>[,resolution=<WxH>|render-scale=<factor>][,frame-rate=<fps>][,layer=<layer>]`

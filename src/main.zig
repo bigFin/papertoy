@@ -13,6 +13,7 @@ const managed = @import("managed.zig");
 const RenderParams = managed.RenderParams;
 const bundle = @import("bundle.zig");
 const screensaver = @import("screensaver.zig");
+const feed_capture = @import("feed_capture.zig");
 const x11 = @import("x11.zig");
 const Shader = @import("shader.zig").Shader;
 
@@ -55,6 +56,7 @@ pub const std_options: std.Options = .{
 
 test {
     _ = x11;
+    _ = @import("feed.zig");
     _ = @import("audio.zig");
     _ = @import("effects.zig");
     _ = @import("overlay.zig");
@@ -1326,6 +1328,7 @@ const RenderOverrideCLI = struct {
 
 const Options = struct {
     backend: ?[]const u8 = null,
+    @"feed-dir": ?[]const u8 = null,
     @"window-id": ?[]const u8 = null,
     demo: bool = false,
     pipeline: ?[]const u8 = null,
@@ -1525,7 +1528,7 @@ fn resolveFrameOptions(opts: Options, is_managed: bool, has_outputs: bool, has_o
         if (opts.@"audio-wav" != null or opts.duration != null or opts.@"raw-rgba") return error.OfflineFlagsRequireRenderFrames;
         return null;
     };
-    if (is_managed or opts.backend != null or opts.@"window-id" != null or opts.@"managed-bundle" != null or opts.@"all-displays" or has_outputs or has_overrides or
+    if (is_managed or opts.backend != null or opts.@"feed-dir" != null or opts.@"window-id" != null or opts.@"managed-bundle" != null or opts.@"all-displays" or has_outputs or has_overrides or
         opts.resolution != null or opts.@"render-scale" != null or opts.screensaver or opts.@"dismiss-on-input" or
         opts.@"internal-quiet-profile" != null or opts.@"internal-quiet-baseline" != null or opts.pipeline != null or opts.demo or
         opts.@"beat-clock" != null or opts.@"audio-target" != null or opts.@"audio-capture" != null or opts.@"audio-debug" or opts.@"audio-overlay") return error.LiveFlagsWithRenderFrames;
@@ -1602,6 +1605,7 @@ test "render-frames CLI enforces offline mode, source of duration and frame boun
     try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(base, false, false, true));
     try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .screensaver = true }, false, false, false));
     try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .backend = "x11" }, false, false, false));
+    try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .@"feed-dir" = "feed" }, false, false, false));
     try std.testing.expectError(error.LiveFlagsWithRenderFrames, resolveFrameOptions(.{ .@"render-frames" = "16x16", .@"window-id" = "1" }, false, false, false));
     try std.testing.expectError(error.MissingFrameDuration, resolveFrameOptions(.{ .@"render-frames" = "16x16" }, false, false, false));
     for ([_][]const u8{ "15x16", "7681x4320", "4321x4321", "320", "320x180x1" }) |bad|
@@ -2227,6 +2231,7 @@ pub fn printUsage() !void {
         \\                    fragment shader that is compatible with the Shadertoy API.
         \\Options:
         \\  --backend <name>  auto (default), wayland, or x11; auto prefers Wayland
+        \\  --feed-dir <path> Publish a 640x360 Sitka wallpaper feed to <path>/<output>/feed.shm (Wayland only)
         \\  --window-id <XID> Render into an existing X11 window (decimal or 0x hex)
         \\                    Cannot be used with output selection, screensaver, or managed mode.
         \\  --demo            Render the bundled audio-reactive wallpaper (captures playback by default)
@@ -2544,6 +2549,9 @@ const Paper = struct {
     presented: bool = false,
     overlay_observer: ?screensaver.File = null,
     overlay_claim: ?screensaver.File = null,
+    // Set only until the first draw tries to initialize the optional feed.
+    pending_feed_dir: ?[]const u8,
+    feed: ?feed_capture.Capture = null,
 
     fn startIfSelected(papers: *std.ArrayListUnmanaged(*Paper), allocator: Allocator, gl_display: *GLDisplay, registry: *const RegistryListener, output: *Output, policy: OutputPolicy, settings: WallpaperSettings) !void {
         const config = (try reservePaper(papers, allocator, output, policy)) orelse return;
@@ -2568,6 +2576,8 @@ const Paper = struct {
         self.presented = false;
         self.overlay_observer = null;
         self.overlay_claim = null;
+        self.pending_feed_dir = settings.feed_dir;
+        self.feed = null;
         self.surface = try WlrSurface.createEgl(
             allocator,
             gl_display,
@@ -2635,6 +2645,7 @@ const Paper = struct {
         self.frame_pacing.callback.destroy();
         // Each paper owns an unshared context. Let EGL release all of its GL
         // objects; a retired window may not bind, and a peer may be current.
+        if (self.feed) |*capture| capture.freeStorage();
         self.pipeline.freeStorage(self.allocator);
         if (self.spare) |spare| self.allocator.destroy(spare);
         if (self.spare_runner) |*runner| runner.freeStorage(self.allocator);
@@ -2711,8 +2722,23 @@ const Paper = struct {
         self.frame_pacing.callback.destroy();
         self.frame_pacing.callback = callback;
         callback.setListener(*bool, setRenderFrame, &self.render_frame);
+        if (self.pending_feed_dir) |path| {
+            self.pending_feed_dir = null;
+            self.feed = feed_capture.Capture.init(self.allocator, path, self.surface.output.name.?) catch |err| blk: {
+                self.disableFeed(err);
+                break :blk null;
+            };
+        }
+        if (self.feed) |*capture| capture.readBack(self.surface.width, self.surface.height) catch |err| self.disableFeed(err);
         try self.surface.swapBuffers();
         self.presented = true;
+        if (self.feed) |*capture| capture.publishAfterSwap() catch |err| self.disableFeed(err);
+    }
+
+    fn disableFeed(self: *Paper, err: anyerror) void {
+        std.log.warn("disabling Sitka wallpaper feed on {s}: {s}", .{ self.surface.output.name.?, @errorName(err) });
+        if (self.feed) |*capture| capture.deinitCurrent();
+        self.feed = null;
     }
 
     pub fn target(self: *const Paper) usize {
@@ -2736,6 +2762,9 @@ const Paper = struct {
     }
 
     pub fn exchange(self: *Paper) void {
+        // An apply or rollback changes the displayed source, but its first
+        // successful swap is what advances the feed generation.
+        if (self.feed) |*capture| capture.writer.markContentChanged();
         if (self.spare_runner) |*runner| {
             std.mem.swap(PipelineRunner, &self.pipeline, runner);
             // Suspension belongs to the runner, not the trial. A previously
@@ -2884,6 +2913,7 @@ const WallpaperSettings = struct {
     claim_overlay: bool,
     audio_overlay: bool = false,
     dismiss_on_input: bool = false,
+    feed_dir: ?[]const u8 = null,
 };
 
 fn reservePaper(papers: anytype, allocator: Allocator, output: *Output, policy: OutputPolicy) !?OutputConfig {
@@ -3379,13 +3409,17 @@ pub fn main() !u8 {
     );
     defer reader.reset(allocator);
     var meter: managed.Meter = .{};
-    // Let the render loop unwind and reap recorder children even when only
-    // the renderer receives SIGTERM. Bound its poll when no output is active.
-    if (capture_enabled or clock != null or backend == .x11) std.posix.sigaction(std.posix.SIG.TERM, &.{
+    const feed_dir = if (backend == .wayland) options.options.@"feed-dir" else null;
+    if (backend == .x11 and options.options.@"feed-dir" != null) std.log.warn("--feed-dir is only supported on Wayland; ignoring it", .{});
+    // Let the render loop unwind, reap recorders, and mark feeds offline.
+    // Bound its poll when no output is active.
+    const termination_action: std.posix.Sigaction = .{
         .handler = .{ .handler = requestTermination },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
-    }, null);
+    };
+    if (capture_enabled or clock != null or backend == .x11 or feed_dir != null) std.posix.sigaction(std.posix.SIG.TERM, &termination_action, null);
+    if (feed_dir != null) std.posix.sigaction(std.posix.SIG.INT, &termination_action, null);
     var audio_analyzer = AudioAnalyzer.init(allocator, .{
         .texture_requested = if (group.graph) |*b| b.audio else if (pipeline_file_config) |*config| config.hasAudioChannel() else channels.hasAudio(slots),
         .enabled = capture_enabled,
@@ -3423,6 +3457,7 @@ pub fn main() !u8 {
         .claim_overlay = claim_overlay,
         .audio_overlay = options.options.@"audio-overlay",
         .dismiss_on_input = dismiss_on_input,
+        .feed_dir = feed_dir,
     };
     if (x_display) |*connection| return x11.run(connection, policy, settings, &group, &reader, &meter, version, &audio_analyzer, clock, is_managed, quiet, &terminating, if (options.options.@"audio-debug") &logAudioDebug else null) catch |err| {
         std.log.err("X11 rendering failed: {s}", .{@errorName(err)});
@@ -3589,7 +3624,7 @@ pub fn main() !u8 {
         }
 
         const watch_overlay = quiet != null or (claim_overlay and handoff != null);
-        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled or clock != null);
+        const timeout = frameTimeout(rendered, smallest_frame_cap_sleep_time, has_observers or watch_overlay or capture_enabled or clock != null or feed_dir != null);
         if (is_managed) {
             if (!group.ready and WaylandTargets.allStarted(&group, named, &registry_listener, papers.items)) {
                 if (try lostAtFence(display, &group, named, &registry_listener, papers.items)) return managed.lostOutput(version);
