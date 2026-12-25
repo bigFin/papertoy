@@ -16,7 +16,8 @@ audio = fixture['audio']
 DESKTOP = fixture['DESKTOP']
 OVERBRIGHT = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(1.5, 0.2, 0.1, 1.0); }'
 RECIPES = ((6, 'prism-bloom'), (7, 'bass-ripple'), (8, 'kaleido-pulse'),
-           (9, 'film-grain'), (10, 'radial-blur'))
+           (9, 'film-grain'), (10, 'radial-blur'), (11, 'vignette-pulse'),
+           (12, 'scanline-sync'), (13, 'chroma-split'), (14, 'zoom-twist'))
 STYLES = ((5, 'aurora'), (6, 'liquid'), (7, 'prism'), (8, 'vortex'))
 # A first draw after FINALIZE may JIT-compile the built-in GL shader on llvmpipe.
 COLD_DRAW_TIMEOUT = 20
@@ -68,7 +69,9 @@ void main() { color = texture(uInputTexture, vUv).bgra; }
     captures = []
     for name, content in (('custom-only', base + swap),
                           ('mixed-chain', base + recipe_passes[0] + swap + ''.join(recipe_passes[1:3])),
-                          ('new-mixed-chain', base + recipe_passes[3] + swap + recipe_passes[4])):
+                          ('new-mixed-chain', base + recipe_passes[3] + swap + recipe_passes[4]),
+                          ('mega-mixed-chain', base + recipe_passes[5] + swap + ''.join(recipe_passes[6:8])),
+                          ('twist-mixed-chain', base + recipe_passes[8] + swap)):
         pipeline.write_text(content)
         f.until('bare output before next pipeline', lambda: f.center(d, f.TARGET) == (0, 0, 0))
         with d.process(name, d.args.renderer, '--output', f'id={f.TARGET}', '--no-audio',
@@ -150,7 +153,7 @@ def active_geometry(d, wav, width, height):
         initial = f.frame(d, f.TARGET)[2]
         reference = profiles(initial)
         f.require(all(max(samples) == min(samples) for samples in reference), f'{size}: unscaled reference is not radial')
-        radial_features = [(r, 0, n) for r, n in RECIPES if r in (7, 8, 10)] + [(0, s, n) for s, n in STYLES if s >= 7]
+        radial_features = [(r, 0, n) for r, n in RECIPES if r in (7, 8, 10, 11)] + [(0, s, n) for s, n in STYLES if s >= 7]
         for recipe, style, name in radial_features:
             install(recipe=recipe, style=style)
 

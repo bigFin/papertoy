@@ -280,6 +280,7 @@ const Paper = struct {
     spare: ?*shader.Shader = null,
     spare_runner: ?pipeline.PipelineRunner = null,
     hud: ?Hud = null,
+    clock_status: beat_clock.ClockStatus = .{},
     presentation: ?RenderTarget = null,
     // A prepared trial either shares the active target (same size), or owns
     // a separate target. A null replacement means drawing directly to EGL.
@@ -500,7 +501,7 @@ const Paper = struct {
         const frame = try self.pipeline.base_pass.beginFrame(snapshot, image);
         const fb: gl.Framebuffer = if (self.presentation) |stage| stage.framebuffer else .invalid;
         try self.pipeline.renderToDestination(frame, .{ .framebuffer = fb, .mode = .presentation });
-        if (self.hud) |*hud| hud.render(snapshot, size, self.pipeline.gain);
+        if (self.hud) |*hud| hud.render(snapshot, self.clock_status, size, self.pipeline.gain);
         if (self.presentation != null) {
             gl.bindFramebuffer(fb, .read_buffer);
             gl.bindFramebuffer(.invalid, .draw_buffer);
@@ -880,7 +881,8 @@ pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *Managed
         }
         if (settings.dismiss_on_input) try session.grab();
 
-        const snapshot = try beat_clock.updateAudio(clock_receiver, analyzer);
+        const audio_update = try beat_clock.updateAudioWithClock(clock_receiver, analyzer);
+        const snapshot = audio_update.snapshot;
         if (audio_debug) |log| if (now >= next_debug) {
             log(analyzer, snapshot);
             next_debug = now + std.time.ns_per_s;
@@ -891,6 +893,7 @@ pub fn run(conn: *Connection, policy: anytype, initial: anytype, group: *Managed
         for (session.papers.items) |paper| {
             if (!paper.mapped) continue;
             if (paper.redraw or (!paper.suspended and now >= paper.deadline)) {
+                paper.clock_status = audio_update.clock;
                 const draw = if (group.paramsPending()) blk: {
                     paper.makeCurrent() catch |err| break :blk err;
                     break :blk paper.drawConfigured(snapshot, &analyzer.image);

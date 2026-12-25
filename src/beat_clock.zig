@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const audio = @import("audio.zig");
 const posix = std.posix;
 const socket = @cImport({
@@ -140,6 +141,11 @@ pub const Oscillator = struct {
         }
     };
 
+    pub fn receiveWithStop(self: *Oscillator, packet: Packet, rx_ns: u64, saw_stop: bool) void {
+        if (saw_stop) self.anchor = null;
+        self.receive(packet, rx_ns);
+    }
+
     pub fn receive(self: *Oscillator, packet: Packet, rx_ns: u64) void {
         var next: Anchor = .{ .beat = packet.beat, .bpm = packet.bpm, .quantum = packet.quantum, .playing = packet.playing, .rx_ns = rx_ns };
         if (self.anchor) |prior| {
@@ -163,7 +169,12 @@ pub const Oscillator = struct {
         const age = now_ns -| anchor.rx_ns;
         if (age >= stale_ns + fade_ns) return .{};
         const weight = 1 - @as(f32, @floatFromInt(age -| stale_ns)) / fade_ns;
-        var frame: Frame = .{ .locked = age < stale_ns, .weight = weight };
+        var frame: Frame = .{
+            .locked = age < stale_ns,
+            .playing = anchor.playing,
+            .weight = weight,
+            .bpm = @floatCast(anchor.bpm),
+        };
         if (!anchor.playing) return frame;
 
         const advance = anchor.advance(now_ns);
@@ -186,10 +197,36 @@ pub const Oscillator = struct {
     }
 };
 
+pub const ClockStatus = struct {
+    locked: bool = false,
+    playing: bool = false,
+    weight: f32 = 0,
+    bpm: f32 = 0,
+    pulse: f32 = 0,
+};
+
+pub const AudioUpdate = struct {
+    snapshot: audio.Snapshot,
+    clock: ClockStatus = .{},
+};
+
 const Frame = struct {
     locked: bool = false,
+    playing: bool = false,
     weight: f32 = 0,
+    bpm: f32 = 0,
     snapshot: audio.Snapshot = .{},
+
+    fn status(self: Frame) ClockStatus {
+        if (self.weight <= 0) return .{};
+        return .{
+            .locked = self.locked,
+            .playing = self.playing,
+            .weight = self.weight,
+            .bpm = self.bpm,
+            .pulse = if (self.playing) @max(self.snapshot.beat, self.snapshot.bar_accent) else 0,
+        };
+    }
 
     fn merge(self: Frame, live: audio.Snapshot) audio.Snapshot {
         if (self.weight == 0) return live;
@@ -236,12 +273,32 @@ pub const Receiver = struct {
         posix.close(self.fd);
     }
 
+    const ReceivedPacket = struct { packet: Packet, timestamp: i128 };
+
+    fn applyDrained(self: *Receiver, before: Clocks, after: Clocks, newest: ?ReceivedPacket, saw_stop: bool) void {
+        defer self.clocks = after;
+        // Kernel timestamps use realtime, while oscillator time must not
+        // jump when the wall clock changes. A clock step or non-boottime
+        // suspend discontinuity invalidates the prior anchor and pending batch.
+        if (!self.clocks.agrees(before) or !before.agrees(after)) {
+            self.oscillator.anchor = null;
+            return;
+        }
+        if (newest) |received| {
+            const age = after.realtime - received.timestamp;
+            if (age < 0 or age >= stale_ns or age > after.monotonic) return;
+            self.oscillator.receiveWithStop(received.packet, after.monotonic - @as(u64, @intCast(age)), saw_stop);
+        }
+    }
+
     fn drain(self: *Receiver) !void {
         const before = try Clocks.read();
         // Only the latest valid packet matters. Empty the receive queue so a
         // burst doesn't carry old transport positions into later frames.
+        // Track any intervening stop so a coalesced stop->restart snaps cleanly.
         var bytes: [max_packet + 1]u8 = undefined;
-        var newest: ?struct { packet: Packet, timestamp: i128 } = null;
+        var newest: ?ReceivedPacket = null;
+        var saw_stop = false;
         while (true) {
             var control: [control_size]u8 align(@alignOf(socket.struct_cmsghdr)) = undefined;
             var iov = [1]posix.iovec{.{ .base = &bytes, .len = bytes.len }};
@@ -271,20 +328,12 @@ pub const Receiver = struct {
             const subsecond = if (timestamp_ns) @as(i128, ts.tv_nsec) else @as(i128, ts.tv_usec) * std.time.ns_per_us;
             if (ts.tv_sec < 0 or subsecond < 0 or subsecond >= std.time.ns_per_s) continue;
             const packet = parse(bytes[0..@intCast(rc)]) catch continue;
+            if (!packet.playing) saw_stop = true;
             newest = .{ .packet = packet, .timestamp = @as(i128, ts.tv_sec) * std.time.ns_per_s + subsecond };
         }
 
         const after = try Clocks.read();
-        defer self.clocks = after;
-        if (newest) |received| {
-            // Kernel timestamps use realtime, while oscillator time must not
-            // jump when the wall clock changes. A clock step makes pending
-            // timestamps ambiguous, so drop the batch and await a new tick.
-            if (!self.clocks.agrees(before) or !before.agrees(after)) return;
-            const age = after.realtime - received.timestamp;
-            if (age < 0 or age >= stale_ns or age > after.monotonic) return;
-            self.oscillator.receive(received.packet, after.monotonic - @as(u64, @intCast(age)));
-        }
+        self.applyDrained(before, after, newest, saw_stop);
     }
 };
 
@@ -307,17 +356,24 @@ const Clocks = struct {
     }
 };
 
+const clock_id: posix.CLOCK = if (builtin.os.tag == .linux and @hasField(posix.CLOCK, "BOOTTIME")) .BOOTTIME else .MONOTONIC;
+
 fn monotonicNs() !u64 {
-    const ts = try posix.clock_gettime(.MONOTONIC);
+    const ts = try posix.clock_gettime(clock_id);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-pub fn updateAudio(receiver: ?*Receiver, analyzer: *audio.AudioAnalyzer) !audio.Snapshot {
+pub fn updateAudioWithClock(receiver: ?*Receiver, analyzer: *audio.AudioAnalyzer) !AudioUpdate {
     analyzer.update();
     const live = analyzer.snapshot();
-    const clock = receiver orelse return live;
+    const clock = receiver orelse return .{ .snapshot = live };
     try clock.drain();
-    return clock.oscillator.sample(try monotonicNs()).merge(live);
+    const frame = clock.oscillator.sample(try monotonicNs());
+    return .{ .snapshot = frame.merge(live), .clock = frame.status() };
+}
+
+pub fn updateAudio(receiver: ?*Receiver, analyzer: *audio.AudioAnalyzer) !audio.Snapshot {
+    return (try updateAudioWithClock(receiver, analyzer)).snapshot;
 }
 
 const testing = std.testing;
@@ -548,4 +604,101 @@ test "UDP drains past 64 queued packets and cannot relock from a stalled receive
     try waitForDatagram(receiver.fd);
     try testing.expectEqual(@as(f32, 1), (try updateAudio(&receiver, &analyzer)).active);
     try testing.expectEqual(@as(f64, 256), receiver.oscillator.anchor.?.beat);
+}
+
+test "ClockStatus reports BPM, lock state, pulse, and smooth stale fade" {
+    var clock: Oscillator = .{};
+    try testing.expectEqual(ClockStatus{}, clock.sample(0).status());
+
+    var packet = downbeat;
+    packet.bpm = 128;
+    clock.receive(packet, 0);
+    const locked = clock.sample(0).status();
+    try testing.expect(locked.locked and locked.playing);
+    try testing.expectEqual(@as(f32, 1), locked.weight);
+    try testing.expectEqual(@as(f32, 128), locked.bpm);
+    try testing.expectEqual(@as(f32, 1), locked.pulse);
+
+    const mid_fade = clock.sample(stale_ns + fade_ns / 2).status();
+    try testing.expect(!mid_fade.locked);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), mid_fade.weight, 0.001);
+    try testing.expectEqual(@as(f32, 128), mid_fade.bpm);
+
+    try testing.expectEqual(ClockStatus{}, clock.sample(stale_ns + fade_ns).status());
+
+    packet.playing = false;
+    clock.receive(packet, stale_ns + fade_ns + 10 * ms);
+    const paused = clock.sample(stale_ns + fade_ns + 20 * ms).status();
+    try testing.expect(paused.locked and !paused.playing);
+    try testing.expectEqual(@as(f32, 128), paused.bpm);
+    try testing.expectEqual(@as(f32, 0), paused.pulse);
+}
+
+test "suspend-aware BOOTTIME expires stale anchors after >2.25s and invalidates on clock step" {
+    if (builtin.os.tag == .linux and @hasField(posix.CLOCK, "BOOTTIME")) {
+        try testing.expectEqual(posix.CLOCK.BOOTTIME, clock_id);
+    }
+    var receiver = Receiver{
+        .fd = -1,
+        .clocks = .{ .realtime = 1_000 * std.time.ns_per_s, .monotonic = 100 * std.time.ns_per_s },
+    };
+    const start_mono: u64 = 100 * std.time.ns_per_s;
+    receiver.oscillator.receive(downbeat, start_mono);
+    try testing.expect(receiver.oscillator.sample(start_mono + 500 * ms).locked);
+
+    // After a >2.25s suspend where BOOTTIME advances with wall time, the anchor is expired.
+    const post_suspend_mono = start_mono + stale_ns + fade_ns + 50 * ms;
+    const expired = receiver.oscillator.sample(post_suspend_mono);
+    try testing.expect(!expired.locked and expired.weight == 0);
+    try testing.expectEqual(ClockStatus{}, expired.status());
+    try testing.expectEqual(audio.Snapshot{}, expired.merge(.{}));
+
+    // A clock discontinuity (>5ms realtime vs monotonic offset shift, e.g. wall step
+    // or non-BOOTTIME suspend) invalidates the existing anchor and drops pending batch.
+    receiver.oscillator.receive(downbeat, start_mono);
+    try testing.expect(receiver.oscillator.anchor != null);
+    const stepped = Clocks{
+        .realtime = receiver.clocks.realtime + 5 * std.time.ns_per_s,
+        .monotonic = receiver.clocks.monotonic + 10 * ms,
+    };
+    receiver.applyDrained(stepped, stepped, .{ .packet = downbeat, .timestamp = stepped.realtime }, false);
+    try testing.expectEqual(@as(?Oscillator.Anchor, null), receiver.oscillator.anchor);
+}
+
+test "queued stop and restart within 0.5 beat snaps cleanly instead of slewing" {
+    var receiver = try Receiver.init(0);
+    defer receiver.deinit();
+    var address: std.net.Address = undefined;
+    var address_len: posix.socklen_t = @sizeOf(std.net.Address);
+    try posix.getsockname(receiver.fd, &address.any, &address_len);
+    const sender = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(sender);
+    try posix.connect(sender, &address.any, address_len);
+
+    var analyzer: audio.AudioAnalyzer = .{};
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64.000 4 1 1000 artery", 0);
+    try waitForDatagram(receiver.fd);
+    _ = try updateAudio(&receiver, &analyzer);
+    try testing.expectEqual(@as(f64, 64.0), receiver.oscillator.anchor.?.beat);
+    try testing.expectEqual(@as(f64, 0.0), receiver.oscillator.anchor.?.correction);
+
+    // Queue a stop followed immediately by a restart within 0.5 beat before draining.
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64.050 4 0 2000 artery", 0);
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64.250 4 1 3000 artery", 0);
+    try waitForDatagram(receiver.fd);
+    std.Thread.sleep(30 * ms);
+    _ = try updateAudio(&receiver, &analyzer);
+    const snapped = receiver.oscillator.anchor.?;
+    try testing.expect(snapped.playing);
+    try testing.expectEqual(@as(f64, 64.25), snapped.beat);
+    try testing.expectEqual(@as(f64, 0.0), snapped.correction);
+
+    // Without an intervening stop, a small <0.5 beat phase offset still slews normally.
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64.500 4 1 4000 artery", 0);
+    try waitForDatagram(receiver.fd);
+    std.Thread.sleep(30 * ms);
+    _ = try updateAudio(&receiver, &analyzer);
+    const slewed = receiver.oscillator.anchor.?;
+    try testing.expect(slewed.playing);
+    try testing.expect(slewed.correction != 0.0);
 }

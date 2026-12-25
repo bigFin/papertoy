@@ -13,11 +13,18 @@ from wayland_fixture import read_exact
 
 STYLES = ('blend', 'pulse', 'drift', 'strobe', 'heat', 'aurora', 'liquid', 'prism', 'vortex')
 RECIPES = ('none', 'soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
-           'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur')
+           'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur',
+           'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist')
 WIDTH, HEIGHT = 384, 216
 FRAME_COUNT = 8
 GRAY = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(0.35, 0.35, 0.35, 1); }'
 SAGE = b'void mainImage(out vec4 c, in vec2 p) { c = vec4(0.30, 0.62, 0.50, 1); }'
+HIGH_CONTRAST_EVERFOREST = b'''void mainImage(out vec4 c, in vec2 p) {
+    vec2 uv = p / iResolution.xy;
+    float stripes = step(0.5, fract(uv.x * 16.0)) * step(0.5, fract(uv.y * 9.0));
+    float ring = step(0.22, length(uv - 0.5)) * (1.0 - step(0.34, length(uv - 0.5)));
+    c = vec4(mix(vec3(0.06, 0.14, 0.14), vec3(0.52, 0.82, 0.65), max(stripes, ring)), 1.0);
+}'''
 TEXTURED = b'''void mainImage(out vec4 c, in vec2 p) {
     vec2 uv = p / iResolution.xy;
     float waves = sin(uv.x * 55.0 + sin(uv.y * 21.0) * 1.8) * cos(uv.y * 31.0);
@@ -93,8 +100,22 @@ def check(args, cache):
         failures.extend((name, STYLES[style], RECIPES[recipe], value) for value, style, recipe in results if value > limit)
     assert not failures, failures
 
+    # High-contrast Everforest edges must never produce positive R - G drift on the 4 new recipes.
+    def edge_everforest(job):
+        style, recipe = job
+        value = max(red_minus_green(frame) for _, frame in frames(HIGH_CONTRAST_EVERFOREST, style, recipe))
+        return style, recipe, value
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        edge_results = list(pool.map(edge_everforest, product(range(len(STYLES)), (11, 12, 13, 14))))
+    worst_edge, edge_style, edge_recipe = max((v, s, r) for s, r, v in edge_results)
+    print(f'high-contrast everforest: {len(edge_results)} combinations × {FRAME_COUNT} frames; '
+          f'max={worst_edge} (limit 0, e.g. {STYLES[edge_style]} + {RECIPES[edge_recipe]})', flush=True)
+    edge_failures = [(STYLES[s], RECIPES[r], v) for s, r, v in edge_results if v > 0]
+    assert not edge_failures, edge_failures
+
     reference = frames(TEXTURED, None, 0)[0][1]
-    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10)] + [(style, 0) for style in range(5, len(STYLES))]
+    features = [(None, recipe) for recipe in (6, 7, 8, 9, 10, 11, 12, 13, 14)] + [(style, 0) for style in range(5, len(STYLES))]
 
     def bypass(cell):
         style, recipe = cell

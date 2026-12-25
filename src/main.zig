@@ -2166,11 +2166,12 @@ pub fn printUsage() !void {
         \\  --audio-recipe <id> Add one beat filter to a shader or bundle with --audio-reactive
         \\                     soft-glow, pulse-zoom, heat-shift, impact-flash, shock-ring
         \\                     prism-bloom, bass-ripple, kaleido-pulse, film-grain, radial-blur
+        \\                     vignette-pulse, scanline-sync, chroma-split, zoom-twist
         \\  --audio-recipe-strength <f> Strength from 0 to 1 (default varies by recipe)
         \\  --audio-visual-style <s> Requires --audio-visual-reactive (default: blend)
     ++ "\n                     " ++ VisualStyle.names ++ "\n" ++
         \\  --audio-debug      Print live audio analyzer values to the terminal
-        \\  --audio-overlay    Show Bass, Mid, Treble, Energy and a kick dot (standalone)
+        \\  --audio-overlay    Show Bass, Mid, Treble, Energy, kick dot, and beat-clock lock badge (standalone)
         \\  --render-frames WxH  Export RGBA8 frames without a display server or PipeWire (default: 60 fps)
         \\  --audio-wav FILE     Sync to mono/stereo PCM16 or float32 WAV
         \\  --duration SECONDS  Override WAV duration; required for silent export
@@ -2350,6 +2351,7 @@ const Paper = struct {
     /// Global shader attributes (e.g. time, resolution).
     global_attributes: GlobalAttributes,
     audio_hud: ?overlay.Hud,
+    clock_status: beat_clock.ClockStatus = .{},
     /// Whether a new frame should be rendered. True when a frame callback is received (vsync).
     render_frame: bool = false,
     /// Frame callback plus optional frame-rate cap for this surface.
@@ -2416,6 +2418,7 @@ const Paper = struct {
 
         errdefer self.pipeline.destroy(allocator);
         self.audio_hud = if (settings.audio_overlay) try .init() else null;
+        self.clock_status = .{};
 
         self.render_frame = false;
         self.frame_pacing = .{
@@ -2516,7 +2519,7 @@ const Paper = struct {
             self.pipeline.base_pass.frame_rate = self.surface.output.refresh_rate;
         self.global_attributes.bind();
         try self.pipeline.render(snapshot, image);
-        if (self.audio_hud) |*hud| hud.render(snapshot, self.pipeline.base_pass.resolution, self.pipeline.gain);
+        if (self.audio_hud) |*hud| hud.render(snapshot, self.clock_status, self.pipeline.base_pass.resolution, self.pipeline.gain);
 
         // Keep a valid callback for destroy() even if allocating its successor fails.
         const callback = try self.surface.requestAnimationFrame();
@@ -3320,7 +3323,8 @@ pub fn main() !u8 {
         const now = try std.time.Instant.now();
         const now_ns = now.since(std.mem.zeroes(std.time.Instant));
 
-        const audio_snapshot = try beat_clock.updateAudio(clock, &audio_analyzer);
+        const audio_update = try beat_clock.updateAudioWithClock(clock, &audio_analyzer);
+        const audio_snapshot = audio_update.snapshot;
         if (options.options.@"audio-debug" and now_ns >= next_audio_debug_ns) {
             logAudioDebug(&audio_analyzer, audio_snapshot);
             next_audio_debug_ns = now_ns + std.time.ns_per_s;
@@ -3338,6 +3342,7 @@ pub fn main() !u8 {
                 continue;
             }
             if (paper.frameDue(now_ns, &smallest_frame_cap_sleep_time)) {
+                paper.clock_status = audio_update.clock;
                 const first = !paper.presented;
                 // Keep rendering the old state, but defer any pending size
                 // change until the reservation has been installed or dropped.

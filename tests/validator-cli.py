@@ -16,9 +16,11 @@ env = dict(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
            __EGL_VENDOR_LIBRARY_FILENAMES=str(a.mesa_vendor))
 good = (Path(__file__).with_name('fixtures') / 'Cyan field.glsl').read_bytes()
 effect_names = ('glow_grade', 'pulse_zoom', 'heat_shift', 'impact_flash', 'shock_ring',
-                'prism_bloom', 'bass_ripple', 'kaleido_pulse', 'film_grain', 'radial_blur')
+                'prism_bloom', 'bass_ripple', 'kaleido_pulse', 'film_grain', 'radial_blur',
+                'vignette_pulse', 'scanline_sync', 'chroma_split', 'zoom_twist')
 recipe_ids = ('soft-glow', 'pulse-zoom', 'heat-shift', 'impact-flash', 'shock-ring',
-              'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur')
+              'prism-bloom', 'bass-ripple', 'kaleido-pulse', 'film-grain', 'radial-blur',
+              'vignette-pulse', 'scanline-sync', 'chroma-split', 'zoom-twist')
 for flag in ('--list-effects', '--help'):
     result = subprocess.run([a.renderer.resolve(), flag], capture_output=True, env=env, timeout=8)
     text = (result.stdout + result.stderr).decode()
@@ -27,7 +29,7 @@ for flag in ('--list-effects', '--help'):
         assert all(name in text for name in effect_names), (flag, text)
     else:
         assert 'blend, pulse, drift, strobe, heat, aurora, liquid, prism, vortex' in text, (flag, text)
-print('help and effect listing cover ten recipes and nine visual styles')
+print('help and effect listing cover fourteen recipes and nine visual styles')
 limit = 1024 * 1024
 line_and_texture = b'''#if __LINE__ != 49
 #error first user line must be 49
@@ -198,7 +200,7 @@ tex = frames(texture_shader, *beat, '--preview-test-beat-channel0', mode='--prev
 assert tex[0][1][:3] == bytes((255, 255, 0)) and all(frame[2] > 0 for _, frame in tex[1:])
 assert tex[1][1] != tex[2][1]
 assert frames(good, '--preview-test-beat', '013200000064008700640000', count=1)[0][1][:4] == bytes((0, 128, 128, 255))
-for recipe in range(1, 11):
+for recipe in range(1, 15):
     record = params[:8] + f'{recipe:02x}' + params[10:]
     samples = frames(b'void mainImage(out vec4 c,in vec2 p){c=vec4(.6,.5,.4,1);}',
                      '--preview-test-beat', record, '--preview-meter', count=6)
@@ -209,13 +211,13 @@ if a.audio_shader:
     assert all(sum(abs(x-y) > 3 for x, y in zip(left[1], right[1])) > 1000
                for left, right in zip(live, live[1:]))
     print('changing audio frames:', a.audio_shader)
-print('meter matches all eight uniforms; live texture, gain and ten recipes passed')
+print('meter matches all eight uniforms; live texture, gain and fourteen recipes passed')
 
 bad = [[mode, *flag] for mode in ['--validate-glsl', '--preview-glsl', '--export-still', '--screensaver', '--demo']
        for flag in [beat[:2], ['--preview-test-beat-channel0'], ['--preview-meter']]]
 bad += [['--preview-live-glsl', '--preview-test-beat', text]
         for text in [params[:-1], params + '0', 'gg' + params[2:], '02' + params[2:], params[:-1] + '1',
-                     params[:6] + '09' + params[8:], params[:8] + '0b' + params[10:]]]
+                     params[:6] + '09' + params[8:], params[:8] + '0f' + params[10:]]]
 bad += [['--preview-live-glsl', '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--bundle', *beat, '--preview-test-beat-channel0'],
         ['--preview-live-glsl', '--preview-meter', '--preview-meter']]

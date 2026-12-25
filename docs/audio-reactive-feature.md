@@ -144,9 +144,10 @@ It rejects target pins, overlays and debug output. To select `blend`, `pulse`,
 brightens the center. These styles take their highlights from the shader's colors.
 Without an audio channel, standalone time and visual switches can
 start capture on their own. `--no-audio` prevents capture even with modulation enabled.
-The ten recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
-`shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, and `radial-blur`.
-They require `--audio-reactive` without `--no-audio`.
+The fourteen recipes are `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`,
+`shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, `radial-blur`,
+`vignette-pulse`, `scanline-sync`, `chroma-split`, and `zoom-twist`.
+They require `--audio-reactive` without `--no-audio` (or `--beat-clock`).
 For pipelines, set strengths in the pipeline file.
 
 ### Pipeline Postprocess Effects
@@ -172,6 +173,10 @@ set is:
 - `kaleido_pulse`: mirrored radial folds that blend in on musical peaks
 - `film_grain`: monochrome grain and palette-aware edge lift driven by energy and treble
 - `radial_blur`: outward zoom trails and a palette-aware glow on kicks
+- `vignette_pulse`: breathing dark and luminous edge vignette synced to the beat
+- `scanline_sync`: subtle CRT phosphor scanline shimmer synced to beat and energy
+- `chroma_split`: radial and horizontal RGB micro-dispersion on kick impacts (zero shift at rest)
+- `zoom_twist`: gentle micro-rotation and zoom sway on beat impacts with smooth edge clamping
 
 Custom postprocess passes use `kind = postprocess` with `path = "file.glsl"`.
 They receive the previous pass as `uInputTexture`, normalized `vUv`
@@ -186,7 +191,9 @@ papertoy --pipeline pipelines/desktop-audio-post.example.toml --audio-overlay
 
 This draws a translucent pill in the bottom-left corner. The four bars show
 Bass, Mid, Treble, and Energy from left to right. The dot at the right pulses
-on kicks. The HUD is opt-in and not available in managed mode or offline
+on kicks. When `--beat-clock` is locked, the pill smoothly expands to show a
+pulsing sync dot and `LOCK <BPM>` readout, fading out when unlocked or stale.
+The HUD is opt-in and not available in managed mode or offline
 exports. The overlay can enable capture only without an audio channel and
 without `--no-audio`.
 

@@ -305,6 +305,10 @@ test "zero-strength built-ins do not determine intermediate draws or final opaci
         .{ .effect = .prism_bloom, .strength = 0 },
         .{ .effect = .bass_ripple, .strength = -0.25 },
         .{ .effect = .kaleido_pulse, .strength = 0 },
+        .{ .effect = .vignette_pulse, .strength = 0 },
+        .{ .effect = .scanline_sync, .strength = 0 },
+        .{ .effect = .chroma_split, .strength = 0 },
+        .{ .effect = .zoom_twist, .strength = 0 },
     };
     try std.testing.expectEqual(@as(?usize, null), lastDrawnPass(&passes));
     for (passes) |pass| try std.testing.expect(!drawsPostPass(pass.effect, pass.strength));
@@ -312,6 +316,9 @@ test "zero-strength built-ins do not determine intermediate draws or final opaci
     passes[1].strength = 0.5;
     try std.testing.expectEqual(@as(?usize, 1), lastDrawnPass(&passes));
     try std.testing.expect(drawsPostPass(passes[1].effect, passes[1].strength));
+    passes[6].strength = 0.7;
+    try std.testing.expectEqual(@as(?usize, 6), lastDrawnPass(&passes));
+    passes[6].strength = 0;
     passes[0].effect = null;
     try std.testing.expect(drawsPostPass(passes[0].effect, passes[0].strength));
     passes[1].strength = 0;

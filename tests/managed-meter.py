@@ -99,7 +99,7 @@ def new_render_params(d, version, path):
                resolution=resolution, reply_timeout=20) as (_, _, send):
         send(6, 1, 0x87)
         send(4, 1, 0x97, bytes.fromhex('016402090664008700640000'))  # style 9
-        send(5, 2, 0x97, bytes.fromhex('016402060b64008700640000') + candidate)  # recipe 11
+        send(5, 2, 0x97, bytes.fromhex('016402060f64008700640000') + candidate)  # recipe 15
         prism = bytes.fromhex('013202050664008700640000')  # aurora, prism-bloom
         send(4, 3, 0x85, prism)
         f.pixels(d, name + '-prepared', f.TARGET, (255, 0, 255))
@@ -124,6 +124,10 @@ def new_render_params(d, version, path):
         f.pixels(d, name + '-vortex-style-swapped', f.TARGET, f.CYAN)
         send(2, 7, 0x82)
         f.pixels(d, name + '-vortex-style-final', f.TARGET, f.CYAN)
+        for seq, recipe_id in enumerate((11, 12, 13, 14), 8):
+            send(4, seq, 0x85, bytes.fromhex(f'01640208{recipe_id:02x}64008700640000'))
+            send(2, seq, 0x82)
+            f.pixels(d, f'{name}-recipe-{recipe_id}', f.TARGET, f.CYAN)
 
 
 def tone(d, seconds=10):

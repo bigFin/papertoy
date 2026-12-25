@@ -450,10 +450,101 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\    return gradeWithCoverage(source, source.rgb + themeAccent(source.rgb) * glow);
     \\}
     \\
+    \\vec4 applyVignettePulse(vec2 uv) {
+    \\    float pulse = clamp((0.68 * uAudioVisualizer.x + 0.52 * uAudioState.x + 0.30 * uAudioVisualizer.y) * uStrength, 0.0, 1.0);
+    \\    if (pulse <= 0.0) return sampleInput(uv);
+    \\    vec4 source = sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    float radius = length((uv - 0.5) * aspect);
+    \\    float inner = mix(0.42, 0.24, pulse);
+    \\    float outer = mix(0.88, 0.68, pulse);
+    \\    float edgeMask = smoothstep(inner, outer, radius);
+    \\    float darken = 1.0 - edgeMask * (0.48 * pulse);
+    \\    float rimBand = smoothstep(inner - 0.10, inner + 0.06, radius) * (1.0 - smoothstep(inner + 0.06, outer + 0.08, radius));
+    \\    float centerLift = (1.0 - smoothstep(0.0, 0.55, radius)) * (0.14 * pulse);
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    vec3 color = source.rgb * darken + accent * (centerLift + 0.12 * pulse * rimBand);
+    \\    return gradeWithCoverage(source, color);
+    \\}
+    \\
+    \\vec4 applyScanlineSync(vec2 uv) {
+    \\    float drive = clamp((0.55 * uAudioVisualizer.y + 0.45 * uAudioState.x + 0.35 * uAudioBands.w) * uStrength, 0.0, 1.0);
+    \\    if (drive <= 0.0) return sampleInput(uv);
+    \\    vec4 source = sampleInput(uv);
+    \\    float period = clamp(min(uResolution.x, uResolution.y) / 320.0, 1.5, 4.0) * 2.0;
+    \\    float scan = 0.5 + 0.5 * cos(gl_FragCoord.y * (6.2831853 / period));
+    \\    float sweep = 0.5 + 0.5 * sin(uv.y * 12.56637 - uTime * 3.5);
+    \\    float shimmer = mix(0.65, 1.0, sweep);
+    \\    float depth = (0.14 + 0.22 * drive) * drive;
+    \\    float modulation = 1.0 - depth * (1.0 - scan);
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    float luma = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+    \\    float beatBoost = clamp(uAudioState.x * uStrength, 0.0, 1.0);
+    \\    float glow = scan * shimmer * (0.045 + 0.095 * beatBoost) * drive * (0.35 + 0.65 * luma);
+    \\    vec3 color = source.rgb * modulation + accent * glow;
+    \\    return gradeWithCoverage(source, color);
+    \\}
+    \\
+    \\vec4 applyChromaSplit(vec2 uv) {
+    \\    const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+    \\    float kick = clamp((0.75 * uAudioVisualizer.x + 0.55 * uAudioState.x) * uStrength, 0.0, 1.0);
+    \\    if (kick <= 0.0) return sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    vec2 radialDir = radius > 1e-4 ? (p / radius) : vec2(1.0, 0.0);
+    \\    vec2 disp = (radialDir * (0.35 + 0.95 * radius) + vec2(0.45, 0.0)) / aspect;
+    \\    float mag = (0.008 + 0.010 * clamp(uAudioBands.w, 0.0, 1.0)) * kick;
+    \\    vec2 offset = disp * mag;
+    \\    vec4 tapOut = sampleInput(uv + offset);
+    \\    vec4 tapMid = sampleInput(uv);
+    \\    vec4 tapIn = sampleInput(uv - offset);
+    \\    // Stay strictly within the scene's own palette even across high-contrast
+    \\    // edges: split along the theme's warm/cool hue axis instead of pairing
+    \\    // mismatched luminances across raw R/G/B channels.
+    \\    vec4 base = mix(tapMid, 0.5 * (tapOut + tapIn), 0.28 * kick);
+    \\    float lumaMid = dot(tapMid.rgb, lumaWeights);
+    \\    float edgeOut = max(dot(tapOut.rgb, lumaWeights) - lumaMid, 0.0);
+    \\    float edgeIn = max(dot(tapIn.rgb, lumaWeights) - lumaMid, 0.0);
+    \\    vec3 accent = themeAccent(base.rgb);
+    \\    float spread = 0.22 * kick;
+    \\    vec3 warmFringe = rotateHue(accent, -spread);
+    \\    vec3 coolFringe = rotateHue(accent, spread);
+    \\    float edge = smoothstep(0.10, 0.75, radius);
+    \\    float luma = dot(base.rgb, lumaWeights);
+    \\    vec3 color = mix(vec3(luma), base.rgb, 1.0 + 0.16 * kick);
+    \\    color += (warmFringe * edgeOut + coolFringe * edgeIn) * (0.48 * kick);
+    \\    color += accent * (0.065 * kick * (0.45 + 0.55 * edge));
+    \\    return gradeWithCoverage(base, color);
+    \\}
+    \\
+    \\vec4 applyZoomTwist(vec2 uv) {
+    \\    float sway = clamp((0.68 * uAudioVisualizer.x + 0.50 * uAudioState.x + 0.25 * uAudioVisualizer.y) * uStrength, 0.0, 1.0);
+    \\    if (sway <= 0.0) return sampleInput(uv);
+    \\    vec2 aspect = uResolution / max(min(uResolution.x, uResolution.y), 1.0);
+    \\    vec2 p = (uv - 0.5) * aspect;
+    \\    float radius = length(p);
+    \\    vec2 edgeDist = min(uv, 1.0 - uv);
+    \\    float edgeEase = smoothstep(0.0, 0.14, min(edgeDist.x, edgeDist.y));
+    \\    float zoom = 1.0 - (0.065 * sway * (0.4 + 0.6 * edgeEase));
+    \\    float theta = sin(uTime * 1.85 + 0.55) * (0.055 * sway * edgeEase);
+    \\    float cs = cos(theta);
+    \\    float sn = sin(theta);
+    \\    vec2 rotated = vec2(p.x * cs - p.y * sn, p.x * sn + p.y * cs) * zoom;
+    \\    vec2 sampleUv = clamp(rotated / aspect + 0.5, vec2(0.0), vec2(1.0));
+    \\    vec4 source = sampleInput(sampleUv);
+    \\    vec3 accent = themeAccent(source.rgb);
+    \\    float luma = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+    \\    vec3 color = mix(vec3(luma), source.rgb, 1.0 + 0.14 * sway);
+    \\    color = ((color - 0.5) * (1.0 + 0.16 * sway)) + 0.5;
+    \\    color += accent * (0.055 * sway * (1.0 - smoothstep(0.10, 0.85, radius)));
+    \\    return gradeWithCoverage(source, color);
+    \\}
+    \\
     \\void main() {
     \\    // Share the frame taps before dispatch. Otherwise Mesa inlines and
     \\    // compiles the same texture-sampling loop separately for every recipe.
-    \\    if (uEffect >= 0 && uEffect <= 9 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
+    \\    if (uEffect >= 0 && uEffect <= 13 && uEffect != 1 && (uEffect != 4 || uShockStrength > 0.0)
     \\        && (uEffect < 5 || uStrength > 0.0)) {
     \\        framePalette = sampleThemePalette();
     \\    }
@@ -478,6 +569,14 @@ const POST_PROCESS_FRAGMENT_SOURCE =
     \\        result = applyFilmGrain(vUv);
     \\    } else if (uEffect == 9) {
     \\        result = applyRadialBlur(vUv);
+    \\    } else if (uEffect == 10) {
+    \\        result = applyVignettePulse(vUv);
+    \\    } else if (uEffect == 11) {
+    \\        result = applyScanlineSync(vUv);
+    \\    } else if (uEffect == 12) {
+    \\        result = applyChromaSplit(vUv);
+    \\    } else if (uEffect == 13) {
+    \\        result = applyZoomTwist(vUv);
     \\    } else {
     \\        result = sampleInput(vUv);
     \\    }
@@ -668,7 +767,7 @@ pub const PostProcessPass = struct {
         var audio_uniforms = raw.withEffectStrength(self.strength);
         if (self.effect) |effect| switch (effect) {
             // These recipes apply uStrength to raw drivers in GLSL, once.
-            .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur => audio_uniforms = raw,
+            .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist => audio_uniforms = raw,
             else => {
                 audio_uniforms.bands[1] *= self.strength;
                 audio_uniforms.state[0] *= self.strength;
@@ -701,3 +800,229 @@ pub const PostProcessPass = struct {
         gl.drawElements(.triangles, 6, .unsigned_byte, 0);
     }
 };
+
+const TestVec3 = struct {
+    r: f32,
+    g: f32,
+    b: f32,
+
+    fn chroma(self: TestVec3) f32 {
+        return @max(self.r, @max(self.g, self.b)) - @min(self.r, @min(self.g, self.b));
+    }
+
+    fn luma(self: TestVec3) f32 {
+        return self.r * 0.2126 + self.g * 0.7152 + self.b * 0.0722;
+    }
+
+    fn mix(a: TestVec3, b: TestVec3, t: f32) TestVec3 {
+        return .{
+            .r = a.r + (b.r - a.r) * t,
+            .g = a.g + (b.g - a.g) * t,
+            .b = a.b + (b.b - a.b) * t,
+        };
+    }
+
+    fn scale(self: TestVec3, s: f32) TestVec3 {
+        return .{ .r = self.r * s, .g = self.g * s, .b = self.b * s };
+    }
+
+    fn add(a: TestVec3, b: TestVec3) TestVec3 {
+        return .{ .r = a.r + b.r, .g = a.g + b.g, .b = a.b + b.b };
+    }
+
+    fn clampNonNeg(self: TestVec3) TestVec3 {
+        return .{ .r = @max(self.r, 0), .g = @max(self.g, 0), .b = @max(self.b, 0) };
+    }
+};
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
+    const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn evalThemeAccent(frame_palette: TestVec3, max_chroma: f32, local_color: TestVec3) TestVec3 {
+    const local_chroma = local_color.chroma();
+    const blended = TestVec3.mix(frame_palette, local_color, 0.35);
+    const peak = @max(blended.r, @max(blended.g, blended.b));
+    const dir: TestVec3 = if (peak > 1e-4)
+        .{ .r = blended.r / peak, .g = blended.g / peak, .b = blended.b / peak }
+    else
+        .{ .r = 1, .g = 1, .b = 1 };
+    const tint = smoothstep(0.02, 0.22, @max(max_chroma, local_chroma));
+    const white = TestVec3{ .r = 1, .g = 1, .b = 1 };
+    return TestVec3.mix(white, TestVec3.mix(white, dir, 0.78), tint);
+}
+
+fn evalSplitThemeChannels(red: TestVec3, green: TestVec3, blue: TestVec3) TestVec3 {
+    const chroma = @max(red.chroma(), @max(green.chroma(), blue.chroma()));
+    const split = smoothstep(0.004, 0.028, chroma);
+    const avg = TestVec3{
+        .r = (red.r + green.r + blue.r) / 3.0,
+        .g = (red.g + green.g + blue.g) / 3.0,
+        .b = (red.b + green.b + blue.b) / 3.0,
+    };
+    return TestVec3.mix(avg, .{ .r = red.r, .g = green.g, .b = blue.b }, split);
+}
+
+fn evalRotateHue(c: TestVec3, angle: f32) TestVec3 {
+    const k: f32 = 0.57735027;
+    const cs = @cos(angle);
+    const sn = @sin(angle);
+    const dot_kc = k * (c.r + c.g + c.b);
+    const cross_r = k * (c.b - c.g);
+    const cross_g = k * (c.r - c.b);
+    const cross_b = k * (c.g - c.r);
+    return (TestVec3{
+        .r = c.r * cs + cross_r * sn + k * dot_kc * (1.0 - cs),
+        .g = c.g * cs + cross_g * sn + k * dot_kc * (1.0 - cs),
+        .b = c.b * cs + cross_b * sn + k * dot_kc * (1.0 - cs),
+    }).clampNonNeg();
+}
+
+fn evalChromaSplitTaps(frame_palette: TestVec3, max_chroma: f32, tap_out: TestVec3, tap_mid: TestVec3, tap_in: TestVec3, radius: f32, strength: f32, s: AudioSnapshot) TestVec3 {
+    const kick = std.math.clamp((0.75 * s.impact + 0.55 * s.beat) * strength, 0.0, 1.0);
+    if (kick <= 0.0) return tap_mid;
+    const avg_outer = TestVec3{
+        .r = 0.5 * (tap_out.r + tap_in.r),
+        .g = 0.5 * (tap_out.g + tap_in.g),
+        .b = 0.5 * (tap_out.b + tap_in.b),
+    };
+    const base = TestVec3.mix(tap_mid, avg_outer, 0.28 * kick);
+    const luma_mid = tap_mid.luma();
+    const edge_out = @max(tap_out.luma() - luma_mid, 0.0);
+    const edge_in = @max(tap_in.luma() - luma_mid, 0.0);
+    const accent = evalThemeAccent(frame_palette, max_chroma, base);
+    const spread = 0.22 * kick;
+    const warm_fringe = evalRotateHue(accent, -spread);
+    const cool_fringe = evalRotateHue(accent, spread);
+    const edge = smoothstep(0.10, 0.75, radius);
+    const l = base.luma();
+    const luma_vec = TestVec3{ .r = l, .g = l, .b = l };
+    const sat = TestVec3.mix(luma_vec, base, 1.0 + 0.16 * kick);
+    const fringe = warm_fringe.scale(edge_out).add(cool_fringe.scale(edge_in)).scale(0.48 * kick);
+    return sat.add(fringe).add(accent.scale(0.065 * kick * (0.45 + 0.55 * edge))).clampNonNeg();
+}
+
+fn evalNewRecipe(effect: PostProcessEffect, base: TestVec3, radius: f32, scan: f32, strength: f32, s: AudioSnapshot) TestVec3 {
+    const accent = evalThemeAccent(base, base.chroma(), base);
+    return switch (effect) {
+        .vignette_pulse => {
+            const pulse = std.math.clamp((0.68 * s.impact + 0.52 * s.beat + 0.30 * s.energy) * strength, 0.0, 1.0);
+            if (pulse <= 0.0) return base;
+            const inner = 0.42 + (0.24 - 0.42) * pulse;
+            const outer = 0.88 + (0.68 - 0.88) * pulse;
+            const edge_mask = smoothstep(inner, outer, radius);
+            const darken = 1.0 - edge_mask * (0.48 * pulse);
+            const rim_band = smoothstep(inner - 0.10, inner + 0.06, radius) * (1.0 - smoothstep(inner + 0.06, outer + 0.08, radius));
+            const center_lift = (1.0 - smoothstep(0.0, 0.55, radius)) * (0.14 * pulse);
+            return base.scale(darken).add(accent.scale(center_lift + 0.12 * pulse * rim_band)).clampNonNeg();
+        },
+        .scanline_sync => {
+            const drive = std.math.clamp((0.55 * s.energy + 0.45 * s.beat + 0.35 * s.treble) * strength, 0.0, 1.0);
+            if (drive <= 0.0) return base;
+            const depth = (0.14 + 0.22 * drive) * drive;
+            const modulation = 1.0 - depth * (1.0 - scan);
+            const beat_boost = std.math.clamp(s.beat * strength, 0.0, 1.0);
+            const glow = scan * (0.045 + 0.095 * beat_boost) * drive * (0.35 + 0.65 * base.luma());
+            return base.scale(modulation).add(accent.scale(glow)).clampNonNeg();
+        },
+        .chroma_split => evalChromaSplitTaps(base, base.chroma(), base, base, base, radius, strength, s),
+        .zoom_twist => {
+            const sway = std.math.clamp((0.68 * s.impact + 0.50 * s.beat + 0.25 * s.energy) * strength, 0.0, 1.0);
+            if (sway <= 0.0) return base;
+            const l = base.luma();
+            const luma_vec = TestVec3{ .r = l, .g = l, .b = l };
+            const sat = TestVec3.mix(luma_vec, base, 1.0 + 0.14 * sway);
+            const contrast = TestVec3{
+                .r = (sat.r - 0.5) * (1.0 + 0.16 * sway) + 0.5,
+                .g = (sat.g - 0.5) * (1.0 + 0.16 * sway) + 0.5,
+                .b = (sat.b - 0.5) * (1.0 + 0.16 * sway) + 0.5,
+            };
+            return contrast.add(accent.scale(0.055 * sway * (1.0 - smoothstep(0.10, 0.85, radius)))).clampNonNeg();
+        },
+        else => unreachable,
+    };
+}
+
+test "new beat recipes wire GLSL dispatch, preserve zero-strength and rest bypass, and satisfy theme harmony" {
+    // Verify built-in GLSL source dispatches all 4 new recipes (uEffect 10..13).
+    for ([_][]const u8{
+        "applyVignettePulse",
+        "applyScanlineSync",
+        "applyChromaSplit",
+        "applyZoomTwist",
+        "uEffect == 10",
+        "uEffect == 11",
+        "uEffect == 12",
+        "uEffect == 13",
+        "uEffect <= 13",
+    }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, POST_PROCESS_FRAGMENT_SOURCE, needle) != null);
+    }
+
+    const new_recipes = [_]PostProcessEffect{ .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist };
+    const gray = TestVec3{ .r = 0.35, .g = 0.35, .b = 0.35 };
+    const everforest = TestVec3{ .r = 0.30, .g = 0.62, .b = 0.50 };
+    const peak = AudioSnapshot{ .level = 0.9, .bass = 0.95, .mid = 0.6, .treble = 0.85, .beat = 1.0, .active = 1.0, .impact = 1.0, .energy = 0.9, .drive = 0.85, .brightness = 0.8 };
+    const rest = AudioSnapshot{};
+
+    for (new_recipes) |recipe| {
+        for ([_]f32{ 0.0, 0.25, 0.5, 0.85 }) |radius| {
+            for ([_]f32{ 0.0, 0.5, 1.0 }) |scan| {
+                // Zero-strength bypass and rest-state zero shift.
+                try std.testing.expectEqual(everforest, evalNewRecipe(recipe, everforest, radius, scan, 0.0, peak));
+                try std.testing.expectEqual(everforest, evalNewRecipe(recipe, everforest, radius, scan, 1.0, rest));
+                try std.testing.expectEqual(gray, evalNewRecipe(recipe, gray, radius, scan, 0.0, peak));
+                try std.testing.expectEqual(gray, evalNewRecipe(recipe, gray, radius, scan, 1.0, rest));
+
+                // Grayscale stays strictly achromatic (0 chroma).
+                const gray_out = evalNewRecipe(recipe, gray, radius, scan, 1.0, peak);
+                try std.testing.expectApproxEqAbs(@as(f32, 0.0), gray_out.chroma(), 1e-6);
+
+                // Everforest sage stays strictly in-palette (no foreign orange/blue hues).
+                const sage_out = evalNewRecipe(recipe, everforest, radius, scan, 1.0, peak);
+                try std.testing.expect(sage_out.r <= sage_out.g);
+                try std.testing.expect(sage_out.b <= sage_out.g);
+            }
+        }
+    }
+
+    // Textured grayscale taps through splitThemeChannels and chroma_split keep exact 0 chroma.
+    const textured_gray = evalSplitThemeChannels(
+        .{ .r = 0.20, .g = 0.20, .b = 0.20 },
+        .{ .r = 0.55, .g = 0.55, .b = 0.55 },
+        .{ .r = 0.85, .g = 0.85, .b = 0.85 },
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), textured_gray.chroma(), 1e-6);
+
+    const gray_edge = evalChromaSplitTaps(
+        gray,
+        0.0,
+        .{ .r = 0.92, .g = 0.92, .b = 0.92 },
+        .{ .r = 0.08, .g = 0.08, .b = 0.08 },
+        .{ .r = 0.08, .g = 0.08, .b = 0.08 },
+        0.6,
+        1.0,
+        peak,
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), gray_edge.chroma(), 1e-6);
+
+    // High-contrast Everforest edges (bright sage adjacent to dark sage/teal) must
+    // stay strictly in-palette (zero positive R - G drift) across all tap orderings.
+    const bright_sage = TestVec3{ .r = 0.52, .g = 0.82, .b = 0.65 };
+    const dark_sage = TestVec3{ .r = 0.06, .g = 0.14, .b = 0.14 };
+    const deep_teal = TestVec3{ .r = 0.08, .g = 0.18, .b = 0.19 };
+    const edge_cases = [_][3]TestVec3{
+        .{ bright_sage, dark_sage, dark_sage },
+        .{ dark_sage, dark_sage, bright_sage },
+        .{ bright_sage, deep_teal, dark_sage },
+        .{ dark_sage, bright_sage, deep_teal },
+        .{ bright_sage, dark_sage, bright_sage },
+    };
+    for (edge_cases) |taps| {
+        for ([_]f32{ 0.1, 0.5, 0.9 }) |radius| {
+            const out = evalChromaSplitTaps(everforest, everforest.chroma(), taps[0], taps[1], taps[2], radius, 1.0, peak);
+            try std.testing.expect(out.r - out.g <= 0.0);
+        }
+    }
+}

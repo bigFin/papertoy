@@ -17,7 +17,7 @@ pub const RenderParams = struct {
 
     pub const size = 12;
     const styles = [_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid, .prism, .vortex };
-    const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur };
+    const recipes = [_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist };
 
     pub fn gain(self: RenderParams) f32 {
         return percent(self.brightness);
@@ -59,8 +59,8 @@ pub const RenderParams = struct {
     }
 };
 
-test "all 99 style and recipe pairs keep their 12-byte wire order" {
-    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur }, 0..) |recipe, r| {
+test "all 135 style and recipe pairs keep their 12-byte wire order" {
+    for ([_]?Effect{ null, .glow_grade, .pulse_zoom, .heat_shift, .impact_flash, .shock_ring, .prism_bloom, .bass_ripple, .kaleido_pulse, .film_grain, .radial_blur, .vignette_pulse, .scanline_sync, .chroma_split, .zoom_twist }, 0..) |recipe, r| {
         for ([_]shader.VisualStyle{ .blend, .pulse, .drift, .strobe, .heat, .aurora, .liquid, .prism, .vortex }, 0..) |style, s| {
             const record = [_]u8{ 1, 78, 3, @intCast(s), @intCast(r), 33, 0, 135, 3, 232, 0, 0 };
             const params = try RenderParams.decode(&record, true);
@@ -78,7 +78,7 @@ test "reject malformed params and audio requests without capture" {
     const valid = [_]u8{ 1, 100, 0, 4, 0, 100, 3, 232, 3, 232, 0, 0 };
     _ = try RenderParams.decode(&valid, false);
     try std.testing.expectError(error.InvalidParams, RenderParams.decode(valid[0..11], true));
-    for ([_]u8{ 2, 101, 4, 9, 11, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
+    for ([_]u8{ 2, 101, 4, 9, 15, 101, 4, 233, 4, 233, 1, 1 }, 0..) |bad, i| {
         var bytes = valid;
         bytes[i] = bad;
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
@@ -86,6 +86,11 @@ test "reject malformed params and audio requests without capture" {
     for (9..256) |bad_style| {
         var bytes = valid;
         bytes[3] = @intCast(bad_style);
+        try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
+    }
+    for (15..256) |bad_recipe| {
+        var bytes = valid;
+        bytes[4] = @intCast(bad_recipe);
         try std.testing.expectError(error.InvalidParams, RenderParams.decode(&bytes, true));
     }
     for ([_]usize{ 2, 4 }) |i| {

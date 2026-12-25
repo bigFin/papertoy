@@ -781,6 +781,35 @@ void mainImage(out vec4 c, in vec2 p) {
             passed('beat-clock text lock, stale fade, JSON relock, stop and no capture',
                    pulse=beat, fade=faded, bar=downbeat)
 
+        hud_probe = desktop.root / 'hud-state.so'
+        desktop.run('cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+                    Path(__file__).resolve().with_name('audio-overlay-state.c'), '-o', hud_probe, '-ldl')
+        ground_shader = paint(desktop, 'beat-clock-hud', 'void mainImage(out vec4 c, in vec2 p) { c = vec4(128, 104, 80, 255) / 255.0; }')
+        ground = (128, 104, 80)
+        address = ephemeral_clock_address()
+        # At NATIVE 800x600: scale=0.75, margin=9. Base pill ends at x=87;
+        # expanded LOCK <BPM> badge spans x=87..150, y_x11=560..590.
+        badge_px = (120, 575)
+        glass_px = (60, 575)
+        with app('beat-clock-hud', '--beat-clock', str(address[1]), '--no-audio',
+                 '--audio-overlay', '--frame-rate', '60', ground_shader,
+                 extra={'PATH': str(desktop.cwd), 'LD_PRELOAD': str(hud_probe)}) as proc:
+            f.until('beat-clock HUD window', x11.paper)
+            f.until('beat-clock HUD idle glass and bare badge zone',
+                    lambda: x11.pixel(x11.root, *glass_px) != ground and x11.pixel(x11.root, *badge_px) == ground, timeout=6)
+            log_text = (desktop.logs / 'beat-clock-hud.log').read_text()
+            f.require('HUD restored GL state: 1 0 1 0 0' in log_text.splitlines(), f'missing HUD GL state check: {log_text}')
+            udp.sendto(b'PAPERBEAT/1 124 64 4 1 1000 artery', address)
+            locked_color = f.until('beat-clock HUD lock badge visible',
+                                   lambda: (c := x11.pixel(x11.root, *badge_px)) != ground and c, timeout=2)
+            f.until('beat-clock HUD lock badge fades back to bare wallpaper when stale',
+                    lambda: x11.pixel(x11.root, *badge_px) == ground, timeout=4.5)
+            f.require(not marker.exists(), 'clock+overlay mode started a PipeWire tool')
+            proc.terminate()
+            exited(proc, 0)
+            passed('beat-clock HUD lock badge expands, restores GL state, and fades on stale',
+                   badge_pixel=locked_color, settled=ground)
+
         pipeline = desktop.root / 'beat-clock-source.toml'
         config = f'''[[passes]]
 kind = base

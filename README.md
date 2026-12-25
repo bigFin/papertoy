@@ -147,11 +147,11 @@ selects PT v2 for transactional whole-graph swaps across outputs. See the
 - `--beat-clock [PORT]`: Sync shader beats to a local transport without opening audio capture. Add `--audio-reactive` for live bands and FFT alongside the transport pulses.
 - `--audio-time-reactive` modulates `iTime`. `--audio-time-strength <f>` defaults to `1.35`.
 - `--audio-visual-reactive` adds coordinate and color modulation. `--audio-visual-strength <f>` defaults to `1.0`. Both time and visual strengths accept finite values from `0` through `10` inclusive.
-- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, or `radial-blur`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value.
+- `--audio-reactive --audio-recipe <id>` adds a beat filter to a shader or bundle. Choose from 14 theme-harmonious recipes: `soft-glow`, `pulse-zoom`, `heat-shift`, `impact-flash`, `shock-ring`, `prism-bloom`, `bass-ripple`, `kaleido-pulse`, `film-grain`, `radial-blur`, `vignette-pulse`, `scanline-sync`, `chroma-split`, or `zoom-twist`. `--audio-recipe-strength <f>` accepts `0` through `1` inclusive and defaults to the selected effect's value (strength `0` performs an exact direct bypass).
 
 - `--audio-visual-style <style>` selects `blend` (default), `pulse`, `drift`, `strobe`, `heat`, `aurora`, `liquid`, `prism`, or `vortex`. It requires `--audio-visual-reactive`; with `--no-audio`, it also requires `--beat-clock`.
 - `--no-audio`: Disable capture, including for the demo and pipelines.
-- `--audio-overlay`: Show Bass, Mid, Treble, Energy, and a kick indicator in a translucent bottom-left HUD. Standalone rendering only.
+- `--audio-overlay`: Show Bass, Mid, Treble, Energy, and a kick indicator in a translucent bottom-left HUD. When `--beat-clock` is locked, the pill smoothly expands to display a pulsing sync dot and `LOCK <BPM>` badge, fading out when unlocked or stale. Standalone rendering only.
 
 Strengths reject a minus sign, even on zero, and never turn on capture or effects by themselves. Managed rendering
 supports these same strengths. Managed `--audio-reactive` monitors only playback
