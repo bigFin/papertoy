@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+
+env:
+  ENGINE: papertoy
+  SMOKE_ARG: --help
 
 jobs:
   release:
@@ -13,6 +18,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
@@ -29,16 +36,59 @@ jobs:
       - name: Build the project
         run: nix build '.#foreign'
 
-      - name: Prepare binaries for release
+      - name: Install Ubuntu smoke-test dependencies
         run: |
-          mkdir out
-          cp result/bin/papertoy out/papertoy-linux-x86_64
-          cp result/share/licenses/papertoy/utf8proc-LICENSE.md out/
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils libwayland-client0 libwayland-egl1 libegl1 libgl1 libpng16-16t64 libx11-6 libxrandr2 libxext6
+
+      - name: Check ELF, package release, and smoke-test the extracted binary
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+        run: |
+          elf=$(LC_ALL=C readelf -lWd "result/bin/$ENGINE")
+          runtime=$(awk '/^[[:space:]]*INTERP[[:space:]]|Requesting program interpreter:|\((RPATH|RUNPATH|NEEDED)\)/' <<< "$elf")
+          printf '%s\n' "$runtime"
+          if ! grep -Eq '^[[:space:]]*\[Requesting program interpreter: /lib64/ld-linux-x86-64\.so\.2\]$' <<< "$runtime"; then
+            echo "Expected the x86_64 host glibc interpreter" >&2
+            exit 1
+          fi
+          if [[ "$runtime" == *'/nix/store/'* ]]; then
+            echo "ELF runtime metadata refers to the Nix store" >&2
+            exit 1
+          fi
+          if grep -Eiq '\(NEEDED\).*pipewire' <<< "$runtime"; then
+            echo "ELF depends on PipeWire" >&2
+            exit 1
+          fi
+          echo "ELF gate passed"
+
+          work=$(mktemp -d "$RUNNER_TEMP/release-check.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          release="$RUNNER_TEMP/release"
+          archive="$ENGINE-$TAG-linux-x86_64.tar.gz"
+          mkdir -p "$release" "$work/extracted"
+          install -Dm755 "result/bin/$ENGINE" "$work/stage/bin/$ENGINE"
+          install -m644 README.md LICENSE "$work/stage/"
+          install -Dm644 "result/share/licenses/$ENGINE/utf8proc-LICENSE.md" "$work/stage/licenses/utf8proc-LICENSE.md"
+          tar -C "$work/stage" -czf "$release/$archive" "bin/$ENGINE" README.md LICENSE licenses/utf8proc-LICENSE.md
+          (
+            cd "$release"
+            sha256sum "$archive" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          tar -xzf "$release/$archive" -C "$work/extracted"
+          cd "$work/extracted"
+          env -i PATH=/usr/bin:/bin HOME="$PWD" LC_ALL=C "./bin/$ENGINE" "$SMOKE_ARG"
 
       - name: Create new version as draft
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          files: out/*
+          files: |
+            ${{ runner.temp }}/release/${{ env.ENGINE }}-${{ github.ref_name }}-linux-x86_64.tar.gz
+            ${{ runner.temp }}/release/SHA256SUMS
           fail_on_unmatched_files: true
           generate_release_notes: true
